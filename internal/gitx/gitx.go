@@ -456,8 +456,8 @@ func (r Repo) Dirty(dir string) ([]string, error) {
 }
 
 // CheckoutConflicts lists the paths of commit that dir, a fresh checkout of it,
-// does not hold as recorded: missing, of another type, or one file under two
-// names because the disk does not tell them apart. Contents, permissions and
+// does not hold as recorded: missing, of another type, or one file or symlink
+// under two names because the disk does not tell them apart. Contents, permissions and
 // timestamps are not looked at, so no filter or line ending setting matters.
 func (r Repo) CheckoutConflicts(dir, commit string) ([]string, error) {
 	dir, _, at, env, err := r.at(dir)
@@ -495,7 +495,7 @@ func (r Repo) CheckoutConflicts(dir, commit string) ([]string, error) {
 			want = fs.ModeSymlink
 		}
 		found, err := os.Lstat(filepath.Join(dir, path))
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
 			// A missing folder shows in the files under it, unless all are skipped.
 			if mode != "040000" && !skipped[path] {
 				bad = append(bad, path)
@@ -507,6 +507,9 @@ func (r Repo) CheckoutConflicts(dir, commit string) ([]string, error) {
 		}
 		if found.Mode().Type() != want {
 			bad = append(bad, path)
+		}
+		if want == fs.ModeDir {
+			continue // folders that merge lose nothing by it; their files are compared
 		}
 		stat := found.Sys().(*syscall.Stat_t)
 		id := [2]uint64{uint64(stat.Dev), uint64(stat.Ino)}

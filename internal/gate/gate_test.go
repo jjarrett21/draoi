@@ -326,20 +326,25 @@ func TestCheck_CancelDuringGit(t *testing.T) {
 	}
 }
 
+// stage puts an entry in the index without the disk, under exactly name.
+func stage(t *testing.T, dir, mode, hash, name string) {
+	t.Helper()
+	// On stdin: git rewrites the Unicode form of arguments on macOS.
+	cmd := exec.Command("git", "update-index", "--index-info")
+	cmd.Dir = dir
+	cmd.Stdin = strings.NewReader(mode + " " + hash + "\t" + name + "\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("update-index: %v\n%s", err, out)
+	}
+}
+
 // commitBoth commits, through plumbing, one more entry under a name the disk may
 // treat as an existing one's.
 func commitBoth(t *testing.T, r gitx.Repo, mode, name, content string) string {
 	t.Helper()
 	blob := filepath.Join(t.TempDir(), "blob")
 	write(t, blob, content)
-	hash := git(t, r.Root, "hash-object", "-w", blob)
-	// On stdin: git rewrites the Unicode form of arguments on macOS.
-	cmd := exec.Command("git", "update-index", "--index-info")
-	cmd.Dir = r.Root
-	cmd.Stdin = strings.NewReader(mode + " " + hash + "\t" + name + "\n")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("update-index: %v\n%s", err, out)
-	}
+	stage(t, r.Root, mode, git(t, r.Root, "hash-object", "-w", blob), name)
 	tree := git(t, r.Root, "write-tree")
 	return git(t, r.Root, "commit-tree", tree, "-p", "HEAD", "-m", "alias")
 }
@@ -356,6 +361,8 @@ func TestCheck_AliasedNamesDoNotCheckOut(t *testing.T) {
 		{"same content", "login_test.go", "100644", "Login_test.go", "the approved proof\n", []string{"login_test.go", "Login_test.go"}},
 		{"file over folder", "dir/proof.go", "100644", "DIR", "agent\n", []string{"DIR"}},
 		{"symlink over folder", "dir/proof.go", "120000", "DIR", outside, []string{"DIR"}},
+		{"one file, two folder spellings", "Docs/a.md", "100644", "docs/a.md", "agent\n", []string{"Docs/a.md", "docs/a.md"}},
+		{"symlink to itself over folder", "Dir/p.go", "120000", "dir", "dir", []string{"Dir/p.go"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The alias of a folder is the folder's own name.
@@ -431,6 +438,15 @@ func TestCheck_OrdinaryCommitsPassTheGuard(t *testing.T) {
 			if err := os.Symlink("nowhere", filepath.Join(dir, "dangling")); err != nil {
 				t.Fatal(err)
 			}
+		},
+		"folders differing by case": func(t *testing.T, dir string) {
+			blob := git(t, dir, "hash-object", "-w", "base.txt")
+			stage(t, dir, "100644", blob, "Docs/a.md")
+			stage(t, dir, "100644", blob, "docs/b.md")
+		},
+		"submodule beside a folder differing by case": func(t *testing.T, dir string) {
+			stage(t, dir, "160000", git(t, dir, "rev-parse", "HEAD"), "LIB")
+			stage(t, dir, "100644", git(t, dir, "hash-object", "-w", "base.txt"), "lib/x.go")
 		},
 		"executable and symlink": func(t *testing.T, dir string) {
 			write(t, filepath.Join(dir, "run.sh"), "#!/bin/sh\n")
