@@ -64,8 +64,12 @@ func (e Evidence) Proves(commit, hash string) bool {
 
 var ErrNotApproved = errors.New("goal is not approved")
 
+// tmpPrefix names writeAtomic's temp files, which a kill mid-save leaves behind.
+const tmpPrefix = ".draoi-tmp-"
+
 // gitignore lists what Draoi generates, relative to .draoi/, so the user's git status stays clean.
-const gitignore = `/goals/*/approval.json
+const gitignore = tmpPrefix + `*
+/goals/*/approval.json
 /goals/*/evidence.json
 /goals/*/lock
 /goals/*/REPORT.md
@@ -147,14 +151,27 @@ func (s *Store) LoadTask(task string) (TaskState, error) {
 	if err != nil {
 		return TaskState{}, err
 	}
-	switch st.Status {
-	case Pending, Running, Verifying, Accepted, Blocked:
-		return st, nil
+	if err := checkStatus(path, st.Status); err != nil {
+		return TaskState{}, err
 	}
-	return TaskState{}, fmt.Errorf("%s: unknown status %q", path, st.Status)
+	return st, nil
 }
 
-func (s *Store) SaveTask(task string, st TaskState) error { return s.save(s.stateFile(task), st) }
+func (s *Store) SaveTask(task string, st TaskState) error {
+	path := s.stateFile(task)
+	if err := checkStatus(path, st.Status); err != nil {
+		return err
+	}
+	return s.save(path, st)
+}
+
+func checkStatus(path string, st Status) error {
+	switch st {
+	case Pending, Running, Verifying, Accepted, Blocked:
+		return nil
+	}
+	return fmt.Errorf("%s: unknown status %q", path, st)
+}
 
 func (s *Store) LoadApproval() (Approval, error) {
 	a, err := load[Approval](s.approvalFile())
@@ -210,6 +227,11 @@ func load[T any](path string) (T, error) {
 	if err == nil && !maps.EqualFunc(got, want, func(json.RawMessage, json.RawMessage) bool { return true }) {
 		err = errors.New("unknown or missing keys")
 	}
+	for key, raw := range got {
+		if err == nil && string(raw) == "null" { // it would zero the field, and a zero exit_code is a pass
+			err = fmt.Errorf("%q is null", key)
+		}
+	}
 	if err != nil {
 		return zero, fmt.Errorf("%s: %w", path, err)
 	}
@@ -249,7 +271,7 @@ func writeAtomic(path string, b []byte) (err error) {
 		return err
 	}
 	defer d.Close()
-	f, err := os.CreateTemp(dir, ".tmp-*")
+	f, err := os.CreateTemp(dir, tmpPrefix+"*")
 	if err != nil {
 		return err
 	}

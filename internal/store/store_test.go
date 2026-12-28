@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +31,8 @@ func TestMain(m *testing.M) {
 		hold()
 	case "full-disk":
 		fullDisk()
+	case "save-forever":
+		saveForever()
 	}
 }
 
@@ -60,6 +63,18 @@ func fullDisk() {
 	}
 	err := Open(os.Getenv(rootEnv), "g").SaveTask("t", TaskState{Status: Blocked, Reason: strings.Repeat("x", 4096)})
 	fmt.Println(err)
+}
+
+// saveForever keeps saving a large state, so that a kill is likely to land mid-save.
+func saveForever() {
+	s := Open(os.Getenv(rootEnv), "g")
+	st := TaskState{Status: Running, Reason: strings.Repeat("x", 1<<20)}
+	for start := time.Now(); time.Since(start) < time.Minute; {
+		if err := s.SaveTask("t", st); err != nil {
+			fmt.Println(err)
+			os.Exit(1)
+		}
+	}
 }
 
 func helper(mode, root string) *exec.Cmd {
@@ -285,6 +300,24 @@ func TestLoadState_CorruptIsError(t *testing.T) {
 		}
 	}
 
+	for _, tc := range []struct{ name, key string }{
+		{"evidence.json", "exit_code"},
+		{"evidence.json", "timed_out"},
+		{"tasks/t/state.json", "counted"},
+	} {
+		path := filepath.Join(s.dir, tc.name)
+		good := read(t, path)
+		bad := regexp.MustCompile(`("`+tc.key+`": )[^,\n]+`).ReplaceAllString(good, "${1}null")
+		if bad == good {
+			t.Fatalf("no %s in %s", tc.key, good)
+		}
+		write(t, path, bad)
+		if err := loads[tc.name](); err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), tc.key) {
+			t.Errorf("null %s: %v", tc.key, err)
+		}
+		write(t, path, good)
+	}
+
 	state := filepath.Join(s.dir, "tasks/t/state.json")
 	good := read(t, state)
 	for _, status := range []string{"done", "Accepted", ""} {
@@ -298,6 +331,23 @@ func TestLoadState_CorruptIsError(t *testing.T) {
 		if got, err := s.LoadTask("t"); err != nil || got.Status != status {
 			t.Errorf("status %q: %v", status, err)
 		}
+	}
+}
+
+func TestSaveTask_UnknownStatus(t *testing.T) {
+	s := Open(t.TempDir(), "g")
+	if err := s.SaveTask("t", TaskState{Status: Accepted}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.dir, "tasks/t/state.json")
+	old := read(t, path)
+	for _, status := range []Status{"", "done"} {
+		if err := s.SaveTask("t", TaskState{Status: status}); err == nil || !strings.Contains(err.Error(), path) {
+			t.Errorf("status %q: %v", status, err)
+		}
+	}
+	if got := read(t, path); got != old {
+		t.Errorf("rejected save changed the file:\n%s", got)
 	}
 }
 
@@ -369,12 +419,21 @@ func TestGitignore(t *testing.T) {
 		}
 	}
 
+	for _, dir := range []string{".", "goals", "goals/g", "goals/g/tasks/t", "goals/g/tasks/t/attempts/1"} {
+		p := filepath.ToSlash(filepath.Join(".draoi", dir, ".draoi-tmp-123"))
+		write(t, filepath.Join(root, p), "x")
+		if _, err := git(t, root, "check-ignore", "-q", p); err != nil {
+			t.Errorf("%s is not ignored: %v", p, err)
+		}
+	}
+
 	// Everything else stays visible, including a user's files that share a generated name.
 	visible := []string{
 		".draoi/.gitignore", ".draoi/config.json", ".draoi/DOGMA.md",
 		".draoi/goals/g/GOAL.md", ".draoi/goals/g/tasks/t/TASK.md",
 		".draoi/goals/g/tasks/t/attempts/1/notes.txt",
 		"approval.json", "lock", "REPORT.md", "sub/state.json", ".draoi/evidence.json",
+		".draoi-tmp-123", "sub/.draoi-tmp-123", ".draoi/.tmp-123",
 	}
 	for _, p := range visible[1:] {
 		write(t, filepath.Join(root, p), "x")
@@ -391,6 +450,40 @@ func TestGitignore(t *testing.T) {
 	slices.Sort(visible)
 	if !slices.Equal(got, visible) {
 		t.Errorf("visible to git = %v\nwant             %v", got, visible)
+	}
+}
+
+func TestGitignore_KilledSave(t *testing.T) {
+	root := t.TempDir()
+	if _, err := git(t, root, "init", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, ".draoi/goals/g/tasks/t")
+	var left []string
+	for try := 0; len(left) == 0 && try < 20; try++ {
+		cmd := helper("save-forever", root)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { cmd.Process.Kill() })
+		for start := time.Now(); time.Since(start) < 5*time.Second; {
+			if m, _ := filepath.Glob(filepath.Join(dir, ".*tmp-*")); len(m) > 0 {
+				break
+			}
+		}
+		cmd.Process.Kill()
+		cmd.Wait()
+		left, _ = filepath.Glob(filepath.Join(dir, ".*tmp-*"))
+	}
+	if len(left) == 0 {
+		t.Fatal("no kill landed mid-save, so this proves nothing")
+	}
+	out, err := git(t, root, "status", "--porcelain", "--untracked-files=all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "?? .draoi/.gitignore\n" {
+		t.Errorf("after a kill mid-save git shows:\n%s", out)
 	}
 }
 
