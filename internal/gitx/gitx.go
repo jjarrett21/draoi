@@ -421,18 +421,30 @@ func (r Repo) MoveRef(ref, new, old string) error {
 	if !strings.HasPrefix(ref, "refs/") || !fullHash.MatchString(new) || new == zero {
 		return fmt.Errorf("move %q to %q: want a refs/ name and a full hash", ref, new)
 	}
-	worktrees, err := r.worktrees()
+	at, err := r.CheckedOut(ref)
 	if err != nil {
 		return err
 	}
-	for _, w := range worktrees {
-		if w.branch == ref && !w.prunable {
-			return fmt.Errorf("%s is checked out in %s; switch that worktree to another branch first", ref, w.path)
-		}
+	if at != "" {
+		return fmt.Errorf("%s is checked out in %s; switch that worktree to another branch first", ref, at)
 	}
 	// --no-deref: a symbolic ref planted here must not move its target.
 	_, err = r.git("update-ref", "--no-deref", ref, new, old)
 	return err
+}
+
+// CheckedOut returns the folder of a worktree that has ref checked out, or "".
+func (r Repo) CheckedOut(ref string) (string, error) {
+	worktrees, err := r.worktrees()
+	if err != nil {
+		return "", err
+	}
+	for _, w := range worktrees {
+		if w.branch == ref && !w.prunable {
+			return w.path, nil
+		}
+	}
+	return "", nil
 }
 
 // Dirty lists the files in dir's worktree that differ from HEAD or are

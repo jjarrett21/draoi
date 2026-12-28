@@ -186,6 +186,14 @@ func (s *Store) SaveApproval(a Approval) error {
 	return s.save(s.approvalFile(), a)
 }
 
+// RemoveApproval leaves the goal unapproved.
+func (s *Store) RemoveApproval() error {
+	if err := os.Remove(s.approvalFile()); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func (s *Store) LoadEvidence(task string, n int) (Evidence, error) {
 	return load[Evidence](s.evidenceFile(task, n))
 }
