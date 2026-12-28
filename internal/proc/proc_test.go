@@ -389,7 +389,7 @@ func fakePS(t *testing.T, script string) {
 // A ps that always shows a live member stands in for an unkillable process.
 func TestSurvivorsAreReported(t *testing.T) {
 	pgid := filepath.Join(t.TempDir(), "pgid")
-	fakePS(t, `case "$*" in *lstart*) echo then;; *) echo "$(cat `+pgid+`) S";; esac`)
+	fakePS(t, `case "$*" in *lstart*) echo then;; *) echo "7 $(cat `+pgid+`) S";; esac`)
 	record := func(pid int) { os.WriteFile(pgid, []byte(strconv.Itoa(pid)), 0o600) }
 	run := func(ctx context.Context, then string) (int, error) {
 		// The command must not outrun record.
@@ -445,5 +445,103 @@ func TestHungPS(t *testing.T) {
 	}
 	if d := time.Since(start); d > 14*time.Second {
 		t.Fatalf("took %v", d)
+	}
+}
+
+// group starts script as a group leader that is reaped as soon as it exits, and
+// returns once the script has written a child PID to $CHILD.
+func group(t *testing.T, script string) (leader, child int, done <-chan struct{}) {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "child")
+	c := exec.Command("/bin/sh", "-c", script)
+	c.Env = append(os.Environ(), "CHILD="+file)
+	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() { c.Wait(); close(exited) }()
+	t.Cleanup(func() {
+		c.Process.Kill()
+		if b, _ := os.ReadFile(file); len(b) > 0 {
+			syscall.Kill(readPID(t, file), syscall.SIGKILL)
+		}
+		<-exited
+	})
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if b, _ := os.ReadFile(file); strings.HasSuffix(string(b), "\n") {
+			return c.Process.Pid, readPID(t, file), exited
+		}
+	}
+	t.Fatal("no child")
+	return
+}
+
+// stubborn is a leader that dies on SIGTERM and a child that ignores it.
+const stubborn = `(trap '' TERM; exec sh -c 'echo $$ > "$CHILD"; exec sleep 60') & wait`
+
+func TestKillGroup_LeaderDiesFirst(t *testing.T) {
+	leader, child, _ := group(t, stubborn)
+	start, err := StartTime(leader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := KillGroup(leader, start); err != nil {
+		t.Errorf("KillGroup: %v", err)
+	}
+	assertGone(t, child)
+}
+
+func TestKillGroup_LeaderAlreadyGone(t *testing.T) {
+	leader, child, done := group(t, `sleep 60 & echo $! > "$CHILD"`)
+	<-done
+	for i := 0; i < 2; i++ {
+		err := KillGroup(leader, "then")
+		if !errors.Is(err, ErrSurvivors) || !strings.Contains(err.Error(), strconv.Itoa(child)) {
+			t.Fatalf("call %d: %v", i, err)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	if err := syscall.Kill(child, 0); err != nil {
+		t.Fatalf("child was signaled: %v", err)
+	}
+}
+
+func TestKillGroup_PSKilled(t *testing.T) {
+	pid, done := sleeper(t)
+	fakePS(t, "kill -INT $$")
+	if err := KillGroup(pid, "then"); err == nil {
+		t.Error("nil error")
+	}
+	select {
+	case <-done:
+		t.Error("killed")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// What the second look at the leader says decides whether SIGKILL is sent.
+func TestKillGroup_SecondLook(t *testing.T) {
+	for name, tc := range map[string]struct {
+		second  string
+		wantErr bool
+	}{
+		"different leader": {"echo later", false},
+		"ps fails":         {"kill -INT $$", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			leader, child, _ := group(t, stubborn)
+			seen := filepath.Join(t.TempDir(), "seen")
+			fakePS(t, `case "$*" in
+*lstart*) if [ -e `+seen+` ]; then `+tc.second+`; else : > `+seen+`; echo then; fi;;
+*) echo "`+strconv.Itoa(child)+" "+strconv.Itoa(leader)+` S";;
+esac`)
+			if err := KillGroup(leader, "then"); (err != nil) != tc.wantErr {
+				t.Errorf("KillGroup: %v", err)
+			}
+			if err := syscall.Kill(child, 0); err != nil {
+				t.Errorf("child was killed: %v", err)
+			}
+		})
 	}
 }

@@ -158,8 +158,8 @@ func await(pgid int, sig syscall.Signal, limit time.Duration) error {
 		if sig != 0 {
 			syscall.Kill(-pgid, sig)
 		}
-		alive, err := live(pgid)
-		if !alive {
+		pids, err := live(pgid)
+		if err == nil && len(pids) == 0 {
 			return nil
 		}
 		if time.Now().After(end) {
@@ -168,23 +168,27 @@ func await(pgid int, sig syscall.Signal, limit time.Duration) error {
 	}
 }
 
-// live reports whether the group has a member that is not a zombie. kill cannot
-// tell: with only zombies left it gives EPERM on macOS and success on Linux.
-func live(pgid int) (bool, error) {
+// live lists the group's members that are not zombies. kill cannot tell: with
+// only zombies left it gives EPERM on macOS and success on Linux.
+func live(pgid int) (pids []int, err error) {
 	if syscall.Kill(-pgid, 0) == syscall.ESRCH {
-		return false, nil
+		return nil, nil
 	}
-	out, err := ps("-A", "-o", "pgid=,stat=")
+	out, err := ps("-A", "-o", "pid=,pgid=,stat=")
 	if err != nil {
-		return true, fmt.Errorf("proc: list processes: %w", err)
+		return nil, fmt.Errorf("proc: list processes: %w", err)
 	}
 	id := strconv.Itoa(pgid)
 	for _, line := range strings.Split(out, "\n") {
-		if f := strings.Fields(line); len(f) >= 2 && f[0] == id && f[1][0] != 'Z' {
-			return true, nil
+		if f := strings.Fields(line); len(f) >= 3 && f[1] == id && f[2][0] != 'Z' {
+			pid, err := strconv.Atoi(f[0])
+			if err != nil {
+				return nil, fmt.Errorf("proc: list processes: %w", err)
+			}
+			pids = append(pids, pid)
 		}
 	}
-	return false, nil
+	return pids, nil
 }
 
 func ps(args ...string) (string, error) {
@@ -214,47 +218,63 @@ func Env(extra []string) []string {
 	return env
 }
 
+var errNoProcess = errors.New("no such process")
+
 // StartTime identifies a process across PID reuse.
 func StartTime(pid int) (string, error) {
 	out, err := ps("-o", "lstart=", "-p", strconv.Itoa(pid))
+	s := strings.TrimSpace(out)
+	// Exit status 1 with no output is ps for "no such process". Anything else,
+	// such as ps being killed, says nothing about the process.
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 && s == "" {
+		err = errNoProcess
+	} else if err == nil && s == "" {
+		err = errors.New("ps printed nothing")
+	}
 	if err != nil {
 		return "", fmt.Errorf("proc: start time of %d: %w", pid, err)
-	}
-	s := strings.TrimSpace(out)
-	if s == "" {
-		return "", fmt.Errorf("proc: no process %d", pid)
 	}
 	return s, nil
 }
 
 // KillGroup stops the group led by pid, if pid is still the process that started
-// at startTime.
+// at startTime. If the leader was already gone, the group cannot be identified:
+// nothing is sent, and live members are reported with ErrSurvivors.
 //
-// The caller is not the leader's parent and cannot hold its ID, so the start time
-// is checked again before SIGKILL. A window remains: if the group empties and the
-// ID is reused after that check (or between two SIGKILL resends), the new group
-// is signaled. If the leader is gone by then, SIGKILL is not sent.
+// The caller is not the leader's parent and cannot hold its ID. Once the leader
+// has been verified, its absence does not stop the SIGKILL, because an ID is not
+// reused while its group has members. A window remains: if the group empties and
+// the ID is reused between a look and the next signal (including SIGKILL
+// resends), the new group is signaled.
 func KillGroup(pid int, startTime string) error {
 	if pid <= 1 {
 		return fmt.Errorf("proc: refusing to kill group %d", pid)
 	}
 	now, err := StartTime(pid)
-	var notFound *exec.ExitError
-	if errors.As(err, &notFound) {
-		return nil
-	}
-	if err != nil {
+	if errors.Is(err, errNoProcess) {
+		pids, err := live(pid)
+		if len(pids) > 0 {
+			return fmt.Errorf("%w in group %d (PIDs %v): leader gone, nothing sent", ErrSurvivors, pid, pids)
+		}
 		return err
 	}
-	if now != startTime {
-		return nil
+	if err != nil || now != startTime {
+		return err
 	}
 	syscall.Kill(-pid, syscall.SIGTERM)
 	if await(pid, 0, grace) == nil {
 		return nil
 	}
-	if now, err := StartTime(pid); err != nil || now != startTime {
-		return errors.Join(fmt.Errorf("%w in group %d: leader can no longer be verified, SIGKILL not sent", ErrSurvivors, pid), err)
+	switch now, err = StartTime(pid); {
+	case errors.Is(err, errNoProcess):
+		if pids, err := live(pid); len(pids) == 0 {
+			return err // nil if the group has emptied: send nothing more
+		}
+	case err != nil:
+		return errors.Join(fmt.Errorf("%w in group %d: SIGKILL not sent", ErrSurvivors, pid), err)
+	case now != startTime:
+		return nil
 	}
 	return await(pid, syscall.SIGKILL, killWait)
 }
