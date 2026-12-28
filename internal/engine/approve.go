@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -84,9 +85,19 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	if err != nil {
 		return err
 	}
+	removed, err := stale(r, base, goalID, files)
+	if err != nil {
+		return err
+	}
+	// Whether git records the executable bit here.
+	modes, err := r.FileMode()
+	if err != nil {
+		return err
+	}
 
-	show(out, g, cfg, files, dirty, base, from)
-	if err := ask(ctx, in, out); err != nil {
+	var shown bytes.Buffer
+	show(&shown, g, cfg, files, removed, dirty, base, from, modes)
+	if err := ask(ctx, in, out, shown.Bytes()); err != nil {
 		return err
 	}
 	now, err := readContract(root, g)
@@ -97,7 +108,7 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 		return fmt.Errorf("%s changed while the question was open: run approve again", names(changed))
 	}
 
-	commit, recheck, err := build(r, task, files, base, old != "" && state.Status == store.Accepted, goalID)
+	commit, err := build(r, files, removed, base, goalID)
 	if err != nil {
 		return err
 	}
@@ -105,8 +116,16 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 		return err
 	}
 	// Before anything runs: the commit must hold what was shown.
-	if err := verify(r, g, commit, hash); err != nil {
+	if err := verify(r, g, commit, hash, files, modes); err != nil {
 		return err
+	}
+
+	// An accepted task may stay so only if its task file and proof are those of
+	// the commit that was accepted (R6). The goal branch can hold later edits.
+	recheck := false
+	if old != "" && state.Status == store.Accepted {
+		paths := append(slices.Clone(task.Proof), ".draoi/goals/"+goalID+"/tasks/"+task.ID+"/TASK.md")
+		recheck = asAccepted(r, s, task.ID, state.Attempt, paths, files, modes)
 	}
 
 	log, err := os.CreateTemp("", "draoi-baseline-*")
@@ -124,7 +143,14 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	if err != nil {
 		return errors.Join(checkErr, err)
 	}
-	fmt.Fprintf(out, "\nBaseline output of %s:\n%s", name(task.Check), block(output))
+	heading := "Baseline output of %s:"
+	switch {
+	case checkErr != nil:
+		heading = "The check %s could not be completed. Output, from setup if setup failed:"
+	case recheck:
+		heading = "Output of the re-check of the accepted work, %s:"
+	}
+	fmt.Fprintf(out, "\n"+heading+"\n%s", name(task.Check), block(output))
 	if checkErr != nil {
 		return checkErr
 	}
@@ -142,11 +168,8 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := r.MoveRef(ref, commit, old); err != nil {
-		return err
-	}
 	// Approval is saved last, so a stop from here on leaves the goal unapproved.
-	if err := s.RemoveApproval(); err != nil {
+	if err := moveUnapproved(s, func() error { return r.MoveRef(ref, commit, old) }); err != nil {
 		return err
 	}
 	if kept {
@@ -169,6 +192,21 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	}
 	fmt.Fprintf(out, "\nApproved. Branch draoi/%s is at %s.\n", goalID, commit)
 	return nil
+}
+
+// moveUnapproved removes the old approval and then moves the branch, so that no
+// approval is ever in force over a branch it did not approve. If the move fails,
+// the old approval is put back.
+func moveUnapproved(s *store.Store, move func() error) error {
+	old, loadErr := s.LoadApproval() // one that does not load is not put back
+	if err := s.RemoveApproval(); err != nil {
+		return err
+	}
+	err := move()
+	if err != nil && loadErr == nil {
+		err = errors.Join(err, s.SaveApproval(old))
+	}
+	return err
 }
 
 // file is one file of the contract as it was read from the checkout.
@@ -214,6 +252,15 @@ func readFile(root, rel string) (file, error) {
 	}
 	data, err := os.ReadFile(filepath.Join(root, rel))
 	return file{path: rel, data: data, exec: info.Mode()&0o100 != 0}, err
+}
+
+// lf folds line endings as contract.Hash does: core.autocrlf rewrites them.
+func lf(b []byte) []byte { return bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n")) }
+
+// holds reports whether dir has f, comparing the executable bit only if modes.
+func holds(dir string, f file, modes bool) bool {
+	got, err := readFile(dir, f.path)
+	return err == nil && bytes.Equal(lf(got.data), lf(f.data)) && (!modes || got.exec == f.exec)
 }
 
 // readContract reads every file an approval of g commits, sorted by path.
@@ -315,59 +362,95 @@ func checkout(r gitx.Repo, commit string) (dir string, remove func() error, err 
 	return dir, remove, nil
 }
 
-// build commits files on top of base. recheck reports that accepted is true and
-// base holds the same task and proof files, so the accepted work may still stand.
-func build(r gitx.Repo, task contract.Task, files []file, base string, accepted bool, goalID string) (commit string, recheck bool, err error) {
+// stale lists the contract files on base that are not among files: those the
+// person removed or renamed.
+func stale(r gitx.Repo, base, goalID string, files []file) ([]string, error) {
+	all, err := r.Files(base)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(all, func(p string) bool {
+		task := strings.HasPrefix(p, ".draoi/goals/"+goalID+"/tasks/") && path.Base(p) == "TASK.md"
+		return !task && p != ".draoi/DOGMA.md" || slices.ContainsFunc(files, func(f file) bool { return f.path == p })
+	}), nil
+}
+
+// build commits files on top of base, without the removed ones.
+func build(r gitx.Repo, files []file, removed []string, base, goalID string) (commit string, err error) {
 	dir, remove, err := checkout(r, base)
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
 	defer remove() // a worktree left behind is pruned by the next run
 
 	clean, err := r.CommitAll(dir, base, "draoi: check normalization")
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
 	if clean != base {
 		changed, err := r.ChangedFiles(base, clean)
 		if err != nil {
-			return "", false, err
+			return "", err
 		}
-		return "", false, fmt.Errorf("the repo is not normalized: git would change %s on the next commit; run \"git add --renormalize .\", commit, and approve again", names(changed))
+		return "", fmt.Errorf("the repo is not normalized: git would change %s on the next commit; run \"git add --renormalize .\", commit, and approve again", names(changed))
 	}
 
-	recheck = accepted
-	for _, p := range append(slices.Clone(task.Proof), ".draoi/goals/"+goalID+"/tasks/"+task.ID+"/TASK.md") {
-		was, err := readFile(dir, p)
-		// Line endings are ignored, as contract.Hash ignores them: core.autocrlf rewrites them.
-		lf := func(b []byte) []byte { return bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n")) }
-		if err != nil || !slices.ContainsFunc(files, func(f file) bool {
-			return f.path == p && f.exec == was.exec && bytes.Equal(lf(f.data), lf(was.data))
-		}) {
-			recheck = false
+	for _, p := range removed {
+		_, err := lstat(dir, p) // never through a symlink
+		if err == nil {
+			err = os.Remove(filepath.Join(dir, p))
+		}
+		if err != nil {
+			return "", fmt.Errorf("remove from the goal branch: %w", err)
 		}
 	}
-
 	if err := writeFiles(dir, files); err != nil {
-		return "", false, fmt.Errorf("copy into the goal branch: %w", err)
+		return "", fmt.Errorf("copy into the goal branch: %w", err)
 	}
-	commit, err = r.CommitAll(dir, base, "draoi: approve goal "+goalID)
-	return commit, recheck, err
+	return r.CommitAll(dir, base, "draoi: approve goal "+goalID)
 }
 
-// verify requires a fresh checkout of commit to hash to what was shown.
-func verify(r gitx.Repo, g contract.Goal, commit, hash string) error {
+// asAccepted reports whether paths are, in files, what they were in the commit
+// that attempt's saved evidence shows passing. Anything that cannot be read
+// makes it false, which sends the task back to a baseline run.
+func asAccepted(r gitx.Repo, s *store.Store, task string, attempt int, paths []string, files []file, modes bool) bool {
+	ev, err := s.LoadEvidence(task, attempt)
+	if err != nil || ev.Kind != "task" || ev.ExitCode != 0 || ev.TimedOut || ev.Commit == "" {
+		return false
+	}
+	dir, remove, err := checkout(r, ev.Commit)
+	if err != nil {
+		return false
+	}
+	defer remove()
+	for _, p := range paths {
+		i := slices.IndexFunc(files, func(f file) bool { return f.path == p })
+		if i < 0 || !holds(dir, files[i], modes) {
+			return false
+		}
+	}
+	return true
+}
+
+// verify requires a fresh checkout of commit to hold what was shown.
+func verify(r gitx.Repo, g contract.Goal, commit, hash string, files []file, modes bool) error {
 	dir, remove, err := checkout(r, commit)
 	if err != nil {
 		return err
 	}
 	defer remove()
 	got, err := contract.Hash(dir, g)
-	if err == nil && got == hash {
-		return nil
+	if err == nil && got != hash {
+		err = errors.New("contents differ")
+	}
+	// The hash leaves out .draoi/.gitignore and the executable bits.
+	for _, f := range files {
+		if err == nil && !holds(dir, f, modes) {
+			err = fmt.Errorf("%s differs or is missing", name(f.path))
+		}
 	}
 	if err == nil {
-		err = errors.New("contents differ")
+		return nil
 	}
 	return mismatch(err)
 }
@@ -376,15 +459,22 @@ func mismatch(err error) error {
 	return fmt.Errorf("the new commit does not hold the files you were shown (%w); a likely cause is .gitignore keeping a contract or proof file out of the commit", err)
 }
 
-func show(out io.Writer, g contract.Goal, cfg contract.Config, files []file, dirty []string, base, from string) {
+func show(out io.Writer, g contract.Goal, cfg contract.Config, files []file, removed, dirty []string, base, from string, modes bool) {
 	task := g.Tasks[0]
 	fmt.Fprintf(out, "Goal %s, task %s, on top of commit %s (%s)\n\nFiles to be committed to draoi/%s:\n", g.ID, task.ID, base, from, g.ID)
 	for _, f := range files {
 		mode := ""
-		if f.exec {
+		if f.exec && modes {
 			mode = " (executable)"
 		}
 		fmt.Fprintf(out, "\n--- %s%s\n%s", name(f.path), mode, block(f.data))
+	}
+
+	if len(removed) > 0 {
+		fmt.Fprintln(out, "\nFiles that will be removed from the goal branch:")
+		for _, p := range removed {
+			fmt.Fprintf(out, "  %s\n", name(p))
+		}
 	}
 
 	fmt.Fprintln(out, "\nCommands that will run:")
@@ -416,7 +506,7 @@ func show(out io.Writer, g contract.Goal, cfg contract.Config, files []file, dir
 		g.Attempts, g.AttemptTimeout, g.CheckTimeout, g.GoalTimeout, budget)
 
 	dirty = slices.DeleteFunc(dirty, func(p string) bool {
-		return slices.ContainsFunc(files, func(f file) bool { return f.path == p })
+		return slices.Contains(removed, p) || slices.ContainsFunc(files, func(f file) bool { return f.path == p })
 	})
 	if len(dirty) > 0 {
 		fmt.Fprintln(out, "\nUncommitted files that will not be included:")
@@ -426,9 +516,13 @@ func show(out io.Writer, g contract.Goal, cfg contract.Config, files []file, dir
 	}
 }
 
-// ask returns nil only for y or yes. It does not wait for input once ctx ends.
-func ask(ctx context.Context, in io.Reader, out io.Writer) error {
-	fmt.Fprint(out, "\nApprove and run these commands? [y/N] ")
+// ask writes shown and the question, and returns nil only for y or yes. It does
+// not wait for input once ctx ends.
+func ask(ctx context.Context, in io.Reader, out io.Writer, shown []byte) error {
+	// In one write, so that no answer counts if any of it was not shown.
+	if _, err := out.Write(append(shown, "\nApprove and run these commands? [y/N] "...)); err != nil {
+		return fmt.Errorf("show what would be approved: %w", err)
+	}
 	answer := make(chan bool, 1)
 	go func() {
 		line, err := bufio.NewReader(in).ReadString('\n')

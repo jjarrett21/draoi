@@ -14,6 +14,7 @@ import (
 
 	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gate"
+	"github.com/jjarrett21/draoi/internal/gitx"
 	"github.com/jjarrett21/draoi/internal/store"
 )
 
@@ -501,6 +502,10 @@ func accepted(t *testing.T) (root string, s *store.Store, st store.TaskState) {
 	if err := s.SaveTask("t", st); err != nil {
 		t.Fatal(err)
 	}
+	passing := store.Evidence{Command: "sh proof_test.sh", Commit: git(t, root, "rev-parse", branch), ContractHash: "h", Kind: "task"}
+	if err := s.SaveEvidence("t", st.Attempt, passing); err != nil {
+		t.Fatal(err)
+	}
 	return root, s, st
 }
 
@@ -544,13 +549,17 @@ func TestApprove_AcceptedNoLongerPasses(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			root, s, _ := accepted(t)
+			evidence, err := s.LoadEvidence("t", 2)
+			if err != nil {
+				t.Fatal(err)
+			}
 			change(t, root)
 			mustApprove(t, root)
 			st, err := s.LoadTask("t")
 			if want := (store.TaskState{Status: store.Pending, Attempt: 2}); err != nil || st != want {
 				t.Errorf("state = %+v, %v; want %+v", st, err, want)
 			}
-			if _, err := s.LoadEvidence("t", 2); err == nil {
+			if now, err := s.LoadEvidence("t", 2); err != nil || now != evidence {
 				t.Error("evidence saved for a task that is not accepted")
 			}
 		})
@@ -577,5 +586,312 @@ func TestApprove_PartWayFailureLeavesUnapproved(t *testing.T) {
 	wantError(t, err, "state.json")
 	if _, err := store.Open(root, "g").LoadApproval(); !errors.Is(err, store.ErrNotApproved) {
 		t.Errorf("approval err = %v, want ErrNotApproved", err)
+	}
+}
+
+func TestApprove_Headings(t *testing.T) {
+	t.Run("setup failed", func(t *testing.T) {
+		root, _ := newRepo(t)
+		write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":["true"],"setup":"echo broke; exit 3"}`)
+		out, err := approve(root, "y\n")
+		if !errors.Is(err, gate.ErrEnvironment) || strings.Contains(out, "Baseline output") || !strings.Contains(out, "could not be completed") {
+			t.Errorf("err = %v\n%s", err, out)
+		}
+	})
+	t.Run("re-check", func(t *testing.T) {
+		root, _, _ := accepted(t)
+		out := mustApprove(t, root)
+		if strings.Contains(out, "Baseline output") || !strings.Contains(out, "re-check of the accepted work") {
+			t.Error(out)
+		}
+	})
+}
+
+// A stop between the branch move and the state save leaves a changed task
+// marked accepted, with the change already on the branch.
+func TestApprove_AcceptedAfterAStop(t *testing.T) {
+	root, _ := newRepo(t)
+	passTask := strings.ReplaceAll(task("Keep it passing."), "expect_failure: not yet", "baseline: pass")
+	write(t, filepath.Join(root, taskPath), passTask)
+	write(t, filepath.Join(root, "proof_test.sh"), "true\n")
+	mustApprove(t, root)
+	s := store.Open(root, "g")
+	st := store.TaskState{Status: store.Accepted, Attempt: 2}
+	if err := s.SaveTask("t", st); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveEvidence("t", 2, store.Evidence{Commit: git(t, root, "rev-parse", branch), Kind: "task"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Once, the check puts a folder where the state file goes.
+	state := filepath.Join(root, ".draoi/goals/g/tasks/t/state.json")
+	saved, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flag := filepath.Join(t.TempDir(), "stop")
+	write(t, flag, "")
+	write(t, filepath.Join(root, "proof_test.sh"), "if rm '"+flag+"' 2>/dev/null; then rm '"+state+"' && mkdir '"+state+"'; fi\n")
+	_, err = approve(root, "y\n")
+	wantError(t, err, "state.json")
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	write(t, state, string(saved))
+
+	mustApprove(t, root)
+	if got, err := s.LoadTask("t"); err != nil || got != (store.TaskState{Status: store.Pending, Attempt: 2}) {
+		t.Errorf("state = %+v, %v; want pending", got, err)
+	}
+}
+
+func TestApprove_AcceptedWithoutPassingEvidence(t *testing.T) {
+	for name, change := range map[string]func(ev *store.Evidence){
+		"missing":        nil,
+		"failed":         func(ev *store.Evidence) { ev.ExitCode = 1 },
+		"timed out":      func(ev *store.Evidence) { ev.TimedOut = true },
+		"baseline":       func(ev *store.Evidence) { ev.Kind = "baseline" },
+		"unknown commit": func(ev *store.Evidence) { ev.Commit = strings.Repeat("1", 40) },
+		"unreadable":     nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, s, _ := accepted(t)
+			path := filepath.Join(s.AttemptDir("t", 2), "evidence.json")
+			switch {
+			case name == "unreadable":
+				write(t, path, "{")
+			case change == nil:
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				ev, err := s.LoadEvidence("t", 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				change(&ev)
+				if err := s.SaveEvidence("t", 2, ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The task and the work are unchanged, so only the evidence decides.
+			// A pending task gets a baseline run, which the finished work fails.
+			before := snapshot(t, root)
+			_, err := approve(root, "y\n")
+			wantError(t, err, "already passes")
+			unchanged(t, root, before)
+		})
+	}
+}
+
+// reapproval approves once, then edits the proof so that its check first runs
+// sabotage, in the repo root.
+func reapproval(t *testing.T, sabotage string) (root string, s *store.Store, approval, head string) {
+	t.Helper()
+	root, _ = newRepo(t)
+	mustApprove(t, root)
+	b, err := os.ReadFile(filepath.Join(root, ".draoi/goals/g/approval.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(root, "proof_test.sh"), "(cd '"+root+"' && "+sabotage+")\n"+proof)
+	return root, store.Open(root, "g"), string(b), git(t, root, "rev-parse", branch)
+}
+
+func intact(t *testing.T, root, approval, head string) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(root, ".draoi/goals/g/approval.json"))
+	if err != nil || string(b) != approval {
+		t.Errorf("approval = %q, %v; want %q", b, err, approval)
+	}
+	if got := git(t, root, "rev-parse", branch); got != head {
+		t.Errorf("branch = %s, want %s", got, head)
+	}
+}
+
+func skipRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores folder permissions")
+	}
+}
+
+func TestApprove_RemovingTheOldApprovalFails(t *testing.T) {
+	skipRoot(t)
+	root, _, approval, head := reapproval(t, "chmod 555 .draoi/goals/g")
+	dir := filepath.Join(root, ".draoi/goals/g")
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	_, err := approve(root, "y\n")
+	wantError(t, err, "approval.json")
+	intact(t, root, approval, head)
+}
+
+func TestApprove_MovingTheBranchFails(t *testing.T) {
+	root, _, approval, head := reapproval(t, "touch .git/refs/heads/draoi/g.lock")
+	_, err := approve(root, "y\n")
+	wantError(t, err, "g.lock")
+	intact(t, root, approval, head)
+}
+
+func TestMoveUnapproved_PuttingBackFails(t *testing.T) {
+	root, _ := newRepo(t)
+	mustApprove(t, root)
+	moveErr := errors.New("move failed")
+	err := moveUnapproved(store.Open(root, "g"), func() error {
+		write(t, filepath.Join(root, ".draoi/goals/g/approval.json/x"), "")
+		return moveErr
+	})
+	wantError(t, err, "move failed", "approval.json")
+	if !errors.Is(err, moveErr) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestApprove_SavingTheApprovalFails(t *testing.T) {
+	skipRoot(t)
+	root, _ := newRepo(t)
+	dir := filepath.Join(root, ".draoi/goals/g")
+	write(t, filepath.Join(root, "proof_test.sh"), "chmod 555 '"+dir+"'\n"+proof)
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	_, err := approve(root, "y\n")
+	wantError(t, err, "permission denied")
+	if _, err := store.Open(root, "g").LoadApproval(); !errors.Is(err, store.ErrNotApproved) {
+		t.Errorf("approval err = %v, want ErrNotApproved", err)
+	}
+}
+
+// removedList is the part of the output naming what leaves the goal branch.
+func removedList(out string) string {
+	_, list, _ := strings.Cut(out, "will be removed from the goal branch:")
+	list, _, _ = strings.Cut(list, "\n\n")
+	return list
+}
+
+func TestApprove_RemovedDogma(t *testing.T) {
+	root, _ := newRepo(t)
+	write(t, filepath.Join(root, ".draoi/DOGMA.md"), "rules\n")
+	mustApprove(t, root)
+	if err := os.Remove(filepath.Join(root, ".draoi/DOGMA.md")); err != nil {
+		t.Fatal(err)
+	}
+	out := mustApprove(t, root)
+	if list := removedList(out); !strings.Contains(list, ".draoi/DOGMA.md") || strings.Index(out, list) > strings.Index(out, "[y/N]") {
+		t.Errorf("removal not shown before the question:\n%s", out)
+	}
+	if got := git(t, root, "ls-tree", "-r", "--name-only", branch); strings.Contains(got, "DOGMA") {
+		t.Errorf("branch holds:\n%s", got)
+	}
+}
+
+func TestApprove_RenamedTask(t *testing.T) {
+	root, _ := newRepo(t)
+	mustApprove(t, root)
+	tasks := filepath.Join(root, ".draoi/goals/g/tasks")
+	if err := os.Rename(filepath.Join(tasks, "t"), filepath.Join(tasks, "u")); err != nil {
+		t.Fatal(err)
+	}
+	out := mustApprove(t, root)
+	if !strings.Contains(removedList(out), taskPath) {
+		t.Errorf("removal not shown:\n%s", out)
+	}
+	got := git(t, root, "ls-tree", "-r", "--name-only", branch)
+	if strings.Contains(got, taskPath) || !strings.Contains(got, "tasks/u/TASK.md") {
+		t.Errorf("branch holds:\n%s", got)
+	}
+}
+
+// The base commit's DOGMA.md is a symlink, and the person has deleted it.
+func TestApprove_RemovalThroughSymlink(t *testing.T) {
+	root, marker := newRepo(t)
+	outside := filepath.Join(t.TempDir(), "dogma")
+	write(t, outside, "outside\n")
+	link := filepath.Join(root, ".draoi/DOGMA.md")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "add", ".draoi/DOGMA.md")
+	git(t, root, "commit", "-qm", "link")
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot(t, root)
+	_, err := approve(root, "y\n")
+	wantError(t, err, "DOGMA.md", "symlink")
+	notRun(t, marker)
+	unchanged(t, root, before)
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+type unread struct{ t *testing.T }
+
+func (r unread) Read([]byte) (int, error) {
+	r.t.Error("the answer was read")
+	return 0, io.EOF
+}
+
+func TestApprove_OutputFails(t *testing.T) {
+	root, marker := newRepo(t)
+	before := snapshot(t, root)
+	err := Approve(context.Background(), root, "g", unread{t}, failingWriter{})
+	wantError(t, err, "disk full")
+	notRun(t, marker)
+	unchanged(t, root, before)
+}
+
+func TestApprove_IgnoredDraoiGitignore(t *testing.T) {
+	root, marker := newRepo(t)
+	write(t, filepath.Join(root, ".gitignore"), ".draoi/.gitignore\n")
+	git(t, root, "add", ".gitignore")
+	git(t, root, "commit", "-qm", "ignore")
+	before := snapshot(t, root)
+	_, err := approve(root, "y\n")
+	wantError(t, err, ".draoi/.gitignore")
+	notRun(t, marker)
+	unchanged(t, root, before)
+}
+
+func TestApprove_NoFileMode(t *testing.T) {
+	root, _ := newRepo(t)
+	git(t, root, "config", "core.filemode", "false")
+	if err := os.Chmod(filepath.Join(root, "proof_test.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out := mustApprove(t, root); strings.Contains(out, "(executable)") {
+		t.Errorf("claims a mode git will not record:\n%s", out)
+	}
+}
+
+func TestVerify_DroppedExecutableBit(t *testing.T) {
+	root, _ := newRepo(t)
+	mustApprove(t, root)
+	r, err := gitx.Find(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, _, err := contract.Load(root, "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := readContract(root, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := contract.Hash(root, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit := git(t, root, "rev-parse", branch)
+	if err := verify(r, g, commit, hash, files, true); err != nil {
+		t.Fatal(err)
+	}
+	for i := range files {
+		files[i].exec = files[i].path == "proof_test.sh"
+	}
+	wantError(t, verify(r, g, commit, hash, files, true), "proof_test.sh")
+	if err := verify(r, g, commit, hash, files, false); err != nil {
+		t.Error(err)
 	}
 }

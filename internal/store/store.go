@@ -188,10 +188,18 @@ func (s *Store) SaveApproval(a Approval) error {
 
 // RemoveApproval leaves the goal unapproved.
 func (s *Store) RemoveApproval() error {
-	if err := os.Remove(s.approvalFile()); !errors.Is(err, fs.ErrNotExist) {
+	d, err := os.Open(s.dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	return nil
+	defer d.Close()
+	if err := os.Remove(s.approvalFile()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return d.Sync() // without this a power cut can bring the approval back
 }
 
 func (s *Store) LoadEvidence(task string, n int) (Evidence, error) {

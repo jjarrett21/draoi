@@ -409,6 +409,29 @@ func nulList(s string) []string {
 	return strings.Split(strings.TrimSuffix(s, "\x00"), "\x00")
 }
 
+// Files lists every file, symlink and submodule in commit.
+func (r Repo) Files(commit string) ([]string, error) {
+	tree, err := r.Tree(commit)
+	if err != nil {
+		return nil, err
+	}
+	out, err := r.git("ls-tree", "-r", "--name-only", "-z", tree)
+	if err != nil {
+		return nil, err
+	}
+	return nulList(out), nil
+}
+
+// FileMode reports core.fileMode: whether git records the executable bit.
+func (r Repo) FileMode() (bool, error) {
+	out, err := r.git("config", "--type=bool", "--get", "core.filemode")
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return true, nil // not set
+	}
+	return out != "false", err
+}
+
 // MoveRef points ref at new if it is still at old. An empty old means ref must not exist.
 func (r Repo) MoveRef(ref, new, old string) error {
 	zero := strings.Repeat("0", len(new))
