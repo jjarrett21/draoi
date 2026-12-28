@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 var validName = regexp.MustCompile(`^[a-z0-9-]+$`).MatchString
@@ -120,6 +123,10 @@ func validateProof(root string, g Goal) error {
 		}
 		if strings.HasSuffix(p, "/") {
 			errs = append(errs, fmt.Errorf("proof file %q is not a regular file", p))
+		} else if exact, _, err := lookup(root, p); err != nil {
+			errs = append(errs, fmt.Errorf("proof file: %w", err))
+		} else if !exact {
+			errs = append(errs, fmt.Errorf("proof file %q does not exist", p))
 		} else if _, err := readRegular(root, p); errors.Is(err, fs.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("proof file %q does not exist", p))
 		} else if err != nil {
@@ -132,4 +139,49 @@ func validateProof(root string, g Goal) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// validateCase rejects owns, reads and protected paths that exist under another case:
+// git reports the on-disk name, so they would not match it. Missing paths are fine.
+func validateCase(root string, c Config, g Goal) error {
+	var errs []error
+	check := func(key string, paths []string) {
+		for _, p := range paths {
+			if len(validatePaths(key, []string{p})) > 0 {
+				continue
+			}
+			if _, otherCase, err := lookup(root, p); err != nil {
+				errs = append(errs, fmt.Errorf("%q: %w", key, err))
+			} else if otherCase {
+				errs = append(errs, fmt.Errorf("%q path %q exists on disk with a different case", key, p))
+			}
+		}
+	}
+	check("protected", c.Protected)
+	for _, t := range g.Tasks {
+		check("owns", t.Owns)
+		check("reads", t.Reads)
+	}
+	return errors.Join(errs...)
+}
+
+// lookup compares rel with directory entry names, so that case-sensitive and
+// case-insensitive disks give the same answer. exact: every name matches byte for
+// byte. otherCase: a name is there, but only under a different case.
+func lookup(root, rel string) (exact, otherCase bool, err error) {
+	dir := root
+	for _, name := range strings.Split(strings.TrimSuffix(rel, "/"), "/") {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return false, false, nil
+		}
+		if err != nil {
+			return false, false, err
+		}
+		if !slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return e.Name() == name }) {
+			return false, slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return strings.EqualFold(e.Name(), name) }), nil
+		}
+		dir = filepath.Join(dir, name)
+	}
+	return true, false, nil
 }

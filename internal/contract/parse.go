@@ -89,7 +89,7 @@ func Load(root, goalID string) (Goal, Config, error) {
 	case len(g.Tasks) > 1:
 		errs = append(errs, fmt.Errorf("%s: %d tasks: multi-task goals are not supported yet", dir, len(g.Tasks)))
 	}
-	errs = append(errs, validateProof(root, g))
+	errs = append(errs, validateProof(root, g), validateCase(root, cfg, g))
 
 	if err := errors.Join(errs...); err != nil {
 		return Goal{}, Config{}, err

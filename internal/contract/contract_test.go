@@ -156,6 +156,13 @@ func TestLoad_Rejects(t *testing.T) {
 		{"proof is folder", edit(taskPath, "- login/login_test.go", "- login"), "regular file"},
 		{"proof is symlink", symlink(filepath.Join(outside, "login_test.go"), "login/login_test.go"), "regular file"},
 		{"proof under symlink", symlink(outside, "login"), "symlink"},
+		{"proof wrong file case", edit(taskPath, "- login/login_test.go", "- login/Login_test.go"), "does not exist"},
+		{"proof wrong folder case", edit(taskPath, "- login/login_test.go", "- Login/login_test.go"), "does not exist"},
+		{"goal proof wrong case", goalKey("proof:\n- LOGIN/login_test.go"), "does not exist"},
+		{"owns folder case", edit(taskPath, "- login/\n", "- Login/\n"), "different case"},
+		{"owns new file in wrong-case folder", edit(taskPath, "- login/\n", "- Login/new.go\n"), "different case"},
+		{"reads case", func(t *testing.T, root string) { write(t, root, "Docs/auth.md", "x") }, "different case"},
+		{"protected case", put(configPath, `{"agent":"claude","protected":["login/LOGIN_test.go"]}`), "different case"},
 		{"owns its proof", edit(taskPath, "- login/\n", "- login/login_test.go\n"), "cannot own its proof"},
 		{"two tasks", put(".draoi/goals/g/tasks/u/TASK.md", goodTask), "not supported yet"},
 		{"no tasks", func(t *testing.T, root string) { os.RemoveAll(filepath.Join(root, ".draoi/goals/g/tasks")) }, "no tasks"},
@@ -185,6 +192,15 @@ func TestLoad_Rejects(t *testing.T) {
 				t.Errorf("error = %v, want it to contain %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestLoad_AllowsPathsThatDoNotExistYet(t *testing.T) {
+	root := repo(t)
+	write(t, root, configPath, `{"agent":"claude","protected":["ci/","login/login_test.go/x"]}`)
+	write(t, root, taskPath, strings.Replace(goodTask, "- login/\n", "- login/new.go\n  - new/dir/\n", 1))
+	if _, _, err := Load(root, "g"); err != nil {
+		t.Error(err)
 	}
 }
 
