@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 // Repo is a working tree of the user's repo. Root comes from Find.
@@ -452,6 +453,70 @@ func (r Repo) Dirty(dir string) ([]string, error) {
 	}
 	slices.Sort(files)
 	return files, nil
+}
+
+// CheckoutConflicts lists the paths of commit that dir, a fresh checkout of it,
+// does not hold as recorded: missing, of another type, or one file under two
+// names because the disk does not tell them apart. Contents, permissions and
+// timestamps are not looked at, so no filter or line ending setting matters.
+func (r Repo) CheckoutConflicts(dir, commit string) ([]string, error) {
+	dir, _, at, env, err := r.at(dir)
+	if err != nil {
+		return nil, err
+	}
+	if commit, err = r.Resolve(commit); err != nil {
+		return nil, err
+	}
+	tree, err := r.git("ls-tree", "-r", "-t", "-z", commit)
+	if err != nil {
+		return nil, err
+	}
+	index, err := run(dir, env, append(at, "ls-files", "-t", "-z")...)
+	if err != nil {
+		return nil, err
+	}
+	skipped := map[string]bool{} // left out by sparse checkout
+	for _, entry := range nulList(index) {
+		if path, ok := strings.CutPrefix(entry, "S "); ok {
+			skipped[path] = true
+		}
+	}
+
+	var bad []string
+	seen := map[[2]uint64]string{} // device and inode
+	for _, entry := range nulList(tree) {
+		info, path, _ := strings.Cut(entry, "\t")
+		mode, _, _ := strings.Cut(info, " ")
+		var want fs.FileMode // a regular file
+		switch mode {
+		case "040000", "160000":
+			want = fs.ModeDir
+		case "120000":
+			want = fs.ModeSymlink
+		}
+		found, err := os.Lstat(filepath.Join(dir, path))
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			// A missing folder shows in the files under it, unless all are skipped.
+			if mode != "040000" && !skipped[path] {
+				bad = append(bad, path)
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if found.Mode().Type() != want {
+			bad = append(bad, path)
+		}
+		stat := found.Sys().(*syscall.Stat_t)
+		id := [2]uint64{uint64(stat.Dev), uint64(stat.Ino)}
+		if other, ok := seen[id]; ok {
+			bad = append(bad, other, path)
+		}
+		seen[id] = path
+	}
+	slices.Sort(bad)
+	return slices.Compact(bad), nil
 }
 
 // SettingsFingerprint is a sha256 over the repo's settings that can make a

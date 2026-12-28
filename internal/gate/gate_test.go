@@ -309,8 +309,9 @@ func TestCheck_CancelDuringGit(t *testing.T) {
 	}{
 		{"rev-parse", 1},
 		{"worktree", 1},
-		{"status", 1}, // the checkout guard
-		{"status", 2}, // after setup
+		{"ls-tree", 1},  // the checkout guard
+		{"ls-files", 1}, // the checkout guard
+		{"status", 1},   // after setup
 	} {
 		for _, fail := range []bool{true, false} {
 			t.Run(fmt.Sprint(tc.word, tc.nth, " fail=", fail), func(t *testing.T) {
@@ -325,17 +326,17 @@ func TestCheck_CancelDuringGit(t *testing.T) {
 	}
 }
 
-// commitBoth commits, through plumbing, one more file under a name the disk may
+// commitBoth commits, through plumbing, one more entry under a name the disk may
 // treat as an existing one's.
-func commitBoth(t *testing.T, r gitx.Repo, name string) string {
+func commitBoth(t *testing.T, r gitx.Repo, mode, name, content string) string {
 	t.Helper()
 	blob := filepath.Join(t.TempDir(), "blob")
-	write(t, blob, "the agent's version\n")
+	write(t, blob, content)
 	hash := git(t, r.Root, "hash-object", "-w", blob)
 	// On stdin: git rewrites the Unicode form of arguments on macOS.
 	cmd := exec.Command("git", "update-index", "--index-info")
 	cmd.Dir = r.Root
-	cmd.Stdin = strings.NewReader("100644 " + hash + "\t" + name + "\n")
+	cmd.Stdin = strings.NewReader(mode + " " + hash + "\t" + name + "\n")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("update-index: %v\n%s", err, out)
 	}
@@ -344,30 +345,44 @@ func commitBoth(t *testing.T, r gitx.Repo, name string) string {
 }
 
 func TestCheck_AliasedNamesDoNotCheckOut(t *testing.T) {
-	for _, tc := range []struct{ name, first, second string }{
-		{"ligature", "login_test.go", "login_te\ufb06.go"},
-		{"case", "login_test.go", "Login_test.go"},
-		{"normalization", "caf\u00e9_test.go", "cafe\u0301_test.go"},
+	outside := t.TempDir()
+	for _, tc := range []struct {
+		name, approved, mode, alias, content string
+		want                                 []string
+	}{
+		{"ligature", "login_test.go", "100644", "login_te\ufb06.go", "agent\n", []string{"login_test.go", "login_te\ufb06.go"}},
+		{"case", "login_test.go", "100644", "Login_test.go", "agent\n", []string{"login_test.go", "Login_test.go"}},
+		{"normalization", "caf\u00e9_test.go", "100644", "cafe\u0301_test.go", "agent\n", []string{"caf\u00e9_test.go", "cafe\u0301_test.go"}},
+		{"same content", "login_test.go", "100644", "Login_test.go", "the approved proof\n", []string{"login_test.go", "Login_test.go"}},
+		{"file over folder", "dir/proof.go", "100644", "DIR", "agent\n", []string{"DIR"}},
+		{"symlink over folder", "dir/proof.go", "120000", "DIR", outside, []string{"DIR"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// The alias of a folder is the folder's own name.
+			own := tc.approved
+			if d := filepath.Dir(own); d != "." {
+				own = d
+			}
 			probe := t.TempDir()
-			write(t, filepath.Join(probe, tc.first), "")
-			if _, err := os.Lstat(filepath.Join(probe, tc.second)); errors.Is(err, os.ErrNotExist) {
+			write(t, filepath.Join(probe, own), "")
+			if _, err := os.Lstat(filepath.Join(probe, tc.alias)); errors.Is(err, os.ErrNotExist) {
 				t.Skip("this disk keeps the names apart")
 			}
 			r, _ := newRepo(t)
-			write(t, filepath.Join(r.Root, tc.first), "the approved proof\n")
+			write(t, filepath.Join(r.Root, tc.approved), "the approved proof\n")
 			git(t, r.Root, "add", "-A")
 			git(t, r.Root, "commit", "-qm", "proof")
-			commit := commitBoth(t, r, tc.second)
+			commit := commitBoth(t, r, tc.mode, tc.alias, tc.content)
 			marker := filepath.Join(t.TempDir(), "ran")
 			cfg := contract.Config{Setup: ": > " + marker}
 			ev, err := Check(context.Background(), r, goal, cfg, spec(commit, ": > "+marker))
 			if !errors.Is(err, ErrCheckout) || errors.Is(err, ErrEnvironment) || ev != (store.Evidence{}) {
 				t.Fatalf("ev = %+v, err = %v", ev, err)
 			}
-			if !strings.Contains(err.Error(), "does not check out") || !strings.Contains(err.Error(), "_te") {
-				t.Errorf("err = %v", err)
+			for _, s := range append([]string{"does not check out"}, tc.want...) {
+				if !strings.Contains(err.Error(), s) {
+					t.Errorf("error %q does not name %q", err, s)
+				}
 			}
 			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 				t.Error("setup or the check ran")
@@ -388,6 +403,35 @@ func TestCheck_OrdinaryCommitsPassTheGuard(t *testing.T) {
 			git(t, dir, "add", "-A")
 			git(t, dir, "config", "core.autocrlf", "true")
 		},
+		"crlf under text":        crlfUnder("*.txt text\n"),
+		"crlf under text eol=lf": crlfUnder("*.txt text eol=lf\n"),
+		"crlf under eol=crlf":    crlfUnder("*.txt eol=crlf\n"),
+		"crlf under text=auto":   crlfUnder("* text=auto\n"),
+		"expanded ident": func(t *testing.T, dir string) {
+			write(t, filepath.Join(dir, "id.txt"), "$Id: 0123456789012345678901234567890123456789 $\n")
+			git(t, dir, "add", "-A")
+			git(t, dir, "commit", "-qm", "id")
+			write(t, filepath.Join(dir, ".gitattributes"), "*.txt ident\n")
+			git(t, dir, "add", ".gitattributes")
+		},
+		"sparse checkout": func(t *testing.T, dir string) {
+			write(t, filepath.Join(dir, "keep/a"), "a\n")
+			write(t, filepath.Join(dir, "drop/deep/b"), "b\n")
+			git(t, dir, "add", "-A")
+			git(t, dir, "commit", "-qm", "two folders")
+			git(t, dir, "sparse-checkout", "set", "keep", ".draoi")
+		},
+		"submodule never initialised": func(t *testing.T, dir string) {
+			git(t, dir, "update-index", "--add", "--cacheinfo", "160000,"+git(t, dir, "rev-parse", "HEAD")+",sub")
+			if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"dangling symlink": func(t *testing.T, dir string) {
+			if err := os.Symlink("nowhere", filepath.Join(dir, "dangling")); err != nil {
+				t.Fatal(err)
+			}
+		},
 		"executable and symlink": func(t *testing.T, dir string) {
 			write(t, filepath.Join(dir, "run.sh"), "#!/bin/sh\n")
 			if err := os.Chmod(filepath.Join(dir, "run.sh"), 0o755); err != nil {
@@ -401,13 +445,26 @@ func TestCheck_OrdinaryCommitsPassTheGuard(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r, _ := newRepo(t)
 			prepare(t, r.Root)
-			git(t, r.Root, "add", "-A")
+			if name == "plain" || name == "autocrlf" || name == "executable and symlink" || name == "dangling symlink" {
+				git(t, r.Root, "add", "-A")
+			}
 			git(t, r.Root, "commit", "-qm", name, "--allow-empty")
 			ev, err := Check(context.Background(), r, goal, contract.Config{}, spec("HEAD", "true"))
 			if err != nil || ev.ExitCode != 0 {
 				t.Errorf("ev = %+v, err = %v", ev, err)
 			}
 		})
+	}
+}
+
+// crlfUnder commits a CRLF file as it is, then attributes that would have normalized it.
+func crlfUnder(attributes string) func(t *testing.T, dir string) {
+	return func(t *testing.T, dir string) {
+		write(t, filepath.Join(dir, "dos.txt"), "a\r\nb\r\n")
+		git(t, dir, "add", "-A")
+		git(t, dir, "commit", "-qm", "dos")
+		write(t, filepath.Join(dir, ".gitattributes"), attributes)
+		git(t, dir, "add", ".gitattributes")
 	}
 }
 

@@ -1129,3 +1129,47 @@ func TestCacheFolderReplacedByLink(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckoutConflicts(t *testing.T) {
+	r := newRepo(t)
+	for _, name := range []string{"gone", "kind", "mode", "linked/a", "linked/b", "folder/f", "skipped/deep/f", "pair1", "pair2"} {
+		write(t, filepath.Join(r.Root, name), name+"\n")
+	}
+	git(t, r.Root, "add", "-A")
+	git(t, r.Root, "commit", "-qm", "files")
+	commit := head(t, r)
+	dir, _ := worktree(t, r)
+
+	conflicts := func() []string {
+		t.Helper()
+		got, err := r.CheckoutConflicts(dir, commit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := conflicts(); got != nil {
+		t.Fatalf("fresh worktree: %v", got)
+	}
+
+	git(t, dir, "update-index", "--skip-worktree", "skipped/deep/f")
+	for _, err := range []error{
+		os.RemoveAll(filepath.Join(dir, "skipped")),
+		os.Remove(filepath.Join(dir, "gone")),
+		os.Remove(filepath.Join(dir, "kind")),
+		os.Symlink("base.txt", filepath.Join(dir, "kind")),
+		os.Chmod(filepath.Join(dir, "mode"), 0o755),
+		os.RemoveAll(filepath.Join(dir, "folder")),
+		os.WriteFile(filepath.Join(dir, "folder"), nil, 0o644),
+		os.Remove(filepath.Join(dir, "pair2")),
+		os.Link(filepath.Join(dir, "pair1"), filepath.Join(dir, "pair2")),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"folder", "folder/f", "gone", "kind", "pair1", "pair2"}
+	if got := conflicts(); !slices.Equal(got, want) {
+		t.Errorf("conflicts = %q, want %q", got, want)
+	}
+}

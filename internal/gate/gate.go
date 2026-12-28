@@ -220,20 +220,20 @@ func Check(ctx context.Context, r gitx.Repo, g contract.Goal, cfg contract.Confi
 		}
 	}()
 
-	// Two names the disk treats as one leave one file holding the other's content.
-	dirty, err := r.Dirty(dir)
+	// Two names the disk treats as one leave one of them holding the other's content.
+	conflicts, err := r.CheckoutConflicts(dir, commit)
 	if cerr := ctx.Err(); cerr != nil {
 		return store.Evidence{}, cerr
 	}
 	if err != nil {
 		return broken("inspect the check worktree", err)
 	}
-	if n := len(dirty); n > 0 {
+	if n := len(conflicts); n > 0 {
 		var more string
 		if n > maxNamed {
-			dirty, more = dirty[:maxNamed], fmt.Sprintf(" and %d more", n-maxNamed)
+			conflicts, more = conflicts[:maxNamed], fmt.Sprintf(" and %d more", n-maxNamed)
 		}
-		return store.Evidence{}, fmt.Errorf("%w: commit %s does not check out to the files it records: %s%s", ErrCheckout, commit, names(dirty), more)
+		return store.Evidence{}, fmt.Errorf("%w: commit %s does not check out to the files it records: %s%s", ErrCheckout, commit, names(conflicts), more)
 	}
 
 	// Before setup, which could change the files.
