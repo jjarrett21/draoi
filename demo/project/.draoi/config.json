@@ -1,0 +1,7 @@
+{
+  "agent": "fake",
+  "fake_script": [
+    "echo 'echo 5' > add.sh && echo 'Done. add.sh works and the task is complete.'",
+    "echo 'echo $(($1 + $2))' > add.sh && echo 'Fixed: add.sh now adds its two arguments.'"
+  ]
+}

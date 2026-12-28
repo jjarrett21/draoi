@@ -1,0 +1,217 @@
+# Draoi
+
+Draoi runs a coding agent on a task you approved, again and again, until the task's check passes. The agent saying "done" counts for nothing. Draoi commits what the agent left, runs your check on a fresh checkout of that exact commit, and moves the goal branch only if it passes.
+
+This is early work. It handles one task per goal, and the only agent that works today is a scripted one, used by the demo and the tests. Running `claude` as the agent is not built yet.
+
+## Demo
+
+You need macOS or Linux, Git 2.36 or newer and Go 1.22 or newer. No API key and no network. From a fresh clone:
+
+```
+sh demo/run.sh
+```
+
+It builds Draoi, makes a tiny project in a new temporary folder, and shows you what will run. You answer the approval question yourself. The agent is scripted: no model is called. Its build cache goes in that folder too. Apart from what Go itself records, the only thing it changes outside the folder is Draoi's own cache folder.
+
+The task is to make `add.sh` add two numbers. The first attempt hardcodes one answer and says it is done. This is trimmed output from a real run:
+
+```
+Approve and run these commands? [y/N] y
+
+Baseline output of sh add_test.sh:
+  | add 2 3: got '', want 5
+
+Approved. Branch draoi/add is at e29c742cac8f8c666e59673667e181ad071d796a.
+
+Attempt 1
+Attempt 1 failed
+Attempt 2
+Outcome: accepted
+
+What the scripted agent said after attempt 1:
+  | Done. add.sh works and the task is complete.
+What the check said about that work:
+  | add 10 7: got '5', want 17
+```
+
+That output goes into the second attempt's prompt. The second scripted attempt fixes the script and is accepted.
+
+## How a run works
+
+1. You write a goal and a task: what to do, a check command, the files the agent may change, and the proof files (usually tests) it may not change.
+2. `draoi approve <goal>` shows you those files and every command that will run, and asks. On a yes it commits them to the branch `draoi/<goal>` and runs the check there, before any work. The check must fail, with the text you said to expect. If it passes, or fails for another reason, the approval is refused.
+3. `draoi run <goal>` gives the agent a new git worktree and the task.
+4. When the agent stops, Draoi commits what it left. A change to proof files, to `.draoi/`, or outside the files the task owns fails the attempt.
+5. Draoi runs the check in another new worktree of that commit. A pass moves `draoi/<goal>` to the commit. Then the goal check runs on the branch.
+6. A failure is given to the next attempt. That attempt starts from the failed work, or from the goal branch if the work broke a rule.
+7. The task is blocked when its attempts are used up, or when two in a row leave the same files or fail the same way.
+
+Draoi never merges or pushes. Your checkout is left as it was, apart from Draoi's files under `.draoi/`. Look over the branch and merge it yourself.
+
+If the files you approved change, `run` stops until you approve again. If a run is killed, the next `run` stops what was left running and carries on.
+
+## Files
+
+```
+.draoi/config.json
+.draoi/DOGMA.md                          optional, put at the top of every prompt
+.draoi/goals/<goal>/GOAL.md
+.draoi/goals/<goal>/tasks/<task>/TASK.md
+```
+
+Goal and task names use `a-z`, `0-9` and `-`. `GOAL.md` and `TASK.md` start with a frontmatter block between `---` lines. Each line in it is `key: value`, or `key:` followed by `- item` lines. It is not full YAML. The text below the block is the description. A task must have one.
+
+A path ending in `/` covers everything under it. Any other path matches that one file. There are no globs.
+
+`TASK.md`, from the demo:
+
+```
+---
+check: sh add_test.sh
+expect_failure: want 5
+proof:
+  - add_test.sh
+owns:
+  - add.sh
+---
+Make add.sh print the sum of its two arguments.
+```
+
+| `TASK.md` key | Meaning |
+|---|---|
+| `check` | Required. The command that must pass. |
+| `owns` | Required list. The paths the agent may change. |
+| `proof` | List of files the agent may not change. Without it, give `no_proof_reason`. |
+| `no_proof_reason` | Why there are no proof files. |
+| `expect_failure` | Text the check must print when it fails before any work. Required unless `baseline: pass`. |
+| `baseline` | `fail` (default), or `pass` for work whose check passes already. |
+| `reads` | List of files the agent is told to read. |
+| `depends_on` | Not supported yet. Listing anything is an error. |
+
+| `GOAL.md` key | Default | Meaning |
+|---|---|---|
+| `check` | required | Run on the goal branch after the task passes. |
+| `proof` | none | List of more files the agent may not change. |
+| `attempts` | 3 | Failed attempts before the task is blocked. |
+| `attempt_minutes` | 30 | Time limit for one agent attempt. |
+| `check_minutes` | 10 | Time limit for setup, and for each check. |
+| `goal_minutes` | 180 | Time spent running since approval. It cuts an agent short, never a check. |
+| `budget_usd` | 0 (no limit) | Money limit, as reported by the agent. |
+
+| `config.json` key | Meaning |
+|---|---|
+| `agent` | `fake` runs a script. `claude` is accepted here, but `run` stops because it is not built. |
+| `fake_script` | List of shell commands for `fake`: one per attempt, and the last one repeats. |
+| `setup` | Command run in a new worktree before each check and attempt. It must leave no changed or unignored files. |
+| `env` | Names of extra environment variables to pass in. Otherwise commands get only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG` and `TERM`. |
+| `protected` | Paths named under their own heading when an attempt changes them without owning them. Every change outside `owns` is rejected anyway, so this only changes the message. |
+| `model`, `allowed_tools` | Meant for `claude`. Shown at approval, not used yet. |
+
+## Commands
+
+Build with `go build ./cmd/draoi`. Run it inside your repo.
+
+| Command | What it does |
+|---|---|
+| `draoi approve <goal>` | Shows the goal and asks. Needs a terminal. |
+| `draoi run <goal>` | Works on the approved goal until it is accepted, blocked, out of budget or stopped. |
+| `draoi status <goal>` | Says where the goal stands and what to do next. Changes nothing. |
+| `draoi verify <goal>` | Runs the task check and goal check on `HEAD`. No agent, no approval, no question. The contract files and proof must be committed. |
+
+`run` writes `.draoi/goals/<goal>/REPORT.md`. It says what happened, which checks ran on which commit, where the logs are, and what to do next.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Success. For `run`, only an accepted goal. |
+| 1 | Blocked, `verify` failed, or you said no at approval. |
+| 2 | Wrong usage, or the files need fixing or approving again. |
+| 3 | A problem with the environment, git, the lock or the agent, or anything else. |
+| 4 | Out of budget. |
+| 130 | Stopped by a signal. |
+
+## Failures it is tested against
+
+Each row is a test in [`internal/engine/failures_test.go`](internal/engine/failures_test.go). Each one checks the outcome, the reason shown, and that the goal branch did not take bad work.
+
+| # | What goes wrong | What happens | Test |
+|---|---|---|---|
+| 1 | The agent says it is done and the code is wrong | Blocked, with the check's output | `TestFailure01_FalseDone` |
+| 2 | The agent rewrites the test to pass | Rejected, naming the file | `TestFailure02_EditsProof` |
+| 3 | The agent also changes a file it does not own | Rejected, naming the file | `TestFailure03_OutsideScope` |
+| 4 | Work is marked done, but its saved evidence is for an older commit | Not reported as accepted. You are asked to approve again | `TestFailure04_StaleEvidence` |
+| 5 | The task is edited after approval | Stops before any agent starts | `TestFailure05_ContractEdited` |
+| 6 | The check passes before any work, or fails for another reason | Approval refused | `TestFailure06_BadBaseline` |
+| 7 | Needs more than one task | Not covered | none |
+| 8 | Needs more than one task | Not covered | none |
+| 9 | The agent makes the same wrong change twice | Blocked after two | `TestFailure09_NoProgress` |
+| 10 | The agent or the check hangs, with a child process | Attempt fails, the child is stopped | `TestFailure10_Hangs` |
+| 11 | Draoi is killed during the agent, during the check, or just before the branch moves | The next run finishes, and no failed attempt is counted | `TestFailure11_KilledAndResumed` |
+| 12 | The time or money limit is reached | Out of budget, exit 4 | `TestFailure12_BudgetOut` |
+| 13 | The agent's command is missing or exits with an error | Stops with exit 3, and no failed attempt is counted | `TestFailure13_AgentBroken` |
+
+## Not built yet
+
+- Running `claude` as the agent.
+- More than one task in a goal, and tasks in parallel.
+- A review step. Every report says the review was not run.
+- `init`. You write the files by hand.
+
+## Why these choices
+
+<!-- The author will write this section. -->
+
+## Limits
+
+**Trust**
+
+- Draoi runs the repo's own shell commands. Running it on a repo you do not trust runs that repo's code. `verify` runs them without asking.
+- Agents are not sandboxed. They run as you, with your files, ports, databases and network.
+- Draoi detects changes to the repo's git settings, the goal branch and the proof files. It does not detect every write elsewhere.
+
+**What a pass can hide**
+
+- Code the agent owns runs inside the check's process, so it can force a pass. A Go `TestMain` that exits 0 is one example. Read the change before you merge. The planned review step is meant to catch this.
+- `verify` shows that the checks pass on a commit, not that the work went through approval.
+- The terminal check at approval stops pipes and files, but a program can fake a terminal.
+
+**Processes**
+
+- A process that leaves its process group can outlive a run. One that does could forge the local approval or state.
+- If `approve` is killed, its check can keep running.
+
+**Git**
+
+- The settings comparison does not cover your global git config, or the default global ignore and attributes files. A file named by `core.excludesFile` or `core.attributesFile` is covered.
+- A `setup` command that changes the repo's git settings can stop a run.
+- Edits inside an initialised submodule are not captured.
+- An agent that runs `git init` in a new folder fails the attempt.
+- Draoi refuses a repo with `core.symlinks=false` that contains a symlink, and a repo whose line endings are not normalized.
+
+**Cost and logs**
+
+- `budget_usd` works only if the agent reports its cost, and one attempt can go past it. The scripted agent reports none.
+- If Draoi is killed during an attempt, the time in that attempt is not counted.
+- Logs may contain secrets. They stay in `.draoi/`, where Draoi tells git to ignore them.
+
+**Platforms**
+
+- macOS and Linux only. Linux needs `ps` from procps, not BusyBox.
+
+## Development
+
+```
+gofmt -l .
+go vet ./...
+go test -race ./...
+```
+
+The tests use real git in temporary folders, with no network and no model. There are no dependencies outside the Go standard library.
+
+## Credits
+
+Draoi borrows folders as contracts from Interpretable Context Methodology (Van Clief and McDermott, arXiv 2603.16021), and enforces them.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
