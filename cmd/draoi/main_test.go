@@ -114,17 +114,40 @@ func TestRunHangup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cmd.Process.Kill()
-	for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
-		if _, err := os.Stat(marker); err == nil {
-			break
-		}
-		if time.Since(start) > 20*time.Second {
-			t.Fatal("the agent did not start")
-		}
-	}
+	waitFor(t, marker)
 	cmd.Process.Signal(syscall.SIGHUP)
 	cmd.Wait()
 	if code := cmd.ProcessState.ExitCode(); code != 1 {
 		t.Errorf("exit %d: %s", code, cmd.ProcessState)
+	}
+}
+
+// Under nohup a hangup changes nothing.
+func TestRunNohup(t *testing.T) {
+	bin := build(t)
+	marker := filepath.Join(t.TempDir(), "started")
+	root := approvedRepo(t, "touch "+marker+" && sleep 2 && mkdir -p src && touch src/done")
+	cmd := exec.Command("nohup", bin, "run", "g")
+	cmd.Dir = root
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	waitFor(t, marker)
+	cmd.Process.Signal(syscall.SIGHUP)
+	if err := cmd.Wait(); err != nil {
+		t.Errorf("run under nohup: %v", err)
+	}
+}
+
+func waitFor(t *testing.T, path string) {
+	t.Helper()
+	for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Since(start) > 20*time.Second {
+			t.Fatal("the agent did not start")
+		}
 	}
 }

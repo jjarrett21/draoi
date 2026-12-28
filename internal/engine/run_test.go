@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -608,11 +609,13 @@ func TestRun_Cancel(t *testing.T) {
 			go func() {
 				for ctx.Err() == nil {
 					if _, err := os.Stat(marker); err == nil {
-						if c.want == context.Canceled {
-							during, _ = store.Open(root, "g").LoadTask("t")
-							cancel()
+						if c.want != context.Canceled {
+							return
 						}
-						return
+						if during, _ = store.Open(root, "g").LoadTask("t"); during.PID != 0 {
+							cancel()
+							return
+						}
 					}
 					time.Sleep(10 * time.Millisecond)
 				}
@@ -894,7 +897,8 @@ func TestRun_StoppedAttemptIsNotAStartPoint(t *testing.T) {
 
 func TestRun_LongReasonsAreCapped(t *testing.T) {
 	many := func(last string) string {
-		return `i=0; while [ $i -lt 400 ]; do touch "out-$(printf %060d $i)"; i=$((i+1)); done; touch ` + last
+		// The shell's own redirection, so that there is no process per file.
+		return `for f in $(awk 'BEGIN { for (i = 0; i < 400; i++) printf "out-%060d ", i }') ` + last + `; do : > "$f"; done`
 	}
 	// The two reasons differ only past the cut, so they are not the same failure.
 	root := approved(t, goal{}, many("zz1"), many("zz2"), good)
@@ -947,9 +951,9 @@ func TestRun_LateErrorIsNotATimeout(t *testing.T) {
 
 // A run on finished work runs the task check again.
 func TestRun_DoneTaskIsCheckedAgain(t *testing.T) {
-	for name, c := range map[string]struct{ then, want string }{
-		"fails":            {"echo gone; exit 1", "no longer passes"},
-		"changes settings": {"git config core.autocrlf true", "git settings changed"},
+	for name, c := range map[string]struct{ then, want, next string }{
+		"fails":            {"echo gone; exit 1", "no longer passes", "draoi approve g"},
+		"changes settings": {"git config core.autocrlf true", "git settings changed", "draoi run g"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			flag := filepath.Join(t.TempDir(), "flag")
@@ -963,6 +967,7 @@ func TestRun_DoneTaskIsCheckedAgain(t *testing.T) {
 			write(t, flag, "")
 			outcome, calls, err := runGoal(t, root)
 			wantError(t, err, c.want)
+			wantNext(t, root, c.next)
 			if outcome != "" || calls != 0 || strings.Contains(report(t, root), "accepted") {
 				t.Errorf("outcome %q, %d calls\n%s", outcome, calls, report(t, root))
 			}
@@ -1042,13 +1047,114 @@ func TestRun_CheckLogSwappedForAPipe(t *testing.T) {
 	})
 }
 
-func TestComparable_WorktreeNames(t *testing.T) {
-	text := func(name, other string) string {
-		return "git add: /c/draoi/abc/" + name + "/f: .git/worktrees/" + name + "/index; /c/draoi/abc/" + other + " .git/worktrees/" + other + " in 3ms"
+func hashOf(t *testing.T, reason, log, worktree string) string {
+	t.Helper()
+	sum, err := failureHash(reason, io.NewSectionReader(strings.NewReader(log), 0, int64(len(log))), worktree)
+	if err != nil {
+		t.Fatal(err)
 	}
-	a := comparable(text("0000000000000001", "000000000000000a"), "/c/draoi/abc/0000000000000001")
-	b := comparable(text("0000000000000002", "000000000000000b"), "/c/draoi/abc/0000000000000002")
-	if a != b {
-		t.Errorf("%q\n%q", a, b)
+	return sum
+}
+
+func TestFailureHash(t *testing.T) {
+	// Each failure has its own worktree names, the check's shown only by its path.
+	text := func(mine, checks, took string) string {
+		return "git add: /c/abc/" + mine + "/f: .git/worktrees/" + mine + "/index; .git/worktrees/" + checks + " /c/abc/" + checks + " in " + took
 	}
+	one, two := "0000000000000001", "0000000000000002"
+	a := text(one, "000000000000000a", "3ms")
+	b := text(two, "000000000000000b", "1234.5µs")
+	same := func(logA, logB string) bool {
+		return hashOf(t, "r", logA, "/c/abc/"+one) == hashOf(t, "r", logB, "/c/abc/"+two)
+	}
+	if !same(a, b) || hashOf(t, a, "", "/c/abc/"+one) != hashOf(t, b, "", "/c/abc/"+two) {
+		t.Error("identical failures differ")
+	}
+	// Every match in turn lies across the end of what is read at once.
+	for _, at := range []int{hashChunk, 2 * hashChunk} {
+		for shift := 0; shift < len(a)+8; shift++ {
+			pad := strings.Repeat("x\n", at)[:at-shift]
+			if !same(pad+a+"\ntail", pad+b+"\ntail") {
+				t.Fatalf("differ with the text %d bytes before %d", shift, at)
+			}
+			// "5s" at a boundary is not a duration when a word goes on.
+			if same(pad+"z 5seconds", pad+"z 7seconds") {
+				t.Fatalf("5seconds read as a duration %d bytes before %d", shift, at)
+			}
+		}
+	}
+	long := strings.Repeat("7", 5*hashChunk)
+	if !same(long, long) || same(long, long+"8") || same("a\n"+long, "b\n"+long) {
+		t.Error("a log with nowhere to split is not hashed whole")
+	}
+}
+
+// Output above what is shown still tells two failures apart.
+func TestRun_FailuresDifferAboveTheCut(t *testing.T) {
+	root := approved(t, goal{proof: "test -f src/done || { echo not yet; cat src/n 2>/dev/null; awk 'BEGIN { for (i = 0; i < 300; i++) print \"same\" }'; exit 1; }\n"},
+		"mkdir -p src && echo first > src/n", "echo second > src/n", good)
+	mustRun(t, root, Accepted, 3)
+}
+
+// A commit that cannot be set up is left behind for the goal branch.
+func TestRun_SetupFailureOnAStartCommitRestartsClean(t *testing.T) {
+	root := approved(t, goal{setup: "test ! -e src/broken"}, "mkdir -p src && touch src/broken && sleep 30", "true", "test ! -e src && "+good)
+	shortAttempts(t, 2*time.Second)
+	outcome, calls, err := runGoal(t, root)
+	wantError(t, err, "setup")
+	if st := state(t, root); outcome != "" || calls != 1 || !st.RestartClean || st.Counted != 1 {
+		t.Fatalf("outcome %q, %d calls, state %+v", outcome, calls, st)
+	}
+	mustRun(t, root, Accepted, 1)
+}
+
+func TestRun_LostAttemptRefStartsFromTheGoalBranch(t *testing.T) {
+	root := approved(t, goal{}, bad, "git update-ref -d refs/draoi/g/t/1; exit 1", "test ! -e src && "+good)
+	outcome, calls, err := runGoal(t, root)
+	wantError(t, err, "could not run")
+	if outcome != "" || calls != 2 {
+		t.Fatalf("outcome %q, %d calls", outcome, calls)
+	}
+	mustRun(t, root, Accepted, 1)
+}
+
+// The branch has moved but the state on disk does not know: the report's own
+// commands must get out of that.
+func TestRun_StateNotSavedAfterTheBranchMoved(t *testing.T) {
+	skipRoot(t)
+	root := approved(t, goal{}, good)
+	base := tip(t, root)
+	dir := filepath.Join(root, ".draoi/goals/g/tasks/t")
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		// Evidence is the last thing saved before the branch moves.
+		for {
+			if _, err := os.Stat(attemptFile(root, 1, "evidence.json")); err == nil {
+				os.Chmod(dir, 0o500)
+				return
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(50 * time.Microsecond):
+			}
+		}
+	}()
+	outcome, _, err := runGoal(t, root)
+	wantError(t, err, "permission denied")
+	if outcome != "" || tip(t, root) == base {
+		t.Fatalf("outcome %q, branch moved: %v", outcome, tip(t, root) != base)
+	}
+	undo := "git update-ref refs/heads/draoi/g " + base
+	wantNext(t, root, "already holds work that passed the task check", undo, "draoi approve g")
+
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, strings.Fields(undo)[1:]...)
+	mustApprove(t, root)
+	// Attempt numbers go on, and the script repeats its last entry.
+	mustRun(t, root, Accepted, 1)
 }

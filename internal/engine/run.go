@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -10,7 +9,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -62,7 +60,8 @@ type run struct {
 	before   float64 // seconds spent before this run
 
 	moved bool   // the goal branch holds passing work: the task is not pending again
-	held  bool   // the task check has passed on the goal branch, and the goal check is on
+	held  bool   // the goal branch holds work that passed the task check
+	next  string // what to do about an error, where the report's usual advice is wrong
 	dir   string // the current attempt's worktree
 
 	checks []checked
@@ -287,8 +286,11 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	start := r.tip
 	// Only a counted attempt's commit: a stopped one may not even set up (R15).
 	if r.st.LastCounted > 0 && !r.st.RestartClean {
-		var err error
-		if start, err = r.repo.Resolve(r.attemptRef(r.st.LastCounted)); err != nil {
+		commit, err := r.repo.Resolve(r.attemptRef(r.st.LastCounted))
+		switch {
+		case err == nil:
+			start = commit
+		case !errors.Is(err, gitx.ErrNoRef): // a lost ref leaves the goal branch
 			return "", err
 		}
 	}
@@ -310,6 +312,10 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	}
 	defer log.Close()
 	if err := r.setup(ctx, dir, log); err != nil {
+		// The commit may be why. Saved with the reset to pending.
+		if start != r.tip && errors.Is(err, gate.ErrEnvironment) {
+			r.st.RestartClean = true
+		}
 		return "", err
 	}
 	text := prompt(r.dogma, r.task, r.st.LastFailure)
@@ -364,7 +370,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		return "", cerr
 	}
 	if err != nil {
-		return r.fail("the work could not be committed: "+err.Error(), "", "", true, false)
+		return r.fail("the work could not be committed: "+err.Error(), nil, "", true, false)
 	}
 	if err := r.repo.MoveRef(r.attemptRef(n), commit, ""); err != nil {
 		return "", err
@@ -376,10 +382,10 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if ok, err := r.repo.Descends(commit, r.tip); err != nil {
 		return "", err
 	} else if !ok {
-		return r.fail("the attempt's commit does not descend from the goal branch: history was rewritten", "", tree, true, false)
+		return r.fail("the attempt's commit does not descend from the goal branch: history was rewritten", nil, tree, true, false)
 	}
 	if timedOut {
-		return r.fail(fmt.Sprintf("the agent timed out after %s", limit), "", tree, false, true)
+		return r.fail(fmt.Sprintf("the agent timed out after %s", limit), nil, tree, false, true)
 	}
 	r.st.Status = store.Verifying
 	if err := r.save(); err != nil {
@@ -391,10 +397,10 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	if len(changed) == 0 {
-		return r.fail("no changes", "", tree, false, false)
+		return r.fail("no changes", nil, tree, false, false)
 	}
 	if err := gate.Scope(changed, r.g, r.task, r.cfg); err != nil {
-		return r.fail(err.Error(), "", tree, true, false)
+		return r.fail(err.Error(), nil, tree, true, false)
 	}
 	checkLog := filepath.Join(files, "check.log")
 	cl, err := create(checkLog)
@@ -411,7 +417,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		return "", errors.Join(err, checkErr)
 	}
 	if errors.Is(checkErr, gate.ErrCheckout) && !errors.Is(checkErr, gate.ErrEnvironment) {
-		return r.fail(checkErr.Error(), "", tree, true, false)
+		return r.fail(checkErr.Error(), nil, tree, true, false)
 	}
 	if checkErr != nil {
 		return "", checkErr
@@ -421,20 +427,21 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	if !ev.Proves(commit, r.approval.Hash) {
-		output, err := tail(cl)
-		if err != nil {
-			return "", err
-		}
-		return r.fail("the check "+describe(ev, r.approval.Hash), output, tree, false, false)
+		return r.fail("the check "+describe(ev, r.approval.Hash), cl, tree, false, false)
 	}
 
-	if err := r.repo.MoveRef(r.ref, commit, r.tip); err != nil {
+	old := r.tip
+	if err := r.repo.MoveRef(r.ref, commit, old); err != nil {
 		return "", err
 	}
-	r.moved, r.tip = true, commit
+	r.moved, r.held, r.tip = true, true, commit
 	r.tries[len(r.tries)-1].result = "passed"
 	r.st.Status, r.st.Reason = store.Accepted, ""
 	if err := r.save(); err != nil {
+		// The state on disk still says verifying: run refuses that, and approve
+		// refuses a branch whose check already passes. Moving it back clears both.
+		r.next = fmt.Sprintf("branch %s already holds work that passed the task check. Fix the problem below, then merge it yourself, or start over with \"git update-ref %s %s\" and \"draoi approve %s\"",
+			strings.TrimPrefix(r.ref, "refs/heads/"), r.ref, old, r.g.ID)
 		return "", err
 	}
 	return r.finish(ctx)
@@ -461,6 +468,10 @@ func (r *run) recheck(ctx context.Context) error {
 	defer log.Close()
 	ev, checkErr := r.check(ctx, "task", r.task.Check, r.tip, log)
 	if err := errors.Join(r.unchanged(), checkErr); err != nil {
+		// Running again only helps with a problem outside the branch.
+		if errors.Is(err, gate.ErrCheckout) && !errors.Is(err, gate.ErrEnvironment) {
+			return needsApproval{err}
+		}
 		return err
 	}
 	if err := r.stayed(); err != nil {
@@ -468,7 +479,7 @@ func (r *run) recheck(ctx context.Context) error {
 	}
 	r.checks = append(r.checks, checked{"task check", ev, path})
 	if !ev.Proves(r.tip, r.approval.Hash) {
-		return fmt.Errorf("branch draoi/%s no longer passes: the task check %s", r.g.ID, describe(ev, r.approval.Hash))
+		return needsApproval{fmt.Errorf("branch draoi/%s no longer passes: the task check %s", r.g.ID, describe(ev, r.approval.Hash))}
 	}
 	return nil
 }
@@ -509,14 +520,28 @@ func (r *run) finish(ctx context.Context) (Outcome, error) {
 }
 
 // fail counts a failed attempt, and blocks the task when the attempts are used
-// up or two in a row got nowhere. output comes from tail. Timeouts all read
-// alike, so only their trees are compared.
-func (r *run) fail(reason, output, tree string, clean, timedOut bool) (Outcome, error) {
+// up or two in a row got nowhere. log is the failed check's, or nil. Timeouts
+// all read alike, so only their trees are compared.
+func (r *run) fail(reason string, log *os.File, tree string, clean, timedOut bool) (Outcome, error) {
 	reason = Visible(reason)
-	// Hashed before the cut, which could make two failures look alike.
-	var sum string
+	var output, sum string
+	var whole *io.SectionReader
+	if log != nil {
+		var err error
+		if output, err = tail(log); err != nil {
+			return "", err
+		}
+		info, err := log.Stat()
+		if err != nil {
+			return "", err
+		}
+		whole = io.NewSectionReader(log, 0, info.Size())
+	}
 	if !timedOut {
-		sum = fmt.Sprintf("%x", sha256.Sum256([]byte(comparable(reason+"\n"+output, r.dir))))
+		var err error
+		if sum, err = failureHash(reason, whole, r.dir); err != nil {
+			return "", err
+		}
 	}
 	same := r.st.Counted > 0 && (tree != "" && tree == r.st.LastTree || sum != "" && sum == r.st.LastFailureHash)
 	reason = head(reason)
@@ -542,23 +567,6 @@ func (r *run) fail(reason, output, tree string, clean, timedOut bool) (Outcome, 
 	}
 	fmt.Fprintf(r.out, "Attempt %d failed\n", r.st.Attempt)
 	return outcome, r.save()
-}
-
-var durations = regexp.MustCompile(`\d+(\.\d+)?(ms|µs|ns|s)\b`)
-
-// comparable removes from a failure what differs between identical ones: the
-// random names of worktrees, wherever git or a check puts them, and durations.
-func comparable(failure, worktree string) string {
-	cache := regexp.QuoteMeta(filepath.Dir(worktree))
-	names := []string{filepath.Base(worktree)}
-	// The check has a worktree of its own, known only by the paths in its output.
-	for _, m := range regexp.MustCompile(cache+`/([0-9a-f]{16})`).FindAllStringSubmatch(failure, -1) {
-		names = append(names, m[1])
-	}
-	for _, n := range names {
-		failure = strings.ReplaceAll(failure, n, "<worktree>")
-	}
-	return durations.ReplaceAllLiteralString(failure, "<duration>")
 }
 
 func (r *run) elapsed() float64 { return r.before + time.Since(r.start).Seconds() }

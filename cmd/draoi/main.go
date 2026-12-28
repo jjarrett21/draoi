@@ -24,7 +24,11 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: draoi approve|run <goal>")
 		return 2
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) { // under nohup it stays ignored
+		signals = append(signals, syscall.SIGHUP)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), signals...)
 	defer stop()
 	if err := commands[args[0]](ctx, args[1]); err != nil {
 		// An error can quote what an agent wrote.

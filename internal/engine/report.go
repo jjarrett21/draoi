@@ -33,6 +33,8 @@ func (r *run) report(outcome Outcome, failed error) error {
 		var stale needsApproval
 		outcome, next = "error", fmt.Sprintf("fix the problem below, then run \"draoi run %s\"", r.g.ID)
 		switch {
+		case r.next != "":
+			next = r.next
 		case errors.Is(failed, store.ErrNotApproved) || errors.As(failed, &stale):
 			next = fmt.Sprintf("fix the problem below, then run \"draoi approve %s\"", r.g.ID)
 		case r.held:
