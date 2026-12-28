@@ -73,6 +73,7 @@ const gitignore = tmpPrefix + `*
 /goals/*/evidence.json
 /goals/*/lock
 /goals/*/REPORT.md
+/goals/*/goal.log
 /goals/*/tasks/*/state.json
 /goals/*/tasks/*/baseline.log
 /goals/*/tasks/*/attempts/*/prompt.md

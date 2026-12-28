@@ -1,0 +1,120 @@
+package engine
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/jjarrett21/draoi/internal/store"
+)
+
+// checked is one check this run ran or relied on.
+type checked struct {
+	title string
+	ev    store.Evidence
+	log   string // "" if none is kept
+}
+
+// tried is one attempt of this run.
+type tried struct {
+	n           int
+	result, why string
+}
+
+// report writes REPORT.md. Everything an agent or a check chose goes through
+// block or name, so that none of it can pass for one of Draoi's own lines.
+func (r *run) report(outcome Outcome, failed error) error {
+	var next string
+	switch {
+	case failed != nil:
+		outcome, next = "error", fmt.Sprintf("fix the problem below, then run \"draoi run %s\"", r.g.ID)
+	case outcome == Accepted:
+		next = "look over branch draoi/" + r.g.ID + " and merge it"
+	case outcome == Blocked:
+		next = fmt.Sprintf("read why below, change the task or the checks, then run \"draoi approve %s\" to try again", r.g.ID)
+	case outcome == OutOfBudget:
+		next = fmt.Sprintf("raise budget_usd in GOAL.md, then run \"draoi approve %s\"", r.g.ID)
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Outcome: %s\nNext: %s\n", outcome, next)
+	if failed != nil {
+		fmt.Fprintf(&b, "\n## What went wrong\n%s", block([]byte(failed.Error())))
+	}
+	if r.why != "" {
+		fmt.Fprintf(&b, "\n## Why\n%s", block([]byte(r.why)))
+	}
+
+	b.WriteString("\n## Checks\n")
+	for _, c := range r.checks {
+		result := "failed"
+		switch {
+		case c.ev.TimedOut:
+			result = "timed out"
+		case c.ev.ExitCode == 0:
+			result = "passed"
+		}
+		log := "not kept"
+		if c.log != "" {
+			log = name(c.log)
+		}
+		fmt.Fprintf(&b, "- %s: %s\n  command: %s\n  commit: %s\n  exit code: %d\n  log: %s\n",
+			c.title, result, name(c.ev.Command), c.ev.Commit, c.ev.ExitCode, log)
+	}
+	if len(r.checks) == 0 {
+		b.WriteString("None were run.\n")
+	}
+
+	fmt.Fprintf(&b, "\n## Attempts\nLast attempt number: %d. Failed since approval: %d.\n", r.st.Attempt, r.st.Counted)
+	for _, t := range r.tries {
+		agentLog := filepath.Join(r.s.AttemptDir(r.task.ID, t.n), "agent.log")
+		fmt.Fprintf(&b, "- attempt %d: %s\n  agent log: %s\n", t.n, t.result, name(agentLog))
+		if t.why != "" {
+			b.WriteString(block([]byte(t.why)))
+		}
+	}
+	if (outcome == Blocked || outcome == OutOfBudget) && r.st.LastFailure != "" {
+		fmt.Fprintf(&b, "\n## Last failure\n%s", block([]byte(r.st.LastFailure)))
+	}
+
+	cost := "not reported by this agent"
+	if r.st.CostKnown {
+		cost = fmt.Sprintf("$%.2f", r.st.CostUSD)
+	}
+	fmt.Fprintf(&b, "\n## Time and cost\nTime: %s since approval\nCost: %s\n\nReview: not run (not built yet)\n",
+		time.Duration(r.elapsed()*float64(time.Second)).Round(time.Second), cost)
+
+	return replace(r.s.ReportPath(), b.String())
+}
+
+// replace writes path by renaming over it, so that a link planted there is not
+// followed.
+func replace(path, content string) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".draoi-tmp-*") // ignored by git
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name()) // nothing left to remove after the rename
+	_, err = f.WriteString(content)
+	if err == nil {
+		err = f.Chmod(0o644)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+// create opens a new file at path, in place of anything already there, never
+// writing through a link.
+func create(path string) (*os.File, error) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+}
