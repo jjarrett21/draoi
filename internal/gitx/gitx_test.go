@@ -27,9 +27,11 @@ func TestMain(m *testing.M) {
 	head, err := r.Head()
 	if err == nil {
 		var dir string
-		if dir, _, err = r.AddWorktree(head); err == nil {
+		var remove func() error
+		if dir, remove, err = r.AddWorktree(head); err == nil {
 			fmt.Println(dir)
 			time.Sleep(time.Minute)
+			err = remove() // holding remove is what holds the lock
 		}
 	}
 	fmt.Println(err)
@@ -111,7 +113,7 @@ func worktree(t *testing.T, r Repo) (string, func() error) {
 
 func commitAll(t *testing.T, r Repo, dir string) string {
 	t.Helper()
-	c, err := r.CommitAll(dir, "attempt")
+	c, err := r.CommitAll(dir, head(t, r), "attempt")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +141,7 @@ func show(t *testing.T, r Repo, commit, path string) string {
 	return git(t, r.Root, "--no-replace-objects", "show", commit+":"+path)
 }
 
-func registered(t *testing.T, r Repo, dir string) bool {
+func listedWorktree(t *testing.T, r Repo, dir string) bool {
 	t.Helper()
 	return strings.Contains(git(t, r.Root, "worktree", "list", "--porcelain"), dir)
 }
@@ -268,7 +270,9 @@ func TestChangedFiles_ModeOnly(t *testing.T) {
 	equal(t, changed(t, r, from, commitAll(t, r, dir)), "base.txt")
 }
 
-func TestChangedFiles_SubmodulePointerDespiteIgnore(t *testing.T) {
+// withSubmodule is a repo with a committed submodule "sm" that every ignore setting hides.
+func withSubmodule(t *testing.T) Repo {
+	t.Helper()
 	sub := newRepo(t)
 	r := newRepo(t)
 	git(t, r.Root, "submodule", "--quiet", "add", sub.Root, "sm")
@@ -277,18 +281,282 @@ func TestChangedFiles_SubmodulePointerDespiteIgnore(t *testing.T) {
 	git(t, r.Root, "config", "diff.ignoreSubmodules", "all")
 	git(t, r.Root, "add", "-A")
 	git(t, r.Root, "commit", "-qm", "sm")
+	return r
+}
+
+// refuses checks that CommitAll fails and names path.
+func refuses(t *testing.T, r Repo, dir, path string) {
+	t.Helper()
+	c, err := r.CommitAll(dir, head(t, r), "attempt")
+	if err == nil || c != "" || !strings.Contains(err.Error(), path) {
+		t.Fatalf("got %q, %v, want an error naming %s", c, err, path)
+	}
+}
+
+func TestCommitAll_Submodule(t *testing.T) {
+	r := withSubmodule(t)
 	from := head(t, r)
+	t.Run("never initialised", func(t *testing.T) {
+		dir, _ := worktree(t, r)
+		if c := commitAll(t, r, dir); c != from {
+			t.Errorf("untouched submodule gave a new commit %s", c)
+		}
+		write(t, filepath.Join(dir, "sm", "new.go"), "package sm\n")
+		refuses(t, r, dir, "sm")
+	})
+	t.Run("initialised", func(t *testing.T) {
+		dir, _ := worktree(t, r)
+		git(t, dir, "submodule", "--quiet", "update", "--init")
+		if c := commitAll(t, r, dir); c != from {
+			t.Errorf("unchanged submodule gave a new commit %s", c)
+		}
+		inner := filepath.Join(dir, "sm")
+		git(t, inner, "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "move", "--allow-empty")
+		refuses(t, r, dir, "sm")
+		git(t, dir, "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qam", "agent", "--allow-empty")
+		refuses(t, r, dir, "sm")
+	})
+	t.Run("replaced by a file", func(t *testing.T) {
+		dir, _ := worktree(t, r)
+		if err := os.RemoveAll(filepath.Join(dir, "sm")); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(dir, "sm"), "now a file")
+		if got := show(t, r, commitAll(t, r, dir), "sm"); got != "now a file" {
+			t.Errorf("sm is %q", got)
+		}
+	})
+	t.Run("removed", func(t *testing.T) {
+		dir, _ := worktree(t, r)
+		if err := os.RemoveAll(filepath.Join(dir, "sm")); err != nil {
+			t.Fatal(err)
+		}
+		equal(t, changed(t, r, from, commitAll(t, r, dir)), "sm")
+	})
+}
+
+func TestCommitAll_NestedRepo(t *testing.T) {
+	commit := func(t *testing.T, dir string) {
+		git(t, dir, "add", "-A")
+		git(t, dir, "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "n")
+	}
+	cases := map[string]func(t *testing.T, r Repo, dir string){
+		"uncommitted": func(t *testing.T, r Repo, dir string) {},
+		"no commit":   nil,
+		"agent committed": func(t *testing.T, r Repo, dir string) {
+			git(t, dir, "add", "-A")
+			git(t, dir, "commit", "-qm", "agent")
+		},
+		"ignore=all": func(t *testing.T, r Repo, dir string) {
+			write(t, filepath.Join(dir, ".gitmodules"), "[submodule \"n\"]\n\tpath = pkg/app\n\turl = ./x\n\tignore = all\n")
+		},
+	}
+	for name, after := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newRepo(t)
+			dir, _ := worktree(t, r)
+			inner := filepath.Join(dir, "pkg", "app")
+			write(t, filepath.Join(inner, "main.go"), "package main\n")
+			git(t, inner, "init", "-q")
+			if after != nil {
+				commit(t, inner)
+				after(t, r, dir)
+			}
+			refuses(t, r, dir, "pkg/app")
+		})
+	}
+	t.Run("ignored", func(t *testing.T) {
+		r := newRepo(t)
+		dir, _ := worktree(t, r)
+		inner := filepath.Join(dir, "x.ignored")
+		write(t, filepath.Join(inner, "f"), "")
+		git(t, inner, "init", "-q")
+		commit(t, inner)
+		if c := commitAll(t, r, dir); c != head(t, r) {
+			t.Errorf("new commit %s", c)
+		}
+	})
+	t.Run("inside a tracked folder", func(t *testing.T) {
+		r := newRepo(t)
+		write(t, filepath.Join(r.Root, "d", "f"), "f")
+		git(t, r.Root, "add", "-A")
+		git(t, r.Root, "commit", "-qm", "d")
+		dir, _ := worktree(t, r)
+		git(t, filepath.Join(dir, "d"), "init", "-q")
+		write(t, filepath.Join(dir, "d", "new"), "n")
+		// Either the new file is committed or the call says why not.
+		c, err := r.CommitAll(dir, head(t, r), "attempt")
+		if err == nil && show(t, r, c, "d/new") != "n" {
+			t.Error("d/new was left out")
+		}
+	})
+}
+
+func TestCommitAll_Unreadable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads everything")
+	}
+	lock := func(t *testing.T, path string, mode os.FileMode) {
+		t.Helper()
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(path, 0o755) })
+	}
+	cases := map[string]struct {
+		path string
+		mode os.FileMode
+	}{
+		"tracked folder":   {"d", 0},
+		"new folder":       {"n", 0},
+		"unsearchable":     {"d", 0o600},
+		"new file":         {"n/g", 0},
+		"tracked file":     {"d/f", 0},
+		"ignored is fine":  {"x.ignored", 0},
+		"ignored file too": {"y.ignored", 0},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newRepo(t)
+			write(t, filepath.Join(r.Root, "d", "f"), "f")
+			git(t, r.Root, "add", "-A")
+			git(t, r.Root, "commit", "-qm", "d")
+			dir, _ := worktree(t, r)
+			write(t, filepath.Join(dir, "d", "f"), "edited")
+			write(t, filepath.Join(dir, "n", "g"), "g")
+			write(t, filepath.Join(dir, "x.ignored", "f"), "")
+			write(t, filepath.Join(dir, "y.ignored"), "")
+			lock(t, filepath.Join(dir, c.path), c.mode)
+			if strings.Contains(c.path, "ignored") {
+				commitAll(t, r, dir)
+				return
+			}
+			named := c.path
+			if c.mode != 0 {
+				named = "d"
+			}
+			refuses(t, r, dir, named)
+		})
+	}
+}
+
+func TestCommitAll_WorktreeConfigIgnored(t *testing.T) {
+	r := newRepo(t)
+	git(t, r.Root, "config", "extensions.worktreeConfig", "true")
 	dir, _ := worktree(t, r)
-	// The agent initialises the submodule and moves it.
-	git(t, dir, "submodule", "--quiet", "update", "--init")
-	inner := filepath.Join(dir, "sm")
-	git(t, inner, "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "move", "--allow-empty")
-	moved := commitAll(t, r, dir)
-	equal(t, changed(t, r, from, moved), "sm")
-	if err := os.RemoveAll(inner); err != nil {
+	git(t, dir, "config", "--worktree", "core.fileMode", "false")
+	if err := os.Chmod(filepath.Join(dir, "base.txt"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	equal(t, changed(t, r, moved, commitAll(t, r, dir)), "sm")
+	equal(t, changed(t, r, head(t, r), commitAll(t, r, dir)), "base.txt")
+}
+
+func TestCommitAll_TamperedRegistration(t *testing.T) {
+	cases := map[string]func(t *testing.T, r Repo, admin string){
+		"folder is a link to .git": func(t *testing.T, r Repo, admin string) {
+			if err := os.RemoveAll(admin); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(r.Root, ".git"), admin); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"HEAD is a link": func(t *testing.T, r Repo, admin string) {
+			if err := os.Remove(filepath.Join(admin, "HEAD")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(r.Root, ".git", "HEAD"), filepath.Join(admin, "HEAD")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"names another worktree": func(t *testing.T, r Repo, admin string) {
+			write(t, filepath.Join(admin, "gitdir"), filepath.Join(r.Root, ".git")+"\n")
+		},
+	}
+	for name, damage := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newRepo(t)
+			dir, _ := worktree(t, r)
+			write(t, filepath.Join(r.Root, "staged"), "s")
+			git(t, r.Root, "add", "staged")
+			before := git(t, r.Root, "status", "--porcelain")
+			damage(t, r, git(t, dir, "rev-parse", "--absolute-git-dir"))
+			write(t, filepath.Join(dir, "new.txt"), "n")
+			if c, err := r.CommitAll(dir, head(t, r), "m"); err == nil {
+				t.Errorf("committed %s", c)
+			}
+			if got := git(t, r.Root, "symbolic-ref", "HEAD"); got != "refs/heads/main" {
+				t.Errorf("the user's HEAD is %s", got)
+			}
+			if got := git(t, r.Root, "status", "--porcelain"); got != before {
+				t.Errorf("the user's index changed: %q", got)
+			}
+		})
+	}
+}
+
+func TestSettingsFingerprint(t *testing.T) {
+	r := newRepo(t)
+	finger := func(t *testing.T) string {
+		t.Helper()
+		f, err := r.SettingsFingerprint()
+		if err != nil || len(f) != 64 {
+			t.Fatalf("%q, %v", f, err)
+		}
+		return f
+	}
+	info := filepath.Join(r.Root, ".git", "info")
+	excludes := filepath.Join(t.TempDir(), "excludes")
+	included := filepath.Join(t.TempDir(), "included")
+	write(t, included, "")
+	git(t, r.Root, "config", "include.path", included)
+	git(t, r.Root, "config", "core.excludesFile", excludes)
+	git(t, r.Root, "config", "core.attributesFile", "attrs") // relative to the root
+	last := finger(t)
+	if again := finger(t); again != last {
+		t.Fatal("changes with nothing changed")
+	}
+	write(t, excludes, "")
+	if finger(t) != last {
+		t.Error("an empty file differs from a missing one")
+	}
+	config := func(args ...string) func() {
+		return func() { git(t, r.Root, append([]string{"config"}, args...)...) }
+	}
+	steps := []struct {
+		name   string
+		change func()
+	}{
+		{"filter", config("filter.x.smudge", "cat")},
+		{"core", config("core.fileMode", "false")},
+		{"include", config("--add", "include.path", "/nonexistent")},
+		{"includeIf", config("includeIf.gitdir:/x/.path", "/nonexistent")},
+		{"diff", config("diff.x.textconv", "cat")},
+		{"merge", config("merge.x.driver", "true")},
+		{"extensions", config("extensions.worktreeConfig", "true")},
+		{"config.worktree", config("--worktree", "core.autocrlf", "true")},
+		{"submodule", config("submodule.sm.ignore", "all")},
+		{"included file", func() { write(t, included, "[core]\n\tfileMode = true\n") }},
+		{"info/attributes", func() { write(t, filepath.Join(info, "attributes"), "* ident\n") }},
+		{"info/exclude", func() { write(t, filepath.Join(info, "exclude"), "new.txt\n") }},
+		{"excludesFile", func() { write(t, excludes, "new.txt\n") }},
+		{"attributesFile", func() { write(t, filepath.Join(r.Root, "attrs"), "* ident\n") }},
+	}
+	for _, s := range steps {
+		s.change()
+		now := finger(t)
+		if now == last {
+			t.Errorf("%s: not noticed", s.name)
+		}
+		last = now
+	}
+	config("branch.main.remote", "origin")()
+	config("branch.main.merge", "refs/heads/main")()
+	config("remote.origin.url", "https://example.invalid/x")()
+	config("user.name", "Someone")()
+	if finger(t) != last {
+		t.Error("branch, remote or user settings changed it")
+	}
 }
 
 func TestChangedFiles_RunsNoDiffPrograms(t *testing.T) {
@@ -406,7 +674,7 @@ func TestCommitAll_IgnoresDotGitInTheWorktree(t *testing.T) {
 		t.Errorf("the user's HEAD moved: %s %s", got, head(t, r))
 	}
 	equal(t, changed(t, r, main, c), "new.txt")
-	if _, err := r.CommitAll(r.Root, "m"); err == nil {
+	if _, err := r.CommitAll(r.Root, main, "m"); err == nil {
 		t.Error("committed in a folder Draoi did not make")
 	}
 }
@@ -545,6 +813,15 @@ func TestDirty(t *testing.T) {
 		t.Fatal(err)
 	}
 	equal(t, got, "base.txt", "new/a b", "new/b", "z.txt")
+
+	mine, _ := worktree(t, r)
+	write(t, filepath.Join(mine, "m"), "")
+	for _, dir := range []string{filepath.Join(r.Root, "new"), mine} {
+		chdir(t, filepath.Dir(dir))
+		if _, err := r.Dirty(filepath.Base(dir)); err != nil {
+			t.Errorf("relative %s: %v", dir, err)
+		}
+	}
 }
 
 func TestRemove_Hostile(t *testing.T) {
@@ -597,7 +874,7 @@ func TestRemove_Hostile(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if exists(dir) || exists(dir+".lock") {
+			if exists(dir) || exists(lockPath(filepath.Dir(dir), filepath.Base(dir))) {
 				t.Error("left in the cache folder")
 			}
 			if list := git(t, r.Root, "worktree", "list", "--porcelain"); strings.Count(list, "worktree ") != 1 {
@@ -648,11 +925,11 @@ func TestPruneWorktrees(t *testing.T) {
 	if err := r.PruneWorktrees(); err != nil {
 		t.Fatal(err)
 	}
-	if !exists(held) || !registered(t, r, held) {
+	if !exists(held) || !listedWorktree(t, r, held) {
 		t.Fatal("removed a worktree another process is using")
 	}
 	for _, dir := range []string{orphan, cleared} {
-		if exists(dir) || registered(t, r, dir) {
+		if exists(dir) || listedWorktree(t, r, dir) {
 			t.Errorf("%s survived", dir)
 		}
 	}
@@ -662,7 +939,7 @@ func TestPruneWorktrees(t *testing.T) {
 	if err := r.PruneWorktrees(); err != nil {
 		t.Fatal(err)
 	}
-	if exists(held) || registered(t, r, held) || exists(held+".lock") {
+	if exists(held) || listedWorktree(t, r, held) || exists(lockPath(cache, filepath.Base(held))) {
 		t.Error("a dead process's worktree survived")
 	}
 	if !exists(mine) || git(t, mine, "rev-parse", "HEAD") != head(t, r) {
@@ -677,7 +954,7 @@ func TestPruneWorktrees_StrayLockNames(t *testing.T) {
 	neighbour := filepath.Join(filepath.Dir(cache), "other-repo", "keep")
 	write(t, neighbour, "k")
 	for _, name := range []string{".lock", "..lock", "...lock"} {
-		write(t, filepath.Join(cache, name), "")
+		write(t, filepath.Join(cache+".locks", name), "")
 	}
 	if err := r.PruneWorktrees(); err != nil {
 		t.Fatal(err)
@@ -698,7 +975,71 @@ func TestCommitAll_WorktreeReplacedByLink(t *testing.T) {
 	if err := os.Symlink(outside, dir); err != nil {
 		t.Fatal(err)
 	}
-	if c, err := r.CommitAll(dir, "m"); err == nil {
+	if c, err := r.CommitAll(dir, head(t, r), "m"); err == nil {
 		t.Errorf("committed files from outside the worktree: %s", c)
+	}
+}
+
+// chdir is t.Chdir, which this Go version does not have.
+func chdir(t *testing.T, dir string) {
+	t.Helper()
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(old) })
+}
+
+func TestLocksAreNotBesideWorktrees(t *testing.T) {
+	r := newRepo(t)
+	dir, _ := worktree(t, r)
+	entries, err := os.ReadDir(filepath.Dir(dir))
+	if err != nil || len(entries) != 1 || !exists(lockPath(filepath.Dir(dir), filepath.Base(dir))) {
+		t.Fatalf("%v, %v", entries, err)
+	}
+}
+
+func TestPruneWorktrees_LeavesTheUsersRegistration(t *testing.T) {
+	cases := map[string]func(t *testing.T, dir string){
+		"plain folder of the same name": func(t *testing.T, dir string) {
+			write(t, filepath.Join(filepath.Dir(dir), "fix", "f"), "")
+		},
+		"agent's own worktree of the same name": func(t *testing.T, dir string) {
+			git(t, dir, "worktree", "add", "-q", "--detach", "../fix")
+		},
+		"agent's own worktree inside its folder": func(t *testing.T, dir string) {
+			git(t, dir, "worktree", "add", "-q", "--detach", "fix")
+		},
+	}
+	for name, agent := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newRepo(t)
+			mine := filepath.Join(t.TempDir(), "fix")
+			git(t, r.Root, "worktree", "add", "-q", "--detach", mine)
+			write(t, filepath.Join(mine, "staged"), "s")
+			git(t, mine, "add", "staged")
+
+			dir, remove := worktree(t, r)
+			agent(t, dir)
+			if err := remove(); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.PruneWorktrees(); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := tryGit(mine, "status", "--porcelain"); err != nil || got != "A  staged" {
+				t.Fatalf("the user's worktree: %q, %v", got, err)
+			}
+			list := git(t, r.Root, "worktree", "list", "--porcelain")
+			if strings.Count(list, "worktree ") != 2 {
+				t.Errorf("want the main and user worktrees only:\n%s", list)
+			}
+			if entries, _ := os.ReadDir(filepath.Dir(dir)); len(entries) != 0 {
+				t.Errorf("left in the cache: %v", entries)
+			}
+		})
 	}
 }

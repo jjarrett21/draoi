@@ -4,13 +4,12 @@
 // worktree's .git file or index, and turns off hooks, fsmonitor, signing and
 // replace refs.
 //
-// Known limit: filter drivers and attributes written into .git by an agent are
-// still applied, because users rely on their own (git-lfs, git-crypt).
+// Filter drivers and attributes in .git are applied, because users rely on their
+// own (git-lfs, git-crypt). SettingsFingerprint shows if an agent changed them.
 package gitx
 
 import (
 	"bytes"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -22,7 +21,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"syscall"
 )
 
 // Repo is a working tree of the user's repo. Root comes from Find.
@@ -108,156 +106,6 @@ func (r Repo) commonDir() (string, error) {
 	return r.git("rev-parse", "--path-format=absolute", "--git-common-dir")
 }
 
-// cacheDir is where this repo's worktrees live. It may not exist yet.
-func (r Repo) cacheDir() (string, error) {
-	base, err := os.UserCacheDir()
-	if err != nil {
-		return "", err
-	}
-	base = filepath.Join(base, "draoi")
-	if err := os.MkdirAll(base, 0o700); err != nil {
-		return "", err
-	}
-	if base, err = filepath.EvalSymlinks(base); err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256([]byte(r.Root))
-	return filepath.Join(base, hex.EncodeToString(sum[:6])), nil
-}
-
-// AddWorktree checks commit out, detached, in a new folder under the cache.
-// An flock beside the folder, held until remove, keeps PruneWorktrees off it.
-func (r Repo) AddWorktree(commit string) (dir string, remove func() error, err error) {
-	if commit, err = r.Resolve(commit); err != nil {
-		return "", nil, err
-	}
-	common, err := r.commonDir()
-	if err != nil {
-		return "", nil, err
-	}
-	cache, err := r.cacheDir()
-	if err != nil {
-		return "", nil, err
-	}
-	if err := os.MkdirAll(cache, 0o700); err != nil {
-		return "", nil, err
-	}
-	b := make([]byte, 8)
-	if _, err := rand.Read(b); err != nil {
-		return "", nil, err
-	}
-	dir = filepath.Join(cache, hex.EncodeToString(b))
-	lock, err := lockFile(dir+".lock", syscall.LOCK_EX)
-	if err != nil {
-		return "", nil, err
-	}
-	remove = func() error {
-		err := drop(common, dir)
-		if err == nil {
-			os.Remove(dir + ".lock")
-			lock.Close()
-		}
-		return err
-	}
-	// Relative paths would hide the worktree from PruneWorktrees.
-	if _, err := r.git("-c", "worktree.useRelativePaths=false", "worktree", "add", "--detach", dir, commit); err != nil {
-		return "", nil, errors.Join(err, remove())
-	}
-	return dir, remove, nil
-}
-
-// lockFile opens and flocks path, retrying if a holder deleted it meanwhile.
-func lockFile(path string, how int) (*os.File, error) {
-	for {
-		// os.OpenFile sets close-on-exec, so an agent does not inherit the lock.
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-		if err != nil {
-			return nil, err
-		}
-		if err := syscall.Flock(int(f.Fd()), how); err != nil {
-			f.Close()
-			return nil, fmt.Errorf("lock %s: %w", path, err)
-		}
-		held, err1 := f.Stat()
-		named, err2 := os.Stat(path)
-		if err1 == nil && err2 == nil && os.SameFile(held, named) {
-			return f, nil
-		}
-		f.Close()
-	}
-}
-
-// drop deletes a worktree Draoi made and its registration, whatever state the
-// agent left them in. git's own remove refuses locked or damaged worktrees.
-func drop(common, dir string) error {
-	// Agents can take away write permission. WalkDir does not follow links.
-	filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if d != nil && d.IsDir() {
-			os.Chmod(path, 0o700) // a failure shows in RemoveAll
-		}
-		return nil
-	})
-	if err := os.RemoveAll(dir); err != nil {
-		return err
-	}
-	return os.RemoveAll(filepath.Join(common, "worktrees", filepath.Base(dir)))
-}
-
-// PruneWorktrees removes the worktrees in this repo's cache folder that no live run holds.
-func (r Repo) PruneWorktrees() error {
-	common, err := r.commonDir()
-	if err != nil {
-		return err
-	}
-	cache, err := r.cacheDir()
-	if err != nil {
-		return err
-	}
-	names := map[string]bool{}
-	entries, err := os.ReadDir(cache)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	for _, e := range entries {
-		names[strings.TrimSuffix(e.Name(), ".lock")] = true
-	}
-	// A cleared cache leaves registrations with no folder.
-	worktrees, err := r.worktrees()
-	if err != nil {
-		return err
-	}
-	for _, w := range worktrees {
-		if filepath.Dir(w.path) == cache {
-			names[filepath.Base(w.path)] = true
-		}
-	}
-	if len(names) == 0 {
-		return nil
-	}
-	if err := os.MkdirAll(cache, 0o700); err != nil {
-		return err
-	}
-	var errs []error
-	for name := range names {
-		if name == "" || name == "." || name == ".." {
-			continue // a stray ".lock" file must not point the delete at a parent folder
-		}
-		dir := filepath.Join(cache, name)
-		lock, err := lockFile(dir+".lock", syscall.LOCK_EX|syscall.LOCK_NB)
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			continue // in use
-		}
-		if err == nil {
-			if err = drop(common, dir); err == nil {
-				err = os.Remove(dir + ".lock")
-			}
-			lock.Close()
-		}
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
-}
-
 type listed struct {
 	path, branch string
 	prunable     bool // the folder is gone
@@ -283,30 +131,45 @@ func (r Repo) worktrees() ([]listed, error) {
 	return all, nil
 }
 
-// at returns the options that point git at the worktree dir. For one of
-// Draoi's, the agent may have rewritten dir/.git, so it is not read.
-func (r Repo) at(dir string) (args, env []string, ours bool, err error) {
+// at returns the absolute form of dir and how to point git, run there, at it.
+// For one of Draoi's worktrees the agent may have rewritten dir/.git, so it is
+// not read, and admin, its registration, must still be the one Draoi made.
+func (r Repo) at(dir string) (abs, admin string, args, env []string, err error) {
+	if abs, err = filepath.Abs(dir); err != nil {
+		return
+	}
 	cache, err := r.cacheDir()
-	if err != nil || filepath.Dir(dir) != cache {
-		return []string{"-C", dir}, nil, false, err
+	if err != nil || filepath.Dir(abs) != cache {
+		return
 	}
 	common, err := r.commonDir()
 	if err != nil {
-		return nil, nil, false, err
+		return
 	}
-	admin := filepath.Join(common, "worktrees", filepath.Base(dir))
-	args = []string{"--git-dir=" + admin, "--work-tree=" + dir, "-c", "core.bare=false"}
-	return args, []string{"GIT_COMMON_DIR=" + common}, true, nil
+	admin = filepath.Join(common, "worktrees", filepath.Base(abs))
+	// A link to .git here would have Draoi write the user's HEAD and index.
+	if info, e := os.Lstat(admin); e != nil || !info.IsDir() || registered(admin) != abs {
+		err = fmt.Errorf("the git registration of %s was changed: %s", abs, admin)
+		return
+	}
+	args = []string{"--git-dir=" + admin, "--work-tree=" + abs, "-c", "core.bare=false"}
+	return abs, admin, args, []string{"GIT_COMMON_DIR=" + common}, nil
 }
 
 // CommitAll commits everything not ignored in a worktree from AddWorktree, on
-// top of its HEAD, and leaves HEAD detached there. No branch moves.
-func (r Repo) CommitAll(dir, message string) (string, error) {
-	at, env, ours, err := r.at(dir)
+// top of its HEAD, and leaves HEAD detached there. No branch moves. base is the
+// commit the attempt started from.
+//
+// It returns an error rather than leave out a file it can see: one it cannot
+// read, one in a submodule that is not initialised, or one behind a submodule
+// pointer that is new or changed since base (a nested repo, or a moved
+// submodule). Edits inside an initialised submodule are not captured.
+func (r Repo) CommitAll(dir, base, message string) (string, error) {
+	dir, admin, at, env, err := r.at(dir)
 	if err != nil {
 		return "", err
 	}
-	if !ours {
+	if admin == "" {
 		return "", fmt.Errorf("%s is not a Draoi worktree", dir)
 	}
 	git := func(env []string, args ...string) (string, error) {
@@ -315,7 +178,13 @@ func (r Repo) CommitAll(dir, message string) (string, error) {
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
 		return "", fmt.Errorf("worktree %s is no longer a folder", dir) // a link would commit files from elsewhere
 	}
-	admin := strings.TrimPrefix(at[0], "--git-dir=")
+	baseTree, err := r.Tree(base)
+	if err != nil {
+		return "", err
+	}
+	if err := r.resetWorktreeConfig(admin); err != nil {
+		return "", err
+	}
 	head, err := git(env, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
 		return "", err
@@ -335,30 +204,65 @@ func (r Repo) CommitAll(dir, message string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	links := gitlinks(index)
+	ignored, err := git(fresh, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
+	if err != nil {
+		return "", err
+	}
+	nested, err := scan(dir, nulList(ignored), links)
+	if err != nil {
+		return "", err
+	}
 	if _, err := git(fresh, "add", "-A"); err != nil {
 		return "", err
 	}
 	// Newer git's add skips submodules marked ignore=all; update-index does not.
-	for _, entry := range nulList(index) {
-		info, path, _ := strings.Cut(entry, "\t")
-		if !strings.HasPrefix(info, "160000 ") {
-			continue
-		}
-		if _, err := os.Lstat(filepath.Join(dir, path)); errors.Is(err, fs.ErrNotExist) {
-			_, err = git(fresh, "update-index", "--force-remove", "--", path)
-			if err != nil {
+	for path := range links {
+		full := filepath.Join(dir, path)
+		if _, err := os.Lstat(full); errors.Is(err, fs.ErrNotExist) {
+			if _, err := git(fresh, "update-index", "--force-remove", "--", path); err != nil {
 				return "", err
 			}
-		} else if _, err := os.Lstat(filepath.Join(dir, path, ".git")); err == nil {
+		} else if _, err := os.Lstat(filepath.Join(full, ".git")); err == nil {
 			if _, err := git(fresh, "update-index", "--", path); err != nil {
 				return "", err
 			}
-		} // else not initialised: keep the pointer
+		} else if info, err := os.Lstat(full); err == nil && info.IsDir() {
+			if inside, err := os.ReadDir(full); err != nil || len(inside) > 0 {
+				return "", errors.Join(fmt.Errorf("files in submodule %s, which is not initialised, cannot be committed", path), err)
+			}
+		}
 	}
 	tree, err := git(fresh, "write-tree")
 	if err != nil {
 		return "", err
 	}
+
+	now, err := git(env, "ls-tree", "-r", "-z", tree)
+	if err != nil {
+		return "", err
+	}
+	was, err := git(env, "ls-tree", "-r", "-z", baseTree)
+	if err != nil {
+		return "", err
+	}
+	before := gitlinks(was)
+	for path, entry := range gitlinks(now) {
+		if before[path] != entry {
+			return "", fmt.Errorf("%s is a new or moved submodule or nested repository: git would record a pointer, not its files", path)
+		}
+	}
+	// ignore=all can make add skip a nested repo altogether.
+	paths := nulList(now)
+	for _, n := range nested {
+		if !slices.ContainsFunc(paths, func(entry string) bool {
+			_, path, _ := strings.Cut(entry, "\t")
+			return strings.HasPrefix(path, n+"/")
+		}) {
+			return "", fmt.Errorf("%s is a nested repository: its files would not be committed", n)
+		}
+	}
+
 	old, err := r.Tree(head)
 	if err != nil {
 		return "", err
@@ -379,8 +283,84 @@ func (r Repo) CommitAll(dir, message string) (string, error) {
 	if _, err := git(env, "update-ref", "--no-deref", "HEAD", commit); err != nil {
 		return "", err
 	}
-	_, err = git(env, "read-tree", commit)
-	return commit, err
+	if _, err := git(env, "read-tree", commit); err != nil {
+		return "", err
+	}
+	return commit, nil
+}
+
+// resetWorktreeConfig gives the worktree the repo's config.worktree again: the
+// agent can write its own, for example to hide mode changes.
+func (r Repo) resetWorktreeConfig(admin string) error {
+	source, err := r.git("rev-parse", "--path-format=absolute", "--git-path", "config.worktree")
+	if err != nil {
+		return err
+	}
+	own := filepath.Join(admin, "config.worktree")
+	if err := os.Remove(own); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	b, err := os.ReadFile(source)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(own, b, 0o644)
+}
+
+// gitlinks maps each submodule pointer in "ls-files -s -z" or "ls-tree -z"
+// output to its mode and hash.
+func gitlinks(listing string) map[string]string {
+	links := map[string]string{}
+	for _, entry := range nulList(listing) {
+		if info, path, _ := strings.Cut(entry, "\t"); strings.HasPrefix(info, "160000 ") {
+			links[path] = info
+		}
+	}
+	return links
+}
+
+// scan fails on anything not ignored that cannot be read, since git add only
+// warns about some of it and leaves it out. It returns the folders holding a
+// repository of their own.
+func scan(root string, ignored []string, links map[string]string) (nested []string, err error) {
+	skip := map[string]bool{}
+	for _, path := range ignored {
+		skip[strings.TrimSuffix(path, "/")] = true
+	}
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return relErr
+		}
+		if rel != "." && d != nil {
+			if _, link := links[rel]; link || skip[rel] || d.Name() == ".git" {
+				if d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+		}
+		if err == nil && d.IsDir() {
+			if _, e := os.Lstat(filepath.Join(path, ".git")); e == nil && rel != "." {
+				nested = append(nested, rel)
+			}
+		} else if err == nil {
+			if _, err = d.Info(); err == nil && d.Type().IsRegular() {
+				var f *os.File
+				if f, err = os.Open(path); err == nil {
+					f.Close()
+				}
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("cannot read %s, so it would be left out of the commit: %w", rel, err)
+		}
+		return nil
+	})
+	return nested, err
 }
 
 // ChangedFiles lists the paths that differ between two commits' trees.
@@ -438,7 +418,7 @@ func (r Repo) MoveRef(ref, new, old string) error {
 // Dirty lists the files in dir's worktree that differ from HEAD or are
 // untracked and not ignored, relative to the worktree root.
 func (r Repo) Dirty(dir string) ([]string, error) {
-	at, env, _, err := r.at(dir)
+	dir, _, at, env, err := r.at(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -453,4 +433,53 @@ func (r Repo) Dirty(dir string) ([]string, error) {
 	}
 	slices.Sort(files)
 	return files, nil
+}
+
+// SettingsFingerprint is a sha256 over the repo's settings that can make a
+// checkout or commit differ from the real files. Compare it before and after an
+// agent runs. branch.* and remote.* are left out: ordinary pushes change them.
+func (r Repo) SettingsFingerprint() (string, error) {
+	out, err := r.git("config", "--list", "--show-scope", "--includes", "-z")
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	fields := nulList(out) // scope, then "key\nvalue"
+	for i := 0; i+1 < len(fields); i += 2 {
+		section, _, _ := strings.Cut(fields[i+1], ".")
+		switch section {
+		case "filter", "core", "include", "includeif", "diff", "merge", "extensions", "submodule":
+			if fields[i] == "local" || fields[i] == "worktree" {
+				fmt.Fprintf(h, "%q %q\n", fields[i], fields[i+1])
+			}
+		}
+	}
+
+	common, err := r.commonDir()
+	if err != nil {
+		return "", err
+	}
+	files := []string{filepath.Join(common, "info", "attributes"), filepath.Join(common, "info", "exclude")}
+	for _, key := range []string{"core.excludesfile", "core.attributesfile"} {
+		path, err := r.git("config", "--type=path", "--get", key)
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			path = "" // not set
+		} else if err != nil {
+			return "", err
+		} else if path != "" && !filepath.IsAbs(path) {
+			path = filepath.Join(r.Root, path)
+		}
+		files = append(files, path)
+	}
+	for _, path := range files {
+		var b []byte
+		if path != "" {
+			if b, err = os.ReadFile(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return "", err
+			}
+		}
+		fmt.Fprintf(h, "%q %d:%s\n", path, len(b), b)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
