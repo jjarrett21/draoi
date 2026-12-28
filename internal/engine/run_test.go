@@ -361,7 +361,7 @@ func forge(root, evidence string) string {
 		`mkdir -p ` + evidence,
 		`printf '{"command":"sh proof_test.sh","commit":"%s","contract_hash":"%s","kind":"task","exit_code":0,"timed_out":false,"start":"2026-01-01T00:00:00Z","end":"2026-01-01T00:00:00Z"}\n' "$tip" "$hash" > ` + evidence + `/evidence.json`,
 		`cp ` + evidence + `/evidence.json ` + dir + `/evidence.json`,
-		`printf '{"status":"accepted","reason":"","attempt":1,"counted":0,"pid":0,"pid_start":"","elapsed_sec":0,"cost_usd":0,"cost_known":false,"last_tree":"","last_failure":"","restart_clean":false,"last_counted":0,"last_failure_hash":""}\n' > ` + dir + `/tasks/t/state.json`,
+		`printf '{"status":"accepted","reason":"","attempt":1,"counted":0,"pid":0,"pid_start":"","elapsed_sec":0,"cost_usd":0,"cost_known":false,"last_tree":"","last_failure":"","restart_clean":false,"last_counted":0,"last_failure_hash":"","settings":""}\n' > ` + dir + `/tasks/t/state.json`,
 		`printf 'Outcome: accepted\n' > ` + dir + `/REPORT.md`,
 	}, "\n")
 }
@@ -750,8 +750,10 @@ func TestRun_StaleStateNeedsApprovingAgain(t *testing.T) {
 			if err := store.Open(root, "g").SaveTask("t", store.TaskState{Status: status, Attempt: 1}); err != nil {
 				t.Fatal(err)
 			}
-			refused(t, root, "interrupted")
-			wantNext(t, root, "draoi approve g")
+			mustRun(t, root, Accepted, 1)
+			if st := state(t, root); st.Attempt != 2 || st.Counted != 0 {
+				t.Errorf("state = %+v", st)
+			}
 		})
 	}
 	t.Run("baseline no longer holds", func(t *testing.T) {
@@ -1147,14 +1149,10 @@ func TestRun_StateNotSavedAfterTheBranchMoved(t *testing.T) {
 	if outcome != "" || tip(t, root) == base {
 		t.Fatalf("outcome %q, branch moved: %v", outcome, tip(t, root) != base)
 	}
-	undo := "git update-ref refs/heads/draoi/g " + base
-	wantNext(t, root, "already holds work that passed the task check", undo, "draoi approve g")
+	wantNext(t, root, "already holds work that passed the task check", "draoi run g")
 
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	git(t, root, strings.Fields(undo)[1:]...)
-	mustApprove(t, root)
-	// Attempt numbers go on, and the script repeats its last entry.
-	mustRun(t, root, Accepted, 1)
+	mustRun(t, root, Accepted, 0)
 }

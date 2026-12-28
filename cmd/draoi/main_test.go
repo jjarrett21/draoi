@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -12,20 +14,40 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/engine"
+	"github.com/jjarrett21/draoi/internal/proc"
+	"github.com/jjarrett21/draoi/internal/store"
 )
 
-func build(t *testing.T) string {
-	t.Helper()
-	bin := filepath.Join(t.TempDir(), "draoi")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
-	return bin
+var bin string
+
+// TestMain builds the binary once and moves HOME, and so git's global config and
+// the cache folder, to a temporary place for every test, so they can run at once.
+func TestMain(m *testing.M) {
+	os.Exit(func() int {
+		home, err := os.MkdirTemp("", "draoi-home-*")
+		if err != nil {
+			panic(err)
+		}
+		defer os.RemoveAll(home)
+		bin = filepath.Join(home, "draoi")
+		build := exec.Command("go", "build", "-o", bin, ".")
+		if out, err := build.CombinedOutput(); err != nil {
+			panic(fmt.Sprintf("build: %v\n%s", err, out))
+		}
+		for name, value := range map[string]string{
+			"HOME": home, "XDG_CACHE_HOME": filepath.Join(home, "cache"),
+			"XDG_CONFIG_HOME": filepath.Join(home, "config"), "GIT_CONFIG_NOSYSTEM": "1",
+		} {
+			os.Setenv(name, value)
+		}
+		return m.Run()
+	}())
 }
 
 func TestRefusals(t *testing.T) {
-	bin := build(t)
+	t.Parallel()
 	// An empty folder: a refusal must come before the repo is looked for.
 	dir := t.TempDir()
 	for _, c := range []struct {
@@ -33,11 +55,14 @@ func TestRefusals(t *testing.T) {
 		code int
 		want string
 	}{
-		{[]string{"approve", "g"}, 1, "terminal"},
+		{[]string{"approve", "g"}, 2, "terminal"},
 		{[]string{"approve", "--yes", "g"}, 2, "usage"},
 		{[]string{"approve"}, 2, "usage"},
 		{[]string{"run"}, 2, "usage"},
-		{[]string{"run", "g"}, 1, "not in a git"},
+		{[]string{"run", "g"}, 3, "not in a git"},
+		{[]string{"status"}, 2, "usage"},
+		{[]string{"status", "g"}, 3, "not in a git"},
+		{[]string{"verify", "g"}, 3, "not in a git"},
 		{nil, 2, "usage"},
 	} {
 		cmd := exec.Command(bin, c.args...)
@@ -54,45 +79,348 @@ func TestRefusals(t *testing.T) {
 	}
 }
 
-// approvedRepo makes a repo whose goal "g" is approved for the fake agent's script.
-func approvedRepo(t *testing.T, script string) string {
+const (
+	good      = "mkdir -p src && touch src/done"
+	taskCheck = "test -f src/done || { echo not yet; exit 1; }"
+)
+
+type repo struct {
+	goalCheck, taskCheck string
+	front                string // extra GOAL.md lines
+}
+
+func approvedRepo(t *testing.T, script ...string) string { return repo{}.approved(t, script...) }
+
+// approved makes a repo whose goal "g" is approved for the fake agent's script.
+func (r repo) approved(t *testing.T, script ...string) string {
 	t.Helper()
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
-	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-	root := t.TempDir()
+	if r.goalCheck == "" {
+		r.goalCheck = "true"
+	}
+	if r.taskCheck == "" {
+		r.taskCheck = taskCheck
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := json.Marshal(contract.Config{Agent: "fake", FakeScript: script})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for path, content := range map[string]string{
-		".draoi/config.json":             `{"agent":"fake","fake_script":["` + script + `"]}`,
-		".draoi/goals/g/GOAL.md":         "---\ncheck: true\n---\nThe goal.\n",
-		".draoi/goals/g/tasks/t/TASK.md": "---\ncheck: test -f src/done || { echo not yet; exit 1; }\nexpect_failure: not yet\nno_proof_reason: a test\nowns:\n  - src/\n---\nDo it.\n",
+		"base.txt":                       "base\n",
+		".draoi/config.json":             string(config),
+		".draoi/goals/g/GOAL.md":         "---\ncheck: " + r.goalCheck + "\n" + r.front + "---\nThe goal.\n",
+		".draoi/goals/g/tasks/t/TASK.md": "---\ncheck: " + r.taskCheck + "\nexpect_failure: not yet\nno_proof_reason: a test\nowns:\n  - src/\n---\nDo it.\n",
 	} {
-		path = filepath.Join(root, path)
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		write(t, filepath.Join(root, path), content)
 	}
-	for _, args := range [][]string{{"init", "-q"}, {"-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "base", "--allow-empty"}} {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = root
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
+	git(t, root, "init", "-q", "-b", "main")
+	git(t, root, "config", "user.name", "T")
+	git(t, root, "config", "user.email", "t@example.com")
+	git(t, root, "add", "base.txt")
+	git(t, root, "commit", "-qm", "base")
+	approveNow(t, root)
+	return root
+}
+
+func write(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
 	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"--no-optional-locks"}, args...)...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func approveNow(t *testing.T, root string) {
+	t.Helper()
 	if err := engine.Approve(context.Background(), root, "g", strings.NewReader("y\n"), io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	return root
+}
+
+// draoi runs the binary to its end.
+func draoi(t *testing.T, root string, args ...string) (int, string) {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
+	cmd.Dir = root
+	out, _ := cmd.CombinedOutput()
+	t.Logf("draoi %v: %s\n%s", args, cmd.ProcessState, out)
+	return cmd.ProcessState.ExitCode(), string(out)
+}
+
+func wantExit(t *testing.T, root string, want int, args []string, texts ...string) string {
+	t.Helper()
+	code, out := draoi(t, root, args...)
+	if code != want {
+		t.Errorf("draoi %v: exit %d, want %d:\n%s", args, code, want, out)
+	}
+	for _, s := range texts {
+		if !strings.Contains(out, s) {
+			t.Errorf("draoi %v lacks %q:\n%s", args, s, out)
+		}
+	}
+	return out
+}
+
+var run1 = []string{"run", "g"}
+
+// start starts "draoi run g" and waits until the process that touches marker
+// runs and is recorded.
+func start(t *testing.T, root, marker string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command(bin, run1...)
+	cmd.Dir = root
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	})
+	waitFor(t, marker)
+	for began := time.Now(); state(t, root).PID == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Since(began) > 20*time.Second {
+			t.Fatal("the process was not recorded")
+		}
+	}
+	// Whatever a test leaves of it is stopped: the group is one this test started.
+	st := state(t, root)
+	t.Cleanup(func() { proc.KillGroup(st.PID, st.PIDStart) })
+	return cmd
+}
+
+func kill(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Wait()
+}
+
+func state(t *testing.T, root string) store.TaskState {
+	t.Helper()
+	st, err := store.Open(root, "g").LoadTask("t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func alive(pid int) bool { _, err := proc.StartTime(pid); return err == nil }
+
+// personal is what a run must leave as it was in the person's checkout.
+func personal(t *testing.T, root string) string {
+	t.Helper()
+	parts := []string{
+		git(t, root, "symbolic-ref", "HEAD"),
+		git(t, root, "rev-parse", "HEAD"),
+		git(t, root, "ls-files", "-s"),
+		git(t, root, "status", "--porcelain", "--untracked-files=all"),
+	}
+	for _, path := range []string{"base.txt", ".draoi/config.json", ".draoi/goals/g/GOAL.md", ".draoi/goals/g/tasks/t/TASK.md"} {
+		b, err := os.ReadFile(filepath.Join(root, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts = append(parts, string(b))
+	}
+	return strings.Join(parts, "\n--\n")
+}
+
+// hang is a command that says it has started and then waits to be killed.
+func hang(marker string) string { return "touch " + marker + " && sleep 30" }
+
+// A kill during the agent, the task check or the goal check is continued by the
+// next run, and nothing is counted.
+func TestResume_AfterKill(t *testing.T) {
+	t.Parallel()
+	for _, during := range []string{"agent", "check", "goal check"} {
+		t.Run(during, func(t *testing.T) {
+			t.Parallel()
+			marker := filepath.Join(t.TempDir(), "started")
+			flag := filepath.Join(t.TempDir(), "flag")
+			once := "if rm " + flag + " 2>/dev/null; then " + hang(marker) + "; fi"
+			var r repo
+			script := []string{good}
+			switch during {
+			case "agent":
+				script = []string{hang(marker), good}
+			case "check":
+				r.taskCheck = "test ! -f src/done || { " + once + "; }; " + taskCheck
+			case "goal check":
+				r.goalCheck = once
+			}
+			root := r.approved(t, script...)
+			write(t, flag, "")
+			before := personal(t, root)
+			cmd := start(t, root, marker)
+			kill(t, cmd)
+			pid := state(t, root).PID
+			wantExit(t, root, 0, run1, "Outcome: accepted")
+			if st := state(t, root); st.Counted != 0 || st.Status != store.Accepted || st.PID != 0 {
+				t.Errorf("state = %+v", st)
+			}
+			if alive(pid) {
+				t.Errorf("process %d outlived the resumed run", pid)
+			}
+			if after := personal(t, root); after != before {
+				t.Errorf("checkout changed\nbefore:\n%s\nafter:\n%s", before, after)
+			}
+		})
+	}
+}
+
+func TestResume_StopsOrphan(t *testing.T) {
+	t.Parallel()
+	for _, how := range []string{"run", "approve"} {
+		t.Run(how, func(t *testing.T) {
+			t.Parallel()
+			marker := filepath.Join(t.TempDir(), "started")
+			root := approvedRepo(t, hang(marker), good)
+			cmd := start(t, root, marker)
+			kill(t, cmd)
+			pid := state(t, root).PID
+			if !alive(pid) {
+				t.Fatal("no orphan to stop")
+			}
+			if how == "approve" {
+				approveNow(t, root)
+				if alive(pid) {
+					t.Errorf("process %d outlived approve", pid)
+				}
+			}
+			wantExit(t, root, 0, run1)
+			if alive(pid) {
+				t.Errorf("process %d outlived the resumed run", pid)
+			}
+		})
+	}
+}
+
+func TestResume_ChangedSettingsAcrossAKill(t *testing.T) {
+	t.Parallel()
+	marker := filepath.Join(t.TempDir(), "started")
+	root := approvedRepo(t, "git config core.autocrlf true && "+hang(marker), good)
+	kill(t, start(t, root, marker))
+	for range 2 {
+		wantExit(t, root, 3, run1, "git settings", ".git/config", "draoi approve g")
+	}
+	if st := state(t, root); st.Attempt != 1 {
+		t.Errorf("state = %+v", st)
+	}
+	approveNow(t, root)
+	wantExit(t, root, 0, run1, "Outcome: accepted")
+}
+
+func TestRun_CtrlC(t *testing.T) {
+	t.Parallel()
+	marker := filepath.Join(t.TempDir(), "started")
+	root := approvedRepo(t, hang(marker), good)
+	cmd := start(t, root, marker)
+	pid := state(t, root).PID
+	cmd.Process.Signal(syscall.SIGINT)
+	cmd.Wait()
+	if code := cmd.ProcessState.ExitCode(); code != 130 {
+		t.Errorf("exit %d: %s", code, cmd.ProcessState)
+	}
+	if alive(pid) {
+		t.Errorf("process %d is left", pid)
+	}
+	report, err := os.ReadFile(store.Open(root, "g").ReportPath())
+	if err != nil || !strings.Contains(string(report), `"draoi run g"`) || !strings.Contains(string(report), "continue") {
+		t.Errorf("report %v:\n%s", err, report)
+	}
+	wantExit(t, root, 0, run1)
+}
+
+// While a run is live, status shows it and a second run leaves it alone.
+func TestRunTwice(t *testing.T) {
+	t.Parallel()
+	marker := filepath.Join(t.TempDir(), "started")
+	release := filepath.Join(t.TempDir(), "release")
+	root := approvedRepo(t, "touch "+marker+"; while [ ! -e "+release+" ]; do sleep 0.05; done; "+good)
+	cmd := start(t, root, marker)
+	before := state(t, root)
+	wantExit(t, root, 0, []string{"status", "g"}, "Status: running")
+	wantExit(t, root, 3, run1, "already running")
+	after := state(t, root)
+	if after != before || !alive(before.PID) {
+		t.Errorf("the first run was disturbed: %+v then %+v", before, after)
+	}
+	write(t, release, "")
+	if err := cmd.Wait(); err != nil {
+		t.Errorf("first run: %v", err)
+	}
+	wantExit(t, root, 0, []string{"status", "g"}, "Status: accepted")
+}
+
+func TestExitCodes(t *testing.T) {
+	t.Parallel()
+	t.Run("out of budget", func(t *testing.T) {
+		t.Parallel()
+		root := approvedRepo(t, good)
+		if err := store.Open(root, "g").SaveTask("t", store.TaskState{Status: store.Pending, ElapsedSec: 1e9}); err != nil {
+			t.Fatal(err)
+		}
+		wantExit(t, root, 4, run1, "out_of_budget")
+	})
+	t.Run("usage and contract", func(t *testing.T) {
+		t.Parallel()
+		root := approvedRepo(t, good)
+		wantExit(t, root, 2, []string{"go", "g"}, "usage")
+		wantExit(t, root, 2, []string{"run", "nope"})
+		write(t, filepath.Join(root, ".draoi/goals/g/GOAL.md"), "---\ncheck: true\nattempts: 9\n---\nThe goal.\n")
+		wantExit(t, root, 2, run1, "changed since approval")
+		if err := os.Remove(filepath.Join(root, ".draoi/goals/g/approval.json")); err != nil {
+			t.Fatal(err)
+		}
+		wantExit(t, root, 2, run1, "not approved")
+	})
+	t.Run("baseline", func(t *testing.T) {
+		t.Parallel()
+		flag := filepath.Join(t.TempDir(), "flag")
+		root := repo{taskCheck: "test -e " + flag + " || { " + taskCheck + "; }"}.approved(t, good)
+		write(t, flag, "")
+		wantExit(t, root, 2, run1, "already passes")
+	})
+}
+
+func TestVerify(t *testing.T) {
+	t.Parallel()
+	root := approvedRepo(t, good)
+	wantExit(t, root, 0, run1)
+	// The person merges the work.
+	git(t, root, "checkout", "-qf", "draoi/g")
+	git(t, root, "checkout", "-qb", "merged")
+	wantExit(t, root, 0, []string{"verify", "g"}, "task check: passed", "goal check: passed")
+	git(t, root, "rm", "-rq", "src")
+	git(t, root, "commit", "-qm", "undo")
+	wantExit(t, root, 1, []string{"verify", "g"}, "task check: failed")
+	write(t, filepath.Join(root, ".draoi/goals/g/GOAL.md"), "---\ncheck: false\n---\nThe goal.\n")
+	wantExit(t, root, 2, []string{"verify", "g"}, "commit or restore")
 }
 
 // Only an accepted goal exits 0.
 func TestRunExitCode(t *testing.T) {
-	bin := build(t)
-	for script, code := range map[string]int{"mkdir -p src && touch src/done": 0, "true": 1} {
+	t.Parallel()
+	for script, code := range map[string]int{good: 0, "true": 1} {
 		root := approvedRepo(t, script)
 		cmd := exec.Command(bin, "run", "g")
 		cmd.Dir = root
@@ -105,7 +433,7 @@ func TestRunExitCode(t *testing.T) {
 
 // A hangup stops a run as an interrupt does, and its processes with it.
 func TestRunHangup(t *testing.T) {
-	bin := build(t)
+	t.Parallel()
 	marker := filepath.Join(t.TempDir(), "started")
 	root := approvedRepo(t, "touch "+marker+" && sleep 30")
 	cmd := exec.Command(bin, "run", "g")
@@ -117,14 +445,14 @@ func TestRunHangup(t *testing.T) {
 	waitFor(t, marker)
 	cmd.Process.Signal(syscall.SIGHUP)
 	cmd.Wait()
-	if code := cmd.ProcessState.ExitCode(); code != 1 {
+	if code := cmd.ProcessState.ExitCode(); code != 130 {
 		t.Errorf("exit %d: %s", code, cmd.ProcessState)
 	}
 }
 
 // Under nohup a hangup changes nothing.
 func TestRunNohup(t *testing.T) {
-	bin := build(t)
+	t.Parallel()
 	marker := filepath.Join(t.TempDir(), "started")
 	root := approvedRepo(t, "touch "+marker+" && sleep 2 && mkdir -p src && touch src/done")
 	cmd := exec.Command("nohup", bin, "run", "g")

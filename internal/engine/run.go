@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jjarrett21/draoi/internal/agent"
@@ -32,6 +31,9 @@ const (
 
 // attemptLimit is a variable so that tests need not wait whole minutes.
 var attemptLimit = func(g contract.Goal) time.Duration { return g.AttemptTimeout }
+
+// goalLimit is a variable for the same reason.
+var goalLimit = func(g contract.Goal) time.Duration { return g.GoalTimeout }
 
 // Builder makes the agent for an approved config; agent.New is one.
 type Builder func(contract.Config) (agent.Agent, error)
@@ -59,14 +61,15 @@ type run struct {
 	start    time.Time
 	before   float64 // seconds spent before this run
 
-	moved bool   // the goal branch holds passing work: the task is not pending again
-	held  bool   // the goal branch holds work that passed the task check
-	next  string // what to do about an error, where the report's usual advice is wrong
-	dir   string // the current attempt's worktree
+	moved    bool   // the goal branch holds passing work: the task is not pending again
+	held     bool   // the goal branch holds work that passed the task check
+	dir      string // the current attempt's worktree
+	limit    string // the GOAL.md limit that ended the run
+	unpriced bool   // there is a budget and the agent did not report a cost
 
 	checks []checked
 	tries  []tried
-	why    string // what a blocked goal check said
+	why    string // what blocked the goal, or which limit was reached
 }
 
 // Run loops a on the approved task of goalID until its check passes on a commit
@@ -82,7 +85,7 @@ func Run(ctx context.Context, root, goalID string, build Builder, out io.Writer)
 	// verified: do adopts the contract.
 	g, _, err := contract.Load(repo.Root, goalID)
 	if err != nil {
-		return "", err
+		return "", needsApproval{err}
 	}
 	s := store.Open(repo.Root, goalID)
 	unlock, err := s.Lock()
@@ -110,12 +113,42 @@ func Run(ctx context.Context, root, goalID string, build Builder, out io.Writer)
 	if err == nil {
 		fmt.Fprintf(out, "Outcome: %s\n", outcome)
 	}
+	if errors.Is(err, context.Canceled) {
+		fmt.Fprintf(out, "Interrupted: \"draoi run %s\" continues it\n", goalID)
+	}
 	fmt.Fprintf(out, "Report: %s\n", name(s.ReportPath()))
 	return outcome, err
 }
 
 func (r *run) do(ctx context.Context) (Outcome, error) {
+	outcome, err := r.proceed(ctx)
+	// The fingerprint stays saved while a process may be left, or the settings
+	// are not what they were: the next run then refuses them.
+	if r.st.Settings != "" && r.st.Settings == r.settings && r.st.PID == 0 && r.unchanged() == nil {
+		r.st.Settings = ""
+		if serr := r.save(); serr != nil {
+			err = errors.Join(err, serr)
+		}
+	}
+	return outcome, err
+}
+
+func (r *run) proceed(ctx context.Context) (Outcome, error) {
+	if err := usablePS(); err != nil {
+		return "", err
+	}
 	var err error
+	if r.st, err = r.s.LoadTask(r.task.ID); err != nil {
+		return "", err
+	}
+	r.before = r.st.ElapsedSec
+	// First, so that nothing left from a killed run is still writing.
+	if err := stopLeftover(&r.st, r.out); err != nil {
+		return "", err
+	}
+	if err := r.repo.PruneWorktrees(); err != nil {
+		return "", fmt.Errorf("%w: remove stale worktrees: %w", gate.ErrEnvironment, err)
+	}
 	if r.approval, err = r.s.LoadApproval(); err != nil {
 		return "", err
 	}
@@ -128,24 +161,37 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 	if r.tip, err = r.repo.Resolve(r.ref); err != nil {
 		return "", needsApproval{fmt.Errorf("branch draoi/%s: %w: %s", r.g.ID, err, again)}
 	}
-	if r.st, err = r.s.LoadTask(r.task.ID); err != nil {
-		return "", err
-	}
-	r.before = r.st.ElapsedSec
 	if r.settings, err = r.repo.SettingsFingerprint(); err != nil {
 		return "", err
 	}
+	// Before anything is checked out: an earlier run's agent may have set them.
+	if r.st.Settings != "" && r.st.Settings != r.settings {
+		return "", fmt.Errorf("%w: git settings are not what they were when an earlier run started: look at %s; put them back, or if you want them as they are, %s", gate.ErrEnvironment, settingsFiles, again)
+	}
 
-	switch r.st.Status {
-	case store.Blocked:
+	if r.st.Status == store.Blocked {
 		r.why = r.st.Reason
 		return Blocked, nil
+	}
+	// Saved before any process starts, so that a kill cannot lose it.
+	r.st.Settings = r.settings
+	if err := r.save(); err != nil {
+		return "", err
+	}
+	switch r.st.Status {
 	case store.Running, store.Verifying:
-		return "", needsApproval{fmt.Errorf("the last run was interrupted during attempt %d (process %d): %s to start over", r.st.Attempt, r.st.PID, again)}
+		if outcome, err := r.resume(ctx); outcome != "" || err != nil {
+			return outcome, err
+		}
 	case store.Accepted:
 		ev, err := r.s.LoadEvidence(r.task.ID, r.st.Attempt)
 		if err != nil || ev.Kind != "task" || !ev.Proves(r.tip, r.approval.Hash) {
 			return "", needsApproval{errors.Join(fmt.Errorf("task %s is marked done, but its saved evidence does not prove branch draoi/%s: %s", r.task.ID, r.g.ID, again), err)}
+		}
+		if why, _, err := r.inScope(r.tip); err != nil {
+			return "", err
+		} else if why != "" {
+			return "", needsApproval{fmt.Errorf("branch draoi/%s holds work the task may not do: %s\n%s", r.g.ID, why, again)}
 		}
 		r.moved = true
 		if err := r.recheck(ctx); err != nil {
@@ -240,7 +286,7 @@ func (r *run) baseline(ctx context.Context) error {
 		return needsApproval{fmt.Errorf("branch draoi/%s does not hold the approved files: run \"draoi approve %s\"", r.g.ID, r.g.ID)}
 	}
 	if err := gate.Baseline(ev, string(output), r.task); err != nil {
-		return fmt.Errorf("%w; no agent was started", err)
+		return needsApproval{fmt.Errorf("%w; no agent was started", err)}
 	}
 	return nil
 }
@@ -258,11 +304,13 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if err := r.unedited(); err != nil {
 		return "", err
 	}
+	if used := r.elapsed(); used >= goalLimit(r.g).Seconds() {
+		return r.outOf("goal_minutes", fmt.Sprintf("the time limit goal_minutes (%s) was reached", goalLimit(r.g)))
+	}
 	var budget float64 // 0 = no limit
 	if r.g.BudgetUSD > 0 {
 		if budget = r.g.BudgetUSD - r.st.CostUSD; budget <= 0 {
-			r.st.Status = store.Pending
-			return OutOfBudget, r.save()
+			return r.outOf("budget_usd", fmt.Sprintf("the money limit budget_usd ($%.2f) was reached", r.g.BudgetUSD))
 		}
 	}
 	// A number with a ref is used, even if the saved state has forgotten it.
@@ -332,6 +380,11 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 
 	watched, onStart, done := r.watch(ctx, store.Running)
 	limit := attemptLimit(r.g)
+	left := goalLimit(r.g) - time.Duration(r.elapsed()*float64(time.Second))
+	goalCut := left < limit
+	if goalCut {
+		limit = left
+	}
 	timed, cancel := context.WithTimeout(watched, limit)
 	defer cancel()
 	res, agentErr := r.agent.Run(timed, agent.Request{
@@ -342,6 +395,9 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if res.CostKnown {
 		r.st.CostUSD += res.CostUSD
 		r.st.CostKnown = true
+	} else if r.g.BudgetUSD > 0 && !r.unpriced {
+		r.unpriced = true
+		fmt.Fprintf(r.out, "warning: budget_usd is set%s\n", unenforced)
 	}
 	if err := done(agentErr); err != nil {
 		return "", errors.Join(err, r.unchanged())
@@ -359,8 +415,9 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	case ctx.Err() != nil: // before the attempt's own deadline, which looks alike
 		return "", ctx.Err()
 	case errors.Is(agentErr, agent.ErrBudget):
-		r.st.Status = store.Pending
-		return OutOfBudget, r.save()
+		return r.outOf("budget_usd", "the agent reached the money limit budget_usd")
+	case timedOut && goalCut:
+		return r.outOf("goal_minutes", fmt.Sprintf("the time limit goal_minutes (%s) cut attempt %d short, which is not counted", goalLimit(r.g), n))
 	case agentErr != nil && !timedOut:
 		return "", agentErr
 	}
@@ -430,21 +487,15 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		return r.fail("the check "+describe(ev, r.approval.Hash), cl, tree, false, false)
 	}
 
-	old := r.tip
-	if err := r.repo.MoveRef(r.ref, commit, old); err != nil {
-		return "", err
-	}
-	r.moved, r.held, r.tip = true, true, commit
-	r.tries[len(r.tries)-1].result = "passed"
-	r.st.Status, r.st.Reason = store.Accepted, ""
-	if err := r.save(); err != nil {
-		// The state on disk still says verifying: run refuses that, and approve
-		// refuses a branch whose check already passes. Moving it back clears both.
-		r.next = fmt.Sprintf("branch %s already holds work that passed the task check. Fix the problem below, then merge it yourself, or start over with \"git update-ref %s %s\" and \"draoi approve %s\"",
-			strings.TrimPrefix(r.ref, "refs/heads/"), r.ref, old, r.g.ID)
-		return "", err
-	}
-	return r.finish(ctx)
+	return r.accept(ctx, commit)
+}
+
+// outOf ends the run because a limit of GOAL.md is reached.
+func (r *run) outOf(limit, why string) (Outcome, error) {
+	r.limit, r.why = limit, why
+	r.st.Status = store.Pending
+	fmt.Fprintln(r.out, why)
+	return OutOfBudget, r.save()
 }
 
 // describe says why ev is not a pass.
@@ -642,11 +693,14 @@ func (r *run) check(ctx context.Context, kind, command, commit string, log *os.F
 	return ev, err
 }
 
+// settingsFiles is where SettingsFingerprint looks.
+const settingsFiles = ".git/config, .git/config.worktree, .git/info/attributes, .git/info/exclude and the files that core.attributesFile and core.excludesFile name"
+
 // unchanged fails if git's settings are not what they were when the run began.
 func (r *run) unchanged() error {
 	now, err := r.repo.SettingsFingerprint()
 	if err == nil && now != r.settings {
-		err = fmt.Errorf("%w: git settings changed during the run: look at .git/config, .git/config.worktree, .git/info/attributes, .git/info/exclude and the files that core.attributesFile and core.excludesFile name", gate.ErrEnvironment)
+		err = fmt.Errorf("%w: git settings changed during the run: look at %s", gate.ErrEnvironment, settingsFiles)
 	}
 	return err
 }

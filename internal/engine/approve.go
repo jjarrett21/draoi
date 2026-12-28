@@ -40,7 +40,7 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	// Validates the goal against the checkout and finds its proof files.
 	g, _, err := contract.Load(root, goalID)
 	if err != nil {
-		return err
+		return needsApproval{err}
 	}
 	s := store.Open(root, goalID)
 	unlock, err := s.Lock()
@@ -52,11 +52,11 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	// Everything shown, run, hashed and committed comes from this one reading.
 	files, err := readContract(root, g)
 	if err != nil {
-		return err
+		return needsApproval{err}
 	}
 	g, cfg, hash, err := parse(files, goalID)
 	if err != nil {
-		return err
+		return needsApproval{err}
 	}
 	task := g.Tasks[0]
 	state, err := s.LoadTask(task.ID)
@@ -105,7 +105,11 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 		return err
 	}
 	if changed := differing(files, now); len(changed) > 0 {
-		return fmt.Errorf("%s changed while the question was open: run approve again", names(changed))
+		return needsApproval{fmt.Errorf("%s changed while the question was open: run approve again", names(changed))}
+	}
+	// Before anything runs: an orphan of a killed run could disturb it.
+	if err := stopLeftover(&state, out); err != nil {
+		return err
 	}
 
 	commit, err := build(r, files, removed, base, goalID)
@@ -161,7 +165,7 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	kept := recheck && ev.ExitCode == 0 && !ev.TimedOut
 	if !kept {
 		if err := gate.Baseline(ev, string(output), task); err != nil {
-			return err
+			return needsApproval{err}
 		}
 	}
 
@@ -173,7 +177,8 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 		return err
 	}
 	if kept {
-		err = s.SaveEvidence(task.ID, state.Attempt, ev)
+		state.Settings = "" // approving accepts git's settings as they are
+		err = errors.Join(s.SaveTask(task.ID, state), s.SaveEvidence(task.ID, state.Attempt, ev))
 	} else {
 		// PID stays: an orphaned agent still has to be stopped.
 		err = s.SaveTask(task.ID, store.TaskState{Status: store.Pending, Attempt: state.Attempt, PID: state.PID, PIDStart: state.PIDStart})

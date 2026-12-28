@@ -41,6 +41,8 @@ type TaskState struct {
 	LastCounted  int     `json:"last_counted"` // attempt the next one starts from; 0 = the goal branch
 	// Hash of the last failure's whole reason and check log; "" matches none.
 	LastFailureHash string `json:"last_failure_hash"`
+	// git's settings fingerprint while a run may have left processes; else "".
+	Settings string `json:"settings"`
 }
 
 type Approval struct {

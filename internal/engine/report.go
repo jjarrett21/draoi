@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -33,8 +34,8 @@ func (r *run) report(outcome Outcome, failed error) error {
 		var stale needsApproval
 		outcome, next = "error", fmt.Sprintf("fix the problem below, then run \"draoi run %s\"", r.g.ID)
 		switch {
-		case r.next != "":
-			next = r.next
+		case errors.Is(failed, context.Canceled):
+			next = fmt.Sprintf("run \"draoi run %s\" to continue it", r.g.ID)
 		case errors.Is(failed, store.ErrNotApproved) || errors.As(failed, &stale):
 			next = fmt.Sprintf("fix the problem below, then run \"draoi approve %s\"", r.g.ID)
 		case r.held:
@@ -45,7 +46,7 @@ func (r *run) report(outcome Outcome, failed error) error {
 	case outcome == Blocked:
 		next = fmt.Sprintf("read why below, change the task or the checks, then run \"draoi approve %s\" to try again", r.g.ID)
 	case outcome == OutOfBudget:
-		next = fmt.Sprintf("raise budget_usd in GOAL.md, then run \"draoi approve %s\"", r.g.ID)
+		next = raise(r.limit, r.g.ID)
 	}
 
 	var b strings.Builder
@@ -93,6 +94,9 @@ func (r *run) report(outcome Outcome, failed error) error {
 	if r.st.CostKnown {
 		cost = fmt.Sprintf("$%.2f", r.st.CostUSD)
 	}
+	if r.unpriced || r.g.BudgetUSD > 0 && !r.st.CostKnown && r.st.Attempt > 0 {
+		cost += "\nBudget: budget_usd is set" + unenforced
+	}
 	fmt.Fprintf(&b, "\n## Time and cost\nTime: %s since approval\nCost: %s\n\nReview: not run (not built yet)\n",
 		time.Duration(r.elapsed()*float64(time.Second)).Round(time.Second), cost)
 
@@ -103,6 +107,12 @@ func (r *run) report(outcome Outcome, failed error) error {
 type needsApproval struct{ error }
 
 func (e needsApproval) Unwrap() error { return e.error }
+
+// ErrNeedsApproval matches every error that needs the goal's files fixed or
+// approved again.
+var ErrNeedsApproval = errors.New("needs approval")
+
+func (needsApproval) Is(target error) bool { return target == ErrNeedsApproval }
 
 // replace writes path by renaming over it, so that a link planted there is not
 // followed.

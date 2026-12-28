@@ -6,6 +6,7 @@ import (
 	"io"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -28,7 +29,8 @@ func failureHash(reason string, log *io.SectionReader, worktree string) (string,
 	names := []string{filepath.Base(worktree), "<worktree>"}
 	find := func(text []byte) {
 		for _, m := range paths.FindAllSubmatch(text, -1) {
-			if len(names) < 2*maxNames {
+			// A name is listed once, or repeats of one would crowd out the next.
+			if len(names) < 2*maxNames && !slices.Contains(names, string(m[1])) {
 				names = append(names, string(m[1]), "<worktree>")
 			}
 		}
