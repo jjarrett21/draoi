@@ -1,0 +1,486 @@
+package gate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jjarrett21/draoi/internal/contract"
+	"github.com/jjarrett21/draoi/internal/gitx"
+	"github.com/jjarrett21/draoi/internal/store"
+)
+
+var goal = contract.Goal{ID: "g", Tasks: []contract.Task{{ID: "t"}}}
+
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func write(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// newRepo makes a committed repo holding a contract, with HOME, and so git's
+// global config and the cache folder, at a temporary place.
+func newRepo(t *testing.T) (gitx.Repo, string) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	dir := t.TempDir()
+	git(t, dir, "init", "-q", "-b", "main")
+	git(t, dir, "config", "user.name", "T")
+	git(t, dir, "config", "user.email", "t@example.com")
+	write(t, filepath.Join(dir, "base.txt"), "base\n")
+	write(t, filepath.Join(dir, ".gitignore"), "*.ignored\n.draoi/DOGMA.md\n")
+	write(t, filepath.Join(dir, ".draoi/config.json"), "{}\n")
+	write(t, filepath.Join(dir, ".draoi/goals/g/GOAL.md"), "goal\n")
+	write(t, filepath.Join(dir, ".draoi/goals/g/tasks/t/TASK.md"), "task\n")
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-qm", "base")
+	r, err := gitx.Find(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r, git(t, dir, "rev-parse", "HEAD")
+}
+
+func worktree(t *testing.T, r gitx.Repo, commit string) string {
+	t.Helper()
+	dir, remove, err := r.AddWorktree(commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := remove(); err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
+}
+
+func logFile(t *testing.T) *os.File {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
+}
+
+func read(t *testing.T, f *os.File) string {
+	t.Helper()
+	b, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func spec(commit, command string) CheckSpec {
+	return CheckSpec{Kind: "task", Command: command, Commit: commit, Timeout: time.Minute}
+}
+
+// breakPS makes process groups impossible to show dead, so proc reports survivors.
+func breakPS(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte("#!/bin/sh\nexit 2\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func wantEnv(t *testing.T, err error, texts ...string) {
+	t.Helper()
+	if !errors.Is(err, ErrEnvironment) {
+		t.Fatalf("err = %v, want ErrEnvironment", err)
+	}
+	for _, s := range texts {
+		if !strings.Contains(err.Error(), s) {
+			t.Errorf("error %q does not contain %q", err, s)
+		}
+	}
+}
+
+func wantNoProof(t *testing.T, ev store.Evidence) {
+	t.Helper()
+	if ev.Proves(ev.Commit, ev.ContractHash) {
+		t.Errorf("evidence proves: %+v", ev)
+	}
+}
+
+func TestScope(t *testing.T) {
+	g := contract.Goal{
+		Proof: []string{"goal_test.sh"},
+		Tasks: []contract.Task{{Proof: []string{"login/login_test.go"}}, {Proof: []string{"other_test.go"}}},
+	}
+	task := g.Tasks[0]
+	task.Owns = []string{"login/", "go.mod", "vendor/"}
+	cfg := contract.Config{Protected: []string{"go.mod", "Makefile", "secrets/", "login/Keys.go"}}
+
+	const (
+		draoi     = "under .draoi/"
+		proof     = "proof files"
+		protected = "protected"
+		outside   = "outside owns"
+	)
+	for _, tc := range []struct{ file, reason string }{
+		{"login/login.go", ""},
+		{"go.mod", ""},        // protected, but owned
+		{"login/Keys.go", ""}, // protected, inside an owned folder
+		{"vendor", ""},        // R11: a folder replaced by a file
+		{".draoi/config.json", draoi},
+		{".draoi", draoi},
+		{".Draoi/goals/g/GOAL.md", draoi},
+		{"login/login_test.go", proof}, // inside an owned folder
+		{"login/Login_test.go", proof},
+		{"Login/login_test.go", proof},
+		{"goal_test.sh", proof},
+		{"other_test.go", proof},
+		{"Makefile", protected},
+		{"makefile", protected},
+		{"secrets/key", protected},
+		{"Secrets/key", protected},
+		{"secrets", protected},
+		{"Go.mod", protected}, // owns is exact
+		{"main.go", outside},
+		{"Login/a.go", outside},
+		{"login2/a.go", outside},
+	} {
+		err := Scope([]string{tc.file}, g, task, cfg)
+		switch {
+		case tc.reason == "" && err != nil:
+			t.Errorf("%s: %v", tc.file, err)
+		case tc.reason != "" && (err == nil || !strings.Contains(err.Error(), tc.reason) || !strings.Contains(err.Error(), tc.file)):
+			t.Errorf("%s: err = %v, want %q", tc.file, err, tc.reason)
+		}
+	}
+
+	if err := Scope(nil, g, task, cfg); err != nil {
+		t.Errorf("no changes: %v", err)
+	}
+	err := Scope([]string{"z.go", "Makefile", "goal_test.sh", "login/ok.go", ".draoi/x", "a.go"}, g, task, cfg)
+	if err == nil {
+		t.Fatal("no error")
+	}
+	last := -1
+	for _, s := range []string{draoi, ".draoi/x", proof, "goal_test.sh", protected, "Makefile", outside, "z.go, a.go"} {
+		i := strings.Index(err.Error(), s)
+		if i <= last {
+			t.Errorf("%q missing or out of order in %q", s, err)
+		}
+		last = i
+	}
+	if strings.Contains(err.Error(), "ok.go") {
+		t.Errorf("allowed file named: %v", err)
+	}
+}
+
+func setup(t *testing.T, ctx context.Context, command string) error {
+	t.Helper()
+	r, head := newRepo(t)
+	return Setup(ctx, r, contract.Config{Setup: command}, worktree(t, r, head), logFile(t), nil)
+}
+
+func TestSetup_FailureIsEnvironment(t *testing.T) {
+	wantEnv(t, setup(t, context.Background(), "exit 1"), "exit code 1")
+}
+
+func TestSetup_Clean(t *testing.T) {
+	r, head := newRepo(t)
+	dir, log, pid := worktree(t, r, head), logFile(t), 0
+	cfg := contract.Config{Setup: "echo hello; : > x.ignored"}
+	if err := Setup(context.Background(), r, cfg, dir, log, func(p int) { pid = p }); err != nil {
+		t.Fatal(err)
+	}
+	if pid == 0 || read(t, log) != "hello\n" {
+		t.Errorf("pid = %d, log = %q", pid, read(t, log))
+	}
+	if err := Setup(context.Background(), r, contract.Config{}, "/nonexistent", nil, nil); err != nil {
+		t.Errorf("empty setup: %v", err)
+	}
+}
+
+func TestSetup_CannotStart(t *testing.T) {
+	r, _ := newRepo(t)
+	err := Setup(context.Background(), r, contract.Config{Setup: "true"}, filepath.Join(t.TempDir(), "gone"), nil, nil)
+	wantEnv(t, err)
+}
+
+func TestSetup_UnignoredFilesNamed(t *testing.T) {
+	err := setup(t, context.Background(), "echo x > junk.txt")
+	wantEnv(t, err, "junk.txt", ".gitignore")
+	if strings.Contains(err.Error(), "modified") {
+		t.Errorf("untracked file called modified: %v", err)
+	}
+}
+
+func TestSetup_ModifiedTrackedFiles(t *testing.T) {
+	for _, command := range []string{"echo x >> base.txt", "rm base.txt"} {
+		err := setup(t, context.Background(), command)
+		wantEnv(t, err, "base.txt", "modified")
+		if strings.Contains(err.Error(), ".gitignore") {
+			t.Errorf("%s: .gitignore mentioned: %v", command, err)
+		}
+	}
+}
+
+func TestSetup_ManyFilesCounted(t *testing.T) {
+	err := setup(t, context.Background(), "for i in 10 11 12 13 14 15 16 17 18 19 20 21; do echo > f$i; done")
+	wantEnv(t, err, "f10", "f19", "12 ")
+	if strings.Contains(err.Error(), "f20") {
+		t.Errorf("more than 10 named: %v", err)
+	}
+}
+
+func TestSetup_Context(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := setup(t, ctx, "true")
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrEnvironment) {
+		t.Errorf("cancel: %v", err)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	wantEnv(t, setup(t, ctx, "sleep 30"), "timed out")
+}
+
+func TestSetup_SurvivorsAreEnvironment(t *testing.T) {
+	r, head := newRepo(t)
+	dir := worktree(t, r, head)
+	breakPS(t)
+	wantEnv(t, Setup(context.Background(), r, contract.Config{Setup: "true"}, dir, nil, nil), "still alive")
+}
+
+func TestCheck_Pass(t *testing.T) {
+	r, head := newRepo(t)
+	hash, err := contract.Hash(r.Root, goal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	where := filepath.Join(t.TempDir(), "pwd")
+	s := spec("HEAD", "pwd -P > "+where+"; test -f base.txt && echo out")
+	s.Log = logFile(t)
+	var pids []int
+	s.OnStart = func(pid int) { pids = append(pids, pid) }
+	before := time.Now()
+	// The ignored DOGMA.md appears during setup: the hash must be taken before it.
+	ev, err := Check(context.Background(), r, goal, contract.Config{Setup: "echo noise; echo x > .draoi/DOGMA.md"}, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ev.Proves(head, hash) || ev.Command != s.Command || ev.Kind != "task" {
+		t.Errorf("evidence = %+v", ev)
+	}
+	if ev.Start.Location() != time.UTC || ev.End.Location() != time.UTC || ev.Start.Before(before.UTC().Truncate(0)) || ev.End.Before(ev.Start) {
+		t.Errorf("times = %v %v", ev.Start, ev.End)
+	}
+	if got := read(t, s.Log); got != "out\n" {
+		t.Errorf("log = %q", got)
+	}
+	if len(pids) != 2 {
+		t.Errorf("OnStart pids = %v", pids)
+	}
+	b, err := os.ReadFile(where)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := strings.TrimSpace(string(b))
+	if _, err := os.Stat(dir); dir == r.Root || !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("worktree %s not removed: %v", dir, err)
+	}
+}
+
+func TestCheck_UsesCommitNotCheckout(t *testing.T) {
+	r, head := newRepo(t)
+	write(t, filepath.Join(r.Root, "fix.txt"), "fix\n")
+	ev, err := Check(context.Background(), r, goal, contract.Config{}, spec(head, "test -f fix.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.ExitCode != 1 || ev.TimedOut || ev.Commit != head {
+		t.Errorf("evidence = %+v", ev)
+	}
+}
+
+func TestCheck_Timeout(t *testing.T) {
+	r, head := newRepo(t)
+	s := spec(head, "trap 'exit 0' TERM; sleep 30 & wait")
+	s.Timeout = 500 * time.Millisecond
+	ev, err := Check(context.Background(), r, goal, contract.Config{}, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ev.TimedOut || ev.ExitCode != -1 || ev.Proves(head, ev.ContractHash) || ev.ContractHash == "" {
+		t.Errorf("evidence = %+v", ev)
+	}
+}
+
+func TestCheck_TimeoutIsPerCommand(t *testing.T) {
+	r, head := newRepo(t)
+	s := spec(head, "sleep 2")
+	s.Timeout = 3500 * time.Millisecond
+	ev, err := Check(context.Background(), r, goal, contract.Config{Setup: "sleep 2"}, s)
+	if err != nil || ev.ExitCode != 0 || ev.TimedOut {
+		t.Fatalf("ev = %+v, err = %v", ev, err)
+	}
+	if d := ev.End.Sub(ev.Start); d > s.Timeout {
+		t.Errorf("times include setup: %v", d)
+	}
+	s.Timeout = 500 * time.Millisecond
+	ev, err = Check(context.Background(), r, goal, contract.Config{Setup: "sleep 30"}, s)
+	wantEnv(t, err, "timed out")
+	wantNoProof(t, ev)
+}
+
+func TestCheck_SetupTextCannotSatisfyExpectFailure(t *testing.T) {
+	r, head := newRepo(t)
+	task := contract.Task{Baseline: "fail", ExpectFailure: "undefined: Login"}
+	s := spec(head, "exit 1")
+	s.Log = logFile(t)
+	ev, err := Check(context.Background(), r, goal, contract.Config{Setup: "echo 'undefined: Login'"}, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Baseline(ev, read(t, s.Log), task); err == nil {
+		t.Errorf("setup output satisfied expect_failure: %q", read(t, s.Log))
+	}
+
+	s.Log = logFile(t)
+	ev, err = Check(context.Background(), r, goal, contract.Config{Setup: "echo why it broke; exit 3"}, s)
+	wantEnv(t, err, "exit code 3")
+	wantNoProof(t, ev)
+	if got := read(t, s.Log); got != "why it broke\n" {
+		t.Errorf("log = %q", got)
+	}
+}
+
+func TestCheck_DirtySetupIsEnvironment(t *testing.T) {
+	r, head := newRepo(t)
+	ev, err := Check(context.Background(), r, goal, contract.Config{Setup: "echo > junk.txt"}, spec(head, "true"))
+	wantEnv(t, err, "junk.txt")
+	wantNoProof(t, ev)
+}
+
+func TestCheck_CallerContext(t *testing.T) {
+	r, head := newRepo(t)
+	for _, cfg := range []contract.Config{{}, {Setup: "sleep 30"}} {
+		ctx, cancel := context.WithCancel(context.Background())
+		s := spec(head, "sleep 30")
+		s.OnStart = func(int) { cancel() }
+		ev, err := Check(ctx, r, goal, cfg, s)
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrEnvironment) || ev != (store.Evidence{}) {
+			t.Errorf("cancel, setup %q: ev = %+v, err = %v", cfg.Setup, ev, err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+		ev, err = Check(ctx, r, goal, cfg, spec(head, "sleep 30"))
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrEnvironment) || ev != (store.Evidence{}) {
+			t.Errorf("deadline, setup %q: ev = %+v, err = %v", cfg.Setup, ev, err)
+		}
+	}
+}
+
+func TestCheck_SurvivorsAfterExit0(t *testing.T) {
+	r, head := newRepo(t)
+	breakPS(t)
+	ev, err := Check(context.Background(), r, goal, contract.Config{}, spec(head, "exit 0"))
+	wantEnv(t, err, "still alive")
+	wantNoProof(t, ev)
+}
+
+func TestCheck_EnvAllowlist(t *testing.T) {
+	r, head := newRepo(t)
+	t.Setenv("DRAOI_SECRET", "s")
+	t.Setenv("DRAOI_ALLOWED", "a")
+	cfg := contract.Config{Env: []string{"DRAOI_ALLOWED"}, Setup: `test -z "$DRAOI_SECRET" && test "$DRAOI_ALLOWED" = a`}
+	ev, err := Check(context.Background(), r, goal, cfg, spec(head, cfg.Setup+" && test -f base.txt"))
+	if err != nil || ev.ExitCode != 0 {
+		t.Errorf("ev = %+v, err = %v", ev, err)
+	}
+}
+
+func TestCheck_BrokenInputsAreEnvironment(t *testing.T) {
+	r, head := newRepo(t)
+	ev, err := Check(context.Background(), r, goal, contract.Config{}, spec("nope", "true"))
+	wantEnv(t, err, "nope")
+	wantNoProof(t, ev)
+
+	g := goal
+	g.Proof = []string{"absent_test.sh"}
+	ev, err = Check(context.Background(), r, g, contract.Config{}, spec(head, "true"))
+	wantEnv(t, err, "absent_test.sh")
+	wantNoProof(t, ev)
+}
+
+func TestCheck_RemoveFailureIsEnvironment(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores folder permissions")
+	}
+	r, head := newRepo(t)
+	saved := filepath.Join(t.TempDir(), "cache")
+	command := fmt.Sprintf("dirname \"$(pwd -P)\" > %s; chmod 500 \"$(cat %[1]s)\"", saved)
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(saved); err == nil {
+			os.Chmod(strings.TrimSpace(string(b)), 0o700)
+		}
+	})
+	ev, err := Check(context.Background(), r, goal, contract.Config{}, spec(head, command))
+	wantEnv(t, err, "remove")
+	wantNoProof(t, ev)
+}
+
+func TestBaseline(t *testing.T) {
+	fail := contract.Task{Baseline: "fail", ExpectFailure: "undefined: Login"}
+	pass := contract.Task{Baseline: "pass"}
+	for _, tc := range []struct {
+		name   string
+		task   contract.Task
+		ev     store.Evidence
+		output string
+		want   []string // nil means accepted
+	}{
+		{"fails as expected", fail, store.Evidence{ExitCode: 1}, "x: undefined: Login\n", nil},
+		{"already passing", fail, store.Evidence{}, "undefined: Login", []string{"already passes", "undefined: Login"}},
+		{"other reason", fail, store.Evidence{ExitCode: 2}, "syntax error", []string{"different reason", "undefined: Login", "2"}},
+		{"timeout", fail, store.Evidence{ExitCode: -1, TimedOut: true}, "undefined: Login", []string{"timed out", "undefined: Login"}},
+		{"pass mode", pass, store.Evidence{}, "", nil},
+		{"pass mode, failing", pass, store.Evidence{ExitCode: 3}, "", []string{"pass", "3"}},
+		{"pass mode, timeout", pass, store.Evidence{TimedOut: true}, "", []string{"pass", "timed out"}},
+	} {
+		tc.ev.Command = "go test ./login/"
+		err := Baseline(tc.ev, tc.output, tc.task)
+		if (err == nil) != (tc.want == nil) {
+			t.Errorf("%s: err = %v", tc.name, err)
+			continue
+		}
+		for _, s := range append([]string{tc.ev.Command}, tc.want...) {
+			if err != nil && !strings.Contains(err.Error(), s) {
+				t.Errorf("%s: %q does not contain %q", tc.name, err, s)
+			}
+		}
+	}
+}

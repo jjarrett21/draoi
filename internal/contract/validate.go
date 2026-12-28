@@ -20,10 +20,11 @@ var (
 )
 
 // Covers reports whether path is matched: a pattern ending in / covers everything
-// under it, any other pattern matches that one file.
+// under it, and the folder's own name (a submodule pointer, or a file that
+// replaced the folder); any other pattern matches that one file.
 func Covers(patterns []string, path string) bool {
 	return slices.ContainsFunc(patterns, func(p string) bool {
-		return p == path || strings.HasSuffix(p, "/") && strings.HasPrefix(path, p)
+		return p == path || strings.HasSuffix(p, "/") && (strings.HasPrefix(path, p) || p == path+"/")
 	})
 }
 
