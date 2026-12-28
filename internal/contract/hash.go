@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -27,6 +28,8 @@ func Hash(root string, g Goal) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		// A worktree checkout may turn LF into CRLF (core.autocrlf).
+		b = bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
 		// The length keeps bytes from moving between files without changing the hash.
 		fmt.Fprintf(h, "%s\x00%d\x00", file, len(b))
 		h.Write(b)

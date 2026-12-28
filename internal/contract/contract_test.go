@@ -2,6 +2,7 @@ package contract
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -77,7 +78,7 @@ func TestLoad_ReadsAllSettings(t *testing.T) {
 	root := repo(t)
 	write(t, root, configPath, `{"agent":"fake","model":"m","allowed_tools":["Read"],"setup":"make","env":["HOME"],"protected":["ci/"],"fake_script":["true"]}`)
 	write(t, root, goalPath, "---\r\ncheck: sh -c 'echo a: b'\r\n\r\nproof:\r\n- login/login_test.go\r\nattempts: 5\r\nattempt_minutes: 1\r\ncheck_minutes: 2\r\ngoal_minutes: 4\r\nbudget_usd: 1.5\r\n---\r\n")
-	write(t, root, taskPath, "---\ncheck: true\nbaseline: pass\nno_proof_reason: docs only\nowns:\n- docs/\ndepends_on:\n---\n")
+	write(t, root, taskPath, "---\ncheck: true\nbaseline: pass\nno_proof_reason: docs only\nowns:\n- docs/\ndepends_on:\n---\nWrite the docs.\n")
 	g, c, err := Load(root, "g")
 	if err != nil {
 		t.Fatal(err)
@@ -163,6 +164,26 @@ func TestLoad_Rejects(t *testing.T) {
 		{"owns new file in wrong-case folder", edit(taskPath, "- login/\n", "- Login/new.go\n"), "different case"},
 		{"reads case", func(t *testing.T, root string) { write(t, root, "Docs/auth.md", "x") }, "different case"},
 		{"protected case", put(configPath, `{"agent":"claude","protected":["login/LOGIN_test.go"]}`), "different case"},
+		{"protected folder without slash", put(configPath, `{"agent":"claude","protected":["login"]}`), "end with /"},
+		{"owns folder without slash", edit(taskPath, "- login/\n", "- login\n"), "end with /"},
+		{"reads folder without slash", edit(taskPath, "docs/auth.md", "login"), "end with /"},
+		{"protected file with slash", put(configPath, `{"agent":"claude","protected":[".draoi/config.json/"]}`), "is not a folder"},
+		{"owns file with slash", edit(taskPath, "- login/\n", "- login/login_test.go/\n"), "is not a folder"},
+		{"reads symlink with slash", func(t *testing.T, root string) {
+			symlink("login", "link")(t, root)
+			edit(taskPath, "docs/auth.md", "link/")(t, root)
+		}, "is not a folder"},
+		{"proof glob", edit(taskPath, "- login/login_test.go", "- login/*_test.go"), "globs are not supported"},
+		{"owns glob", edit(taskPath, "- login/\n", "- login/**\n"), "globs are not supported"},
+		{"reads glob", edit(taskPath, "docs/auth.md", "docs/?.md"), "globs are not supported"},
+		{"protected glob", put(configPath, `{"agent":"claude","protected":["*.yml"]}`), "globs are not supported"},
+		{"empty env name", put(configPath, `{"agent":"claude","env":["HOME",""]}`), `"env" entry 2`},
+		{"env name with digit first", put(configPath, `{"agent":"claude","env":["1A"]}`), `"env"`},
+		{"no instructions", edit(taskPath, "Add a Login function that ...\n", " \n\n"), "no instructions"},
+		{"protected leading space", put(configPath, `{"agent":"claude","protected":[" ci/"]}`), "inside the repo"},
+		{"protected trailing space", put(configPath, `{"agent":"claude","protected":["ci/ "]}`), "inside the repo"},
+		{"protected quoted", put(configPath, `{"agent":"claude","protected":["'ci/'"]}`), "inside the repo"},
+		{"owns quoted", edit(taskPath, "- login/\n", "- \"login/\"\n"), "inside the repo"},
 		{"owns its proof", edit(taskPath, "- login/\n", "- login/login_test.go\n"), "cannot own its proof"},
 		{"two tasks", put(".draoi/goals/g/tasks/u/TASK.md", goodTask), "not supported yet"},
 		{"no tasks", func(t *testing.T, root string) { os.RemoveAll(filepath.Join(root, ".draoi/goals/g/tasks")) }, "no tasks"},
@@ -192,6 +213,56 @@ func TestLoad_Rejects(t *testing.T) {
 				t.Errorf("error = %v, want it to contain %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestLoad_DoesNotPrintBadEnvEntry(t *testing.T) {
+	root := repo(t)
+	write(t, root, configPath, `{"agent":"claude","env":["API_KEY=sk-secret"]}`)
+	_, _, err := Load(root, "g")
+	if err == nil || !strings.Contains(err.Error(), `"env" entry 1`) {
+		t.Fatalf("error = %v", err)
+	}
+	if strings.Contains(err.Error(), "sk-secret") || strings.Contains(err.Error(), "API_KEY") {
+		t.Errorf("error prints the entry: %v", err)
+	}
+}
+
+func TestLoad_AllowsBracketsAndEnvNames(t *testing.T) {
+	root := repo(t)
+	write(t, root, configPath, `{"agent":"claude","env":["_a1","HOME"],"protected":["app/[id].tsx"]}`)
+	write(t, root, "app/[id].tsx", "x")
+	if _, _, err := Load(root, "g"); err != nil {
+		t.Error(err)
+	}
+}
+
+// A worktree checkout may convert line endings; approval must still match.
+func TestHash_SameInWorktreeWithAutocrlf(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	root, g := hashRepo(t)
+	write(t, root, ".draoi/DOGMA.md", "Be careful.\n")
+	tree := filepath.Join(t.TempDir(), "tree")
+	git := func(args ...string) {
+		t.Helper()
+		args = append([]string{"-C", root, "-c", "core.hooksPath=" + os.DevNull, "-c", "user.name=t", "-c", "user.email=t@example.com"}, args...)
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	git("config", "core.autocrlf", "true")
+	git("add", "-A")
+	git("commit", "-q", "-m", "c")
+	git("worktree", "add", "-q", "--detach", tree)
+
+	b, err := os.ReadFile(filepath.Join(tree, "goal_test.sh"))
+	if err != nil || !strings.Contains(string(b), "\r\n") {
+		t.Fatalf("worktree did not convert line endings: %q %v", b, err)
+	}
+	if mustHash(t, tree, g) != mustHash(t, root, g) {
+		t.Error("hash differs between checkout and worktree")
 	}
 }
 

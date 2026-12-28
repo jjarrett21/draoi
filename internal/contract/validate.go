@@ -14,7 +14,10 @@ import (
 	"syscall"
 )
 
-var validName = regexp.MustCompile(`^[a-z0-9-]+$`).MatchString
+var (
+	validName = regexp.MustCompile(`^[a-z0-9-]+$`).MatchString
+	validEnv  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`).MatchString
+)
 
 // Covers reports whether path is matched: a pattern ending in / covers everything
 // under it, any other pattern matches that one file.
@@ -44,6 +47,12 @@ func validateConfig(c Config) []error {
 		}
 	default:
 		errs = append(errs, fmt.Errorf(`"agent" must be claude or fake, got %q`, c.Agent))
+	}
+	for i, name := range c.Env {
+		// The entry is not printed: "NAME=value" would put a secret in the output.
+		if !validEnv(name) {
+			errs = append(errs, fmt.Errorf(`"env" entry %d is not a variable name`, i+1))
+		}
 	}
 	return append(errs, validatePaths("protected", c.Protected)...)
 }
@@ -93,6 +102,9 @@ func validateTask(t Task) []error {
 	default:
 		errs = append(errs, fmt.Errorf(`"baseline" must be fail or pass, got %q`, t.Baseline))
 	}
+	if t.Body == "" {
+		errs = append(errs, errors.New("no instructions below the frontmatter"))
+	}
 	if len(t.DependsOn) > 0 {
 		errs = append(errs, errors.New(`"depends_on" is not supported yet`))
 	}
@@ -107,7 +119,9 @@ func validatePaths(key string, paths []string) []error {
 	var errs []error
 	for _, p := range paths {
 		bare := strings.TrimSuffix(p, "/")
-		if path.IsAbs(p) || bare != path.Clean(bare) || bare == "." || bare == ".." || strings.HasPrefix(bare, "../") {
+		if strings.ContainsAny(p, "*?") {
+			errs = append(errs, fmt.Errorf("%q path %q: globs are not supported", key, p))
+		} else if p != strings.TrimSpace(p) || strings.HasPrefix(p, `"`) || strings.HasPrefix(p, "'") || path.IsAbs(p) || bare != path.Clean(bare) || bare == "." || bare == ".." || strings.HasPrefix(bare, "../") {
 			errs = append(errs, fmt.Errorf("%q path %q must be a plain relative path inside the repo", key, p))
 		}
 	}
@@ -141,19 +155,32 @@ func validateProof(root string, g Goal) error {
 	return errors.Join(errs...)
 }
 
-// validateCase rejects owns, reads and protected paths that exist under another case:
-// git reports the on-disk name, so they would not match it. Missing paths are fine.
-func validateCase(root string, c Config, g Goal) error {
+// validateOnDisk rejects owns, reads and protected paths that would not match what
+// git reports: a different case, or a trailing / that disagrees with what is there.
+// Missing paths are fine.
+func validateOnDisk(root string, c Config, g Goal) error {
 	var errs []error
 	check := func(key string, paths []string) {
 		for _, p := range paths {
 			if len(validatePaths(key, []string{p})) > 0 {
 				continue
 			}
-			if _, otherCase, err := lookup(root, p); err != nil {
-				errs = append(errs, fmt.Errorf("%q: %w", key, err))
-			} else if otherCase {
+			exact, otherCase, err := lookup(root, p)
+			if otherCase {
 				errs = append(errs, fmt.Errorf("%q path %q exists on disk with a different case", key, p))
+			}
+			var info fs.FileInfo
+			if exact {
+				info, err = os.Lstat(filepath.Join(root, p))
+			}
+			switch {
+			case err != nil:
+				errs = append(errs, fmt.Errorf("%q: %w", key, err))
+			case info == nil:
+			case info.IsDir() && !strings.HasSuffix(p, "/"):
+				errs = append(errs, fmt.Errorf("%q path %q is a folder: end with /", key, p))
+			case !info.IsDir() && strings.HasSuffix(p, "/"):
+				errs = append(errs, fmt.Errorf("%q path %q is not a folder: drop the /", key, p))
 			}
 		}
 	}
