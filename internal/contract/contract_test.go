@@ -1,0 +1,318 @@
+package contract
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	configPath = ".draoi/config.json"
+	goalPath   = ".draoi/goals/g/GOAL.md"
+	taskPath   = ".draoi/goals/g/tasks/t/TASK.md"
+
+	goodConfig = `{"agent":"claude"}`
+	goodGoal   = "---\ncheck: go test ./...\n---\nShip login.\n"
+	goodTask   = `---
+check: go test ./login/...
+expect_failure: undefined: Login
+proof:
+  - login/login_test.go
+owns:
+  - login/
+reads:
+  - docs/auth.md
+---
+Add a Login function that ...
+`
+)
+
+func write(t *testing.T, root, rel, body string) {
+	t.Helper()
+	p := filepath.Join(root, rel)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func repo(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	write(t, root, configPath, goodConfig)
+	write(t, root, goalPath, goodGoal)
+	write(t, root, taskPath, goodTask)
+	write(t, root, "login/login_test.go", "package login\n")
+	return root
+}
+
+func TestLoad_ReadsTaskAndDefaults(t *testing.T) {
+	g, c, err := Load(repo(t), "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Goal{
+		ID: "g", Check: "go test ./...", Body: "Ship login.",
+		Attempts: 3, AttemptTimeout: 30 * time.Minute, CheckTimeout: 10 * time.Minute, GoalTimeout: 180 * time.Minute,
+		Tasks: []Task{{
+			ID: "t", Check: "go test ./login/...", ExpectFailure: "undefined: Login", Baseline: "fail",
+			Body:  "Add a Login function that ...",
+			Proof: []string{"login/login_test.go"}, Owns: []string{"login/"}, Reads: []string{"docs/auth.md"},
+		}},
+	}
+	if !reflect.DeepEqual(g, want) {
+		t.Errorf("goal = %+v\nwant   %+v", g, want)
+	}
+	if c.Agent != "claude" {
+		t.Errorf("agent = %q", c.Agent)
+	}
+}
+
+func TestLoad_ReadsAllSettings(t *testing.T) {
+	root := repo(t)
+	write(t, root, configPath, `{"agent":"fake","model":"m","allowed_tools":["Read"],"setup":"make","env":["HOME"],"protected":["ci/"],"fake_script":["true"]}`)
+	write(t, root, goalPath, "---\r\ncheck: sh -c 'echo a: b'\r\n\r\nproof:\r\n- login/login_test.go\r\nattempts: 5\r\nattempt_minutes: 1\r\ncheck_minutes: 2\r\ngoal_minutes: 4\r\nbudget_usd: 1.5\r\n---\r\n")
+	write(t, root, taskPath, "---\ncheck: true\nbaseline: pass\nno_proof_reason: docs only\nowns:\n- docs/\ndepends_on:\n---\n")
+	g, c, err := Load(root, "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Check != "sh -c 'echo a: b'" || g.Attempts != 5 || g.AttemptTimeout != time.Minute ||
+		g.CheckTimeout != 2*time.Minute || g.GoalTimeout != 4*time.Minute || g.BudgetUSD != 1.5 {
+		t.Errorf("goal = %+v", g)
+	}
+	if tk := g.Tasks[0]; tk.Baseline != "pass" || tk.NoProofReason != "docs only" {
+		t.Errorf("task = %+v", tk)
+	}
+	want := Config{Agent: "fake", Model: "m", Setup: "make", AllowedTools: []string{"Read"}, Env: []string{"HOME"}, Protected: []string{"ci/"}, FakeScript: []string{"true"}}
+	if !reflect.DeepEqual(c, want) {
+		t.Errorf("config = %+v", c)
+	}
+}
+
+func TestLoad_Rejects(t *testing.T) {
+	// edit replaces old with new in the file, failing if old is not there.
+	edit := func(rel, old, new string) func(*testing.T, string) {
+		return func(t *testing.T, root string) {
+			b, err := os.ReadFile(filepath.Join(root, rel))
+			if err != nil || !strings.Contains(string(b), old) {
+				t.Fatalf("cannot edit %q in %s: %v", old, rel, err)
+			}
+			write(t, root, rel, strings.Replace(string(b), old, new, 1))
+		}
+	}
+	put := func(rel, body string) func(*testing.T, string) {
+		return func(t *testing.T, root string) { write(t, root, rel, body) }
+	}
+	goalKey := func(line string) func(*testing.T, string) {
+		return edit(goalPath, "---\n", "---\n"+line+"\n")
+	}
+	symlink := func(target, rel string) func(*testing.T, string) {
+		return func(t *testing.T, root string) {
+			p := filepath.Join(root, rel)
+			if err := os.RemoveAll(p); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, p); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	outside := t.TempDir()
+	write(t, outside, "login_test.go", "package login\n")
+
+	tests := []struct {
+		name string
+		mod  func(*testing.T, string)
+		want string
+	}{
+		{"missing check", edit(taskPath, "check: go test ./login/...\n", ""), `"check"`},
+		{"missing goal check", edit(goalPath, "check: go test ./...\n", ""), `"check"`},
+		{"unknown task key", edit(taskPath, "check:", "chekc:"), "unknown key"},
+		{"unknown goal key", goalKey("owns:"), "unknown key"},
+		{"unknown config key", put(configPath, `{"agent":"claude","modle":"x"}`), "unknown key"},
+		{"config key case", put(configPath, `{"Agent":"claude"}`), "unknown key"},
+		{"bad json", put(configPath, `{"agent":"claude"} x`), "config.json"},
+		{"bad agent", put(configPath, `{"agent":"codex"}`), `"agent"`},
+		{"fake without script", put(configPath, `{"agent":"fake"}`), "fake_script"},
+		{"no proof and no reason", edit(taskPath, "proof:\n  - login/login_test.go\n", ""), `"no_proof_reason"`},
+		{"no owns", edit(taskPath, "owns:\n  - login/\n", ""), `"owns"`},
+		{"no expect_failure", edit(taskPath, "expect_failure: undefined: Login\n", ""), `"expect_failure"`},
+		{"bad baseline", edit(taskPath, "owns:", "baseline: maybe\nowns:"), `"baseline"`},
+		{"depends_on", edit(taskPath, "owns:", "depends_on:\n- x\nowns:"), "not supported yet"},
+		{"owns parent", edit(taskPath, "- login/\n", "- ../x\n"), "inside the repo"},
+		{"owns absolute", edit(taskPath, "- login/\n", "- /x\n"), "inside the repo"},
+		{"owns dot prefix", edit(taskPath, "- login/\n", "- ./login/\n"), "inside the repo"},
+		{"reads parent", edit(taskPath, "docs/auth.md", "docs/../../x"), "inside the repo"},
+		{"proof parent", edit(taskPath, "- login/login_test.go", "- ../x"), "inside the repo"},
+		{"protected absolute", put(configPath, `{"agent":"claude","protected":["/x"]}`), "inside the repo"},
+		{"proof missing", edit(taskPath, "- login/login_test.go", "- login/nope_test.go"), "does not exist"},
+		{"goal proof missing", goalKey("proof:\n- nope"), "does not exist"},
+		{"proof is folder", edit(taskPath, "- login/login_test.go", "- login"), "regular file"},
+		{"proof is symlink", symlink(filepath.Join(outside, "login_test.go"), "login/login_test.go"), "regular file"},
+		{"proof under symlink", symlink(outside, "login"), "symlink"},
+		{"owns its proof", edit(taskPath, "- login/\n", "- login/login_test.go\n"), "cannot own its proof"},
+		{"two tasks", put(".draoi/goals/g/tasks/u/TASK.md", goodTask), "not supported yet"},
+		{"no tasks", func(t *testing.T, root string) { os.RemoveAll(filepath.Join(root, ".draoi/goals/g/tasks")) }, "no tasks"},
+		{"task name", put(".draoi/goals/g/tasks/Bad_Name/TASK.md", goodTask), "task name"},
+		{"no frontmatter", put(taskPath, "check: x\n"), "frontmatter"},
+		{"unclosed frontmatter", put(taskPath, "---\ncheck: x\n"), "frontmatter"},
+		{"stray line", goalKey("nonsense"), "nonsense"},
+		{"item without key", goalKey("- x"), `"- x"`},
+		{"duplicate key", goalKey("check: true"), "more than once"},
+		{"list for scalar", goalKey("attempts:\n- 1"), "single value"},
+		{"scalar for list", edit(taskPath, "owns:\n  - login/\n", "owns: login/\n"), "list"},
+		{"zero attempts", goalKey("attempts: 0"), `"attempts"`},
+		{"negative minutes", goalKey("check_minutes: -1"), `"check_minutes"`},
+		{"overflow minutes", goalKey("goal_minutes: 999999999999"), `"goal_minutes"`},
+		{"wrapping minutes", goalKey("goal_minutes: -307445734"), `"goal_minutes"`},
+		{"word attempts", goalKey("attempts: many"), `"attempts"`},
+		{"empty limit", goalKey("attempt_minutes:"), `"attempt_minutes"`},
+		{"negative budget", goalKey("budget_usd: -1"), `"budget_usd"`},
+		{"nan budget", goalKey("budget_usd: NaN"), `"budget_usd"`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := repo(t)
+			tc.mod(t, root)
+			_, _, err := Load(root, "g")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want it to contain %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoad_RejectsGoalName(t *testing.T) {
+	root := repo(t)
+	for _, id := range []string{"", "A", "a_b", "../g", "g/h", "g\n"} {
+		if _, _, err := Load(root, id); err == nil || !strings.Contains(err.Error(), "goal name") {
+			t.Errorf("Load(%q) error = %v", id, err)
+		}
+	}
+}
+
+func TestLoad_ReportsEveryProblem(t *testing.T) {
+	root := repo(t)
+	write(t, root, configPath, `{"agent":"x"}`)
+	write(t, root, goalPath, "---\n---\n")
+	write(t, root, taskPath, "---\n---\n")
+	_, _, err := Load(root, "g")
+	if err == nil {
+		t.Fatal("no error")
+	}
+	for _, want := range []string{`"agent"`, "GOAL.md", `"owns"`, `"expect_failure"`, `"no_proof_reason"`} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
+		}
+	}
+}
+
+func TestCovers(t *testing.T) {
+	tests := []struct {
+		pattern, path string
+		want          bool
+	}{
+		{"login/", "login/a.go", true},
+		{"login/", "login/x/a.go", true},
+		{"login/", "login2/a.go", false},
+		{"login/", "login", false},
+		{"a.go", "a.go", true},
+		{"a.go", "a.gox", false},
+		{"a.go", "x/a.go", false},
+		{"login", "login/a.go", false},
+	}
+	for _, tc := range tests {
+		if got := Covers([]string{"other", tc.pattern}, tc.path); got != tc.want {
+			t.Errorf("Covers(%q, %q) = %v", tc.pattern, tc.path, got)
+		}
+	}
+}
+
+func TestProofFiles(t *testing.T) {
+	g := Goal{Proof: []string{"z", "a"}, Tasks: []Task{{Proof: []string{"m", "a"}}}}
+	if got := g.ProofFiles(); !reflect.DeepEqual(got, []string{"a", "m", "z"}) {
+		t.Errorf("ProofFiles = %v", got)
+	}
+}
+
+func hashRepo(t *testing.T) (string, Goal) {
+	t.Helper()
+	root := repo(t)
+	write(t, root, goalPath, "---\ncheck: true\nproof:\n- goal_test.sh\n---\n")
+	write(t, root, "goal_test.sh", "true\n")
+	g, _, err := Load(root, "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root, g
+}
+
+func mustHash(t *testing.T, root string, g Goal) string {
+	t.Helper()
+	h, err := Hash(root, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h) != 64 {
+		t.Fatalf("hash %q is not sha256 hex", h)
+	}
+	return h
+}
+
+func TestHash_ChangesWithEveryInput(t *testing.T) {
+	root, g := hashRepo(t)
+	last := mustHash(t, root, g)
+	if again := mustHash(t, root, g); again != last {
+		t.Fatal("hash is not stable")
+	}
+	// DOGMA.md is last: it does not exist until written.
+	for _, rel := range []string{configPath, goalPath, taskPath, "login/login_test.go", "goal_test.sh", ".draoi/DOGMA.md"} {
+		write(t, root, rel, "changed "+rel)
+		h := mustHash(t, root, g)
+		if h == last {
+			t.Errorf("editing %s did not change the hash", rel)
+		}
+		last = h
+	}
+	write(t, root, "login/other.go", "package login\n")
+	if mustHash(t, root, g) != last {
+		t.Error("an unrelated file changed the hash")
+	}
+}
+
+func TestHash_MovingBytesBetweenFilesChangesIt(t *testing.T) {
+	root, g := hashRepo(t)
+	write(t, root, "goal_test.sh", "ab")
+	write(t, root, "login/login_test.go", "c")
+	before := mustHash(t, root, g)
+	write(t, root, "goal_test.sh", "a")
+	write(t, root, "login/login_test.go", "bc")
+	if mustHash(t, root, g) == before {
+		t.Error("hash unchanged")
+	}
+}
+
+// A worktree the agent has touched is hashed without being validated.
+func TestHash_RefusesMissingOrSymlinkedInput(t *testing.T) {
+	root, g := hashRepo(t)
+	p := filepath.Join(root, "goal_test.sh")
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Hash(root, g); err == nil {
+		t.Error("missing proof file hashed")
+	}
+	write(t, root, "copy.sh", "true\n")
+	if err := os.Symlink("copy.sh", p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Hash(root, g); err == nil {
+		t.Error("symlinked proof file hashed")
+	}
+}
