@@ -19,6 +19,9 @@ var (
 	validEnv  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`).MatchString
 )
 
+// ValidName reports whether s may name a goal or task, and so be used in a path.
+func ValidName(s string) bool { return validName(s) }
+
 // Covers reports whether path is matched: a pattern ending in / covers everything
 // under it, and the folder's own name (a submodule pointer, or a file that
 // replaced the folder); any other pattern matches that one file.

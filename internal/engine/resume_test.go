@@ -3,10 +3,13 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -150,6 +153,14 @@ func TestResume_ChangedSettings(t *testing.T) {
 	mustRun(t, root, Accepted, 1)
 }
 
+func TestStatus_AfterASettingsRefusal(t *testing.T) {
+	root := approved(t, goal{}, "git config core.quotepath false && "+good)
+	if _, _, err := runGoal(t, root); err == nil {
+		t.Fatal("no error")
+	}
+	wantAll(t, status(t, root), "git settings", ".git/config", "draoi approve g")
+}
+
 func TestLimit_TimeAcrossRuns(t *testing.T) {
 	root := approved(t, goal{}, "sleep 1; exit 3", good)
 	if _, _, err := runGoal(t, root); err == nil {
@@ -236,7 +247,11 @@ func TestStatus(t *testing.T) {
 	goalEvidence := filepath.Join(root, ".draoi/goals/g/evidence.json")
 	saved := read(t, goalEvidence)
 	write(t, goalEvidence, strings.Replace(saved, `"exit_code": 0`, `"exit_code": 1`, 1))
-	notAccepted("goal check", "draoi run g")
+	notAccepted("goal check failed", "draoi approve g")
+	if err := os.Remove(goalEvidence); err != nil {
+		t.Fatal(err)
+	}
+	notAccepted("goal check has not passed", "draoi run g")
 	write(t, goalEvidence, saved)
 
 	write(t, filepath.Join(root, taskPath), task("Something else."))
@@ -290,4 +305,195 @@ func TestFailureHash_RepeatedNames(t *testing.T) {
 		hashOf(t, "r", log("3333333333333333", "4444444444444444"), worktree) {
 		t.Error("a name after many repeats of another was not replaced")
 	}
+}
+
+// The contract is committed by hand and Draoi has never run in the clone.
+func TestVerify_FreshClone(t *testing.T) {
+	origin, _ := newRepo(t)
+	write(t, filepath.Join(origin, "src/done"), "")
+	git(t, origin, "add", "-A")
+	git(t, origin, "commit", "-qm", "contract and work")
+	root := filepath.Join(t.TempDir(), "clone")
+	git(t, origin, "clone", "-q", origin, root)
+
+	var out strings.Builder
+	ok, err := Verify(context.Background(), root, "g", &out)
+	if !ok || err != nil {
+		t.Fatalf("ok %v, %v\n%s", ok, err, out.String())
+	}
+	if left := git(t, root, "status", "--porcelain", "--untracked-files=all", "--ignored"); left != "" {
+		t.Errorf("verify left files:\n%s", left)
+	}
+}
+
+// keptThenFinished requires a run whose branch move failed to have kept the
+// passing work, and a later run to finish it without an agent.
+func keptThenFinished(t *testing.T, root string, outcome Outcome, err error, fix func()) {
+	t.Helper()
+	if err == nil || outcome != "" {
+		t.Fatalf("outcome %q, %v", outcome, err)
+	}
+	if st := state(t, root); st.Status != store.Verifying || st.Counted != 0 {
+		t.Errorf("state = %+v", st)
+	}
+	wantNext(t, root, "passed its check", "draoi run g", "finish")
+	fix()
+	mustRun(t, root, Accepted, 0)
+	if st := state(t, root); st.Attempt != 1 {
+		t.Errorf("state = %+v", st)
+	}
+}
+
+func TestRun_KeepsPassingWork(t *testing.T) {
+	t.Run("branch checked out", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "w")
+		root := approved(t, goal{}, good)
+		a := &spy{}
+		a.fn = func(_ context.Context, r agent.Request) (agent.Result, error) {
+			git(t, root, "worktree", "add", "-q", dir, "draoi/g")
+			write(t, filepath.Join(r.Dir, "src/done"), "")
+			return agent.Result{}, nil
+		}
+		outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+		wantError(t, err, "checked out")
+		keptThenFinished(t, root, outcome, err, func() { git(t, root, "worktree", "remove", "--force", dir) })
+	})
+	t.Run("move reports a failure", func(t *testing.T) {
+		root := approved(t, goal{}, good)
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bin := t.TempDir()
+		script := fmt.Sprintf("#!/bin/sh\n%s \"$@\"\ns=$?\ncase \"$*\" in *\"update-ref \"*\" refs/heads/draoi/g \"*) exit 1;; esac\nexit $s\n", realGit)
+		if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), fs.FileMode(0o755)); err != nil {
+			t.Fatal(err)
+		}
+		path := os.Getenv("PATH")
+		base := tip(t, root)
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+path)
+		a := scripted(t, root)
+		outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+		if tip(t, root) == base {
+			t.Fatal("the branch did not move")
+		}
+		keptThenFinished(t, root, outcome, err, func() {})
+	})
+}
+
+func TestApprove_FinishedWorkOnTheBranch(t *testing.T) {
+	root := approved(t, goal{}, good)
+	mustRun(t, root, Accepted, 1)
+	if err := os.Remove(attemptFile(root, 1, "evidence.json")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := approve(root, "y\n")
+	wantError(t, err, "already passes", "may already hold finished work", "git branch -D draoi/g")
+	git(t, root, "branch", "-D", "draoi/g")
+	mustApprove(t, root)
+}
+
+func TestApprove_ContractProblemsNeedApproval(t *testing.T) {
+	t.Run("deleted while asking", func(t *testing.T) {
+		root, _ := newRepo(t)
+		out := &hook{fn: func() { os.Remove(filepath.Join(root, "proof_test.sh")) }}
+		err := Approve(context.Background(), root, "g", strings.NewReader("y\n"), out)
+		if !errors.Is(err, ErrNeedsApproval) {
+			t.Errorf("err = %v", err)
+		}
+	})
+	t.Run("ignored by git", func(t *testing.T) {
+		root, _ := newRepo(t)
+		write(t, filepath.Join(root, ".gitignore"), "proof_test.sh\n")
+		git(t, root, "add", ".gitignore")
+		git(t, root, "commit", "-qm", "ignore")
+		_, err := approve(root, "y\n")
+		wantError(t, err, ".gitignore")
+		if !errors.Is(err, ErrNeedsApproval) {
+			t.Errorf("err = %v", err)
+		}
+	})
+}
+
+func TestLimit_BeforeTheBaseline(t *testing.T) {
+	for limit, spend := range map[string]func(st *store.TaskState){
+		"goal_minutes": func(st *store.TaskState) { st.ElapsedSec = 1e9 },
+		"budget_usd":   func(st *store.TaskState) { st.CostUSD, st.CostKnown = 5, true },
+	} {
+		t.Run(limit, func(t *testing.T) {
+			root := approved(t, goal{front: "budget_usd: 1\n"}, good)
+			setState(t, root, spend)
+			mustRun(t, root, OutOfBudget, 0)
+			wantAll(t, report(t, root), "raise "+limit, "None were run.")
+		})
+	}
+}
+
+func TestLimit_NoCostNoticeUnlessAnAgentFinished(t *testing.T) {
+	root := approved(t, goal{front: "budget_usd: 1\n"}, "exit 3")
+	var out strings.Builder
+	if _, err := Run(context.Background(), root, "g", use(scripted(t, root)), &out); err == nil {
+		t.Fatal("no error")
+	}
+	for _, s := range []string{out.String(), report(t, root), status(t, root)} {
+		if strings.Contains(s, "could not be enforced") {
+			t.Errorf("said of an agent that never finished:\n%s", s)
+		}
+	}
+}
+
+// A group whose leader has gone cannot be signalled, so it survives.
+func TestRun_SurvivorStaysRecorded(t *testing.T) {
+	root := approved(t, goal{}, good)
+	mustRun(t, root, Accepted, 1)
+	leader := exec.Command("sh", "-c", "sleep 30 >/dev/null 2>&1 &")
+	leader.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := leader.Run(); err != nil {
+		t.Fatal(err)
+	}
+	pid := leader.Process.Pid
+	t.Cleanup(func() { syscall.Kill(-pid, syscall.SIGKILL) }) // the group this test started
+	setState(t, root, func(st *store.TaskState) { st.PID, st.PIDStart = pid, "gone" })
+
+	for range 3 {
+		var out strings.Builder
+		if _, err := Run(context.Background(), root, "g", use(&spy{}), &out); err != nil {
+			t.Fatal(err)
+		}
+		wantAll(t, out.String(), fmt.Sprintf("warning: process %d", pid))
+		if st := state(t, root); st.LeftPID != pid || st.Settings == "" {
+			t.Fatalf("state = %+v", st)
+		}
+	}
+	syscall.Kill(-pid, syscall.SIGKILL)
+	for began := time.Now(); syscall.Kill(-pid, 0) == nil && time.Since(began) < 10*time.Second; {
+		time.Sleep(10 * time.Millisecond)
+	}
+	mustRun(t, root, Accepted, 0)
+	if st := state(t, root); st.LeftPID != 0 || st.Settings != "" {
+		t.Errorf("state = %+v", st)
+	}
+}
+
+func TestResume_SetupFailsOnTheAttempt(t *testing.T) {
+	flag := filepath.Join(t.TempDir(), "flag")
+	root := approved(t, goal{setup: "test ! -e " + flag}, good)
+	base := tip(t, root)
+	mustRun(t, root, Accepted, 1)
+	git(t, root, "update-ref", branch, base)
+	setState(t, root, func(st *store.TaskState) { st.Status = store.Verifying })
+	write(t, flag, "")
+	_, calls, err := runGoal(t, root)
+	wantError(t, err, "setup")
+	if calls != 0 {
+		t.Errorf("%d calls", calls)
+	}
+	wantNext(t, root, "draoi run g", "draoi approve g", "drops that attempt")
+}
+
+func TestStatus_AfterAFailedGoalCheck(t *testing.T) {
+	root := approved(t, goal{goalCheck: "false"}, good)
+	mustRun(t, root, Blocked, 1)
+	next := strings.SplitN(report(t, root), "\n", 3)[1]
+	wantAll(t, status(t, root), "goal check failed", next)
 }

@@ -61,11 +61,13 @@ type run struct {
 	start    time.Time
 	before   float64 // seconds spent before this run
 
-	moved    bool   // the goal branch holds passing work: the task is not pending again
-	held     bool   // the goal branch holds work that passed the task check
-	dir      string // the current attempt's worktree
-	limit    string // the GOAL.md limit that ended the run
-	unpriced bool   // there is a budget and the agent did not report a cost
+	moved   bool   // the goal branch holds passing work: the task is not pending again
+	proven  bool   // an attempt's commit passed every gate: the task is not pending again
+	held    bool   // the goal branch holds work that passed the task check
+	judging bool   // a resume is judging an attempt that approving would drop
+	dir     string // the current attempt's worktree
+	limit   string // the GOAL.md limit that ended the run
+	note    string // what an earlier run left that the report should mention
 
 	checks []checked
 	tries  []tried
@@ -85,6 +87,9 @@ func Run(ctx context.Context, root, goalID string, build Builder, out io.Writer)
 	// verified: do adopts the contract.
 	g, _, err := contract.Load(repo.Root, goalID)
 	if err != nil {
+		if serr := stopRecorded(repo.Root, goalID, out); serr != nil {
+			return "", errors.Join(serr, err)
+		}
 		return "", needsApproval{err}
 	}
 	s := store.Open(repo.Root, goalID)
@@ -110,6 +115,9 @@ func Run(ctx context.Context, root, goalID string, build Builder, out io.Writer)
 	if rerr := r.report(outcome, err); rerr != nil {
 		return "", errors.Join(err, fmt.Errorf("write the report: %w", rerr))
 	}
+	if r.g.BudgetUSD > 0 && r.st.Unpriced {
+		fmt.Fprintf(out, "warning: budget_usd is set%s\n", unenforced)
+	}
 	if err == nil {
 		fmt.Fprintf(out, "Outcome: %s\n", outcome)
 	}
@@ -124,7 +132,7 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 	outcome, err := r.proceed(ctx)
 	// The fingerprint stays saved while a process may be left, or the settings
 	// are not what they were: the next run then refuses them.
-	if r.st.Settings != "" && r.st.Settings == r.settings && r.st.PID == 0 && r.unchanged() == nil {
+	if r.st.Settings != "" && r.st.Settings == r.settings && r.st.PID == 0 && r.st.LeftPID == 0 && r.unchanged() == nil {
 		r.st.Settings = ""
 		if serr := r.save(); serr != nil {
 			err = errors.Join(err, serr)
@@ -178,6 +186,12 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	if err := r.save(); err != nil {
 		return "", err
 	}
+	if r.st.Baseline && (r.st.Status == store.Running || r.st.Status == store.Verifying) {
+		// Not an attempt: there is nothing to judge, and it runs again if needed.
+		r.note = "The baseline check of an earlier run was interrupted."
+		fmt.Fprintln(r.out, r.note)
+		r.st.Status, r.st.Baseline = store.Pending, false
+	}
 	switch r.st.Status {
 	case store.Running, store.Verifying:
 		if outcome, err := r.resume(ctx); outcome != "" || err != nil {
@@ -213,10 +227,10 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		return "", fmt.Errorf("branch draoi/%s is checked out in %s: switch that folder to another branch", r.g.ID, name(at))
 	}
 	outcome, err := r.work(ctx)
-	if err != nil && !r.moved {
+	if err != nil && !r.moved && !r.proven {
 		// Nothing is counted against the task for a run that stopped. A PID is
 		// still recorded only if its processes may be alive.
-		r.st.Status = store.Pending
+		r.st.Status, r.st.Baseline = store.Pending, false
 		err = errors.Join(err, r.save())
 	}
 	return outcome, err
@@ -225,6 +239,9 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 // work runs attempts until one decides the outcome.
 func (r *run) work(ctx context.Context) (Outcome, error) {
 	if r.st.Counted == 0 {
+		if limit, why := r.spent(); limit != "" {
+			return r.outOf(limit, why)
+		}
 		if err := r.baseline(ctx); err != nil {
 			return "", err
 		}
@@ -273,7 +290,11 @@ func (r *run) baseline(ctx context.Context) error {
 	}
 	defer os.Remove(log.Name())
 	defer log.Close()
+	// Recorded, so that a kill here is not taken for an interrupted attempt. The
+	// next save after the check, whoever makes it, clears it.
+	r.st.Baseline = true
 	ev, checkErr := r.check(ctx, "baseline", r.task.Check, r.tip, log)
+	r.st.Baseline = false
 	output, err := io.ReadAll(io.NewSectionReader(log, 0, math.MaxInt64))
 	if err == nil {
 		err = replace(r.s.BaselineLog(r.task.ID), string(output))
@@ -304,14 +325,12 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if err := r.unedited(); err != nil {
 		return "", err
 	}
-	if used := r.elapsed(); used >= goalLimit(r.g).Seconds() {
-		return r.outOf("goal_minutes", fmt.Sprintf("the time limit goal_minutes (%s) was reached", goalLimit(r.g)))
+	if limit, why := r.spent(); limit != "" {
+		return r.outOf(limit, why)
 	}
 	var budget float64 // 0 = no limit
 	if r.g.BudgetUSD > 0 {
-		if budget = r.g.BudgetUSD - r.st.CostUSD; budget <= 0 {
-			return r.outOf("budget_usd", fmt.Sprintf("the money limit budget_usd ($%.2f) was reached", r.g.BudgetUSD))
-		}
+		budget = r.g.BudgetUSD - r.st.CostUSD
 	}
 	// A number with a ref is used, even if the saved state has forgotten it.
 	n := r.st.Attempt + 1
@@ -395,9 +414,8 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if res.CostKnown {
 		r.st.CostUSD += res.CostUSD
 		r.st.CostKnown = true
-	} else if r.g.BudgetUSD > 0 && !r.unpriced {
-		r.unpriced = true
-		fmt.Fprintf(r.out, "warning: budget_usd is set%s\n", unenforced)
+	} else if agentErr == nil { // one that did not finish says nothing of its cost
+		r.st.Unpriced = true
 	}
 	if err := done(agentErr); err != nil {
 		return "", errors.Join(err, r.unchanged())
@@ -488,6 +506,17 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	}
 
 	return r.accept(ctx, commit)
+}
+
+// spent names the limit of GOAL.md that is reached, if one is, and says why.
+func (r *run) spent() (limit, why string) {
+	switch {
+	case r.elapsed() >= goalLimit(r.g).Seconds():
+		return "goal_minutes", fmt.Sprintf("the time limit goal_minutes (%s) was reached", goalLimit(r.g))
+	case r.g.BudgetUSD > 0 && r.st.CostUSD >= r.g.BudgetUSD:
+		return "budget_usd", fmt.Sprintf("the money limit budget_usd ($%.2f) was reached", r.g.BudgetUSD)
+	}
+	return "", ""
 }
 
 // outOf ends the run because a limit of GOAL.md is reached.

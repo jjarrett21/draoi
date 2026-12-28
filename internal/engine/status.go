@@ -43,7 +43,7 @@ func Status(root, goalID string, out io.Writer) error {
 	}
 	if g.BudgetUSD > 0 {
 		cost += fmt.Sprintf(" of $%.2f (budget_usd)", g.BudgetUSD)
-		if !st.CostKnown && st.Attempt > 0 {
+		if st.Unpriced {
 			cost += unenforced
 		}
 	} else {
@@ -78,16 +78,31 @@ func (r *run) standing() (status, next string, err error) {
 		return marked + ", but the goal's files changed since approval", approve, nil
 	}
 
+	during := fmt.Sprintf("attempt %d", r.st.Attempt)
+	if r.st.Baseline {
+		during = "the baseline check"
+	}
 	if r.st.Status != store.Pending && r.st.Status != store.Blocked && r.st.PID > 1 {
 		if started, err := proc.StartTime(r.st.PID); err == nil && started == r.st.PIDStart {
-			return fmt.Sprintf("running (attempt %d, process %d)", r.st.Attempt, r.st.PID), "wait for it to finish; if no run is going, " + run + " to stop what was left and continue", nil
+			return fmt.Sprintf("running (%s, process %d)", during, r.st.PID), "wait for it to finish; if no run is going, " + run + " to stop what was left and continue", nil
+		}
+	}
+	// What "run" would refuse.
+	if r.st.Settings != "" {
+		now, err := r.repo.SettingsFingerprint()
+		if err != nil {
+			return "", "", err
+		}
+		if now != r.st.Settings {
+			return marked + ", but git settings are not what they were when an earlier run started",
+				"look at " + settingsFiles + "; put them back, or if you want them as they are, " + approve, nil
 		}
 	}
 	switch r.st.Status {
 	case store.Running, store.Verifying:
-		return fmt.Sprintf("possibly interrupted during attempt %d", r.st.Attempt), run, nil
+		return "possibly interrupted during " + during, run, nil
 	case store.Blocked:
-		return "blocked", "change the task or the checks, then " + approve, nil
+		return "blocked", retry(r.g.ID), nil
 	}
 
 	tip, err := r.repo.Resolve(r.ref)
@@ -103,6 +118,10 @@ func (r *run) standing() (status, next string, err error) {
 			return fmt.Sprintf("marked done, but the saved evidence does not prove branch draoi/%s at %s", r.g.ID, tip), approve, nil
 		}
 		goal, err := r.s.LoadGoalEvidence()
+		// A failure since this approval, on this commit, blocked the goal.
+		if err == nil && r.st.PID == 0 && goal.Kind == "goal" && goal.Commit == tip && goal.Start.After(r.approval.At) && !goal.Proves(tip, r.approval.Hash) {
+			return "blocked: the goal check failed on branch draoi/" + r.g.ID, retry(r.g.ID), nil
+		}
 		if err != nil || goal.Kind != "goal" || !goal.Proves(tip, r.approval.Hash) {
 			return "the task check passed, but the goal check has not passed on branch draoi/" + r.g.ID, run, nil
 		}

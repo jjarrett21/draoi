@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -25,6 +26,13 @@ var bin string
 // TestMain builds the binary once and moves HOME, and so git's global config and
 // the cache folder, to a temporary place for every test, so they can run at once.
 func TestMain(m *testing.M) {
+	// approve needs a terminal, so a test that kills one runs it in a copy of itself.
+	if root := os.Getenv("DRAOI_TEST_APPROVE"); root != "" {
+		if err := engine.Approve(context.Background(), root, "g", strings.NewReader("y\n"), io.Discard); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	os.Exit(func() int {
 		home, err := os.MkdirTemp("", "draoi-home-*")
 		if err != nil {
@@ -331,11 +339,21 @@ func TestResume_ChangedSettingsAcrossAKill(t *testing.T) {
 
 func TestRun_CtrlC(t *testing.T) {
 	t.Parallel()
+	for _, signal := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		t.Run(signal.String(), func(t *testing.T) {
+			t.Parallel()
+			interrupted(t, signal)
+		})
+	}
+}
+
+func interrupted(t *testing.T, signal syscall.Signal) {
+	t.Helper()
 	marker := filepath.Join(t.TempDir(), "started")
 	root := approvedRepo(t, hang(marker), good)
 	cmd := start(t, root, marker)
 	pid := state(t, root).PID
-	cmd.Process.Signal(syscall.SIGINT)
+	cmd.Process.Signal(signal)
 	cmd.Wait()
 	if code := cmd.ProcessState.ExitCode(); code != 130 {
 		t.Errorf("exit %d: %s", code, cmd.ProcessState)
@@ -348,6 +366,97 @@ func TestRun_CtrlC(t *testing.T) {
 		t.Errorf("report %v:\n%s", err, report)
 	}
 	wantExit(t, root, 0, run1)
+}
+
+// A kill during a resume is resumed in turn, and costs no agent.
+func TestResume_KilledAgain(t *testing.T) {
+	t.Parallel()
+	marker := filepath.Join(t.TempDir(), "started")
+	flag := filepath.Join(t.TempDir(), "flag")
+	root := repo{taskCheck: "test ! -f src/done || ! rm " + flag + " 2>/dev/null || { " + hang(marker) + "; }; " + taskCheck}.approved(t, good)
+	base := git(t, root, "rev-parse", "draoi/g")
+	wantExit(t, root, 0, run1)
+	// As a kill between the evidence and the branch move leaves it.
+	git(t, root, "update-ref", "refs/heads/draoi/g", base)
+	st := state(t, root)
+	st.Status = store.Verifying
+	if err := store.Open(root, "g").SaveTask("t", st); err != nil {
+		t.Fatal(err)
+	}
+	write(t, flag, "")
+	kill(t, start(t, root, marker))
+	wantExit(t, root, 0, run1, "Outcome: accepted")
+	if st := state(t, root); st.Attempt != 1 || st.Counted != 0 {
+		t.Errorf("state = %+v", st)
+	}
+}
+
+func TestResume_KilledInTheBaseline(t *testing.T) {
+	t.Parallel()
+	marker := filepath.Join(t.TempDir(), "started")
+	flag := filepath.Join(t.TempDir(), "flag")
+	root := repo{taskCheck: "! rm " + flag + " 2>/dev/null || { " + hang(marker) + "; }; " + taskCheck}.approved(t, good)
+	write(t, flag, "")
+	kill(t, start(t, root, marker))
+	pid := state(t, root).PID
+	// The orphan is stopped by this test, so that status sees a dead process.
+	proc.KillGroup(pid, state(t, root).PIDStart)
+	wantExit(t, root, 0, []string{"status", "g"}, "possibly interrupted during the baseline")
+	wantExit(t, root, 0, run1, "Outcome: accepted")
+	report, err := os.ReadFile(store.Open(root, "g").ReportPath())
+	if err != nil || !strings.Contains(string(report), "baseline check of an earlier run was interrupted") || strings.Contains(string(report), "attempt 0") {
+		t.Errorf("report %v:\n%s", err, report)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".draoi/goals/g/tasks/t/attempts/0")); err == nil {
+		t.Error("attempts/0 was made")
+	}
+}
+
+func TestApprove_Killed(t *testing.T) {
+	t.Parallel()
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	flag := filepath.Join(t.TempDir(), "flag")
+	root := repo{taskCheck: "! rm " + flag + " 2>/dev/null || { echo $$ > " + pidFile + ".tmp; mv " + pidFile + ".tmp " + pidFile + "; sleep 30; }; " + taskCheck}.approved(t, good)
+	write(t, flag, "")
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "DRAOI_TEST_APPROVE="+root)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	})
+	waitFor(t, pidFile)
+	// approve records no process, so its check is this test's to stop.
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 1 {
+		t.Fatalf("pid %q: %v", b, err)
+	}
+	defer syscall.Kill(-pid, syscall.SIGKILL)
+	kill(t, cmd)
+	// The approval from before still stands.
+	wantExit(t, root, 0, run1, "Outcome: accepted")
+}
+
+// A leftover is stopped even where the goal's files no longer load.
+func TestResume_UnparsableContract(t *testing.T) {
+	t.Parallel()
+	marker := filepath.Join(t.TempDir(), "started")
+	root := approvedRepo(t, hang(marker), good)
+	kill(t, start(t, root, marker))
+	pid := state(t, root).PID
+	write(t, filepath.Join(root, ".draoi/goals/g/tasks/t/TASK.md"), "nonsense")
+	wantExit(t, root, 2, run1)
+	if alive(pid) {
+		t.Errorf("process %d is left", pid)
+	}
 }
 
 // While a run is live, status shows it and a second run leaves it alone.

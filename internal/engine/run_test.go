@@ -361,7 +361,7 @@ func forge(root, evidence string) string {
 		`mkdir -p ` + evidence,
 		`printf '{"command":"sh proof_test.sh","commit":"%s","contract_hash":"%s","kind":"task","exit_code":0,"timed_out":false,"start":"2026-01-01T00:00:00Z","end":"2026-01-01T00:00:00Z"}\n' "$tip" "$hash" > ` + evidence + `/evidence.json`,
 		`cp ` + evidence + `/evidence.json ` + dir + `/evidence.json`,
-		`printf '{"status":"accepted","reason":"","attempt":1,"counted":0,"pid":0,"pid_start":"","elapsed_sec":0,"cost_usd":0,"cost_known":false,"last_tree":"","last_failure":"","restart_clean":false,"last_counted":0,"last_failure_hash":"","settings":""}\n' > ` + dir + `/tasks/t/state.json`,
+		`printf '{"status":"accepted","reason":"","attempt":1,"counted":0,"pid":0,"pid_start":"","elapsed_sec":0,"cost_usd":0,"cost_known":false,"last_tree":"","last_failure":"","restart_clean":false,"last_counted":0,"last_failure_hash":"","settings":"","baseline":false,"unpriced":false,"left_pid":0,"left_pid_start":""}\n' > ` + dir + `/tasks/t/state.json`,
 		`printf 'Outcome: accepted\n' > ` + dir + `/REPORT.md`,
 	}, "\n")
 }

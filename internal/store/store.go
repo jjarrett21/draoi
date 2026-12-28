@@ -43,6 +43,11 @@ type TaskState struct {
 	LastFailureHash string `json:"last_failure_hash"`
 	// git's settings fingerprint while a run may have left processes; else "".
 	Settings string `json:"settings"`
+	Baseline bool   `json:"baseline"` // the process waited on is the baseline's, not an attempt's
+	Unpriced bool   `json:"unpriced"` // an agent finished since approval without reporting a cost
+	// A process of an earlier run that could not be stopped.
+	LeftPID      int    `json:"left_pid"`
+	LeftPIDStart string `json:"left_pid_start"`
 }
 
 type Approval struct {

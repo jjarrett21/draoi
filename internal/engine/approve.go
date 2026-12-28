@@ -102,7 +102,7 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	}
 	now, err := readContract(root, g)
 	if err != nil {
-		return err
+		return needsApproval{err}
 	}
 	if changed := differing(files, now); len(changed) > 0 {
 		return needsApproval{fmt.Errorf("%s changed while the question was open: run approve again", names(changed))}
@@ -165,6 +165,9 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	kept := recheck && ev.ExitCode == 0 && !ev.TimedOut
 	if !kept {
 		if err := gate.Baseline(ev, string(output), task); err != nil {
+			if old != "" && task.Baseline != "pass" && ev.ExitCode == 0 && !ev.TimedOut {
+				err = fmt.Errorf("%w\nbranch draoi/%s may already hold finished work; to start over, delete it with \"git branch -D draoi/%s\", which drops that branch", err, goalID, goalID)
+			}
 			return needsApproval{err}
 		}
 	}
@@ -178,10 +181,11 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	}
 	if kept {
 		state.Settings = "" // approving accepts git's settings as they are
+		state.Unpriced = false
 		err = errors.Join(s.SaveTask(task.ID, state), s.SaveEvidence(task.ID, state.Attempt, ev))
 	} else {
-		// PID stays: an orphaned agent still has to be stopped.
-		err = s.SaveTask(task.ID, store.TaskState{Status: store.Pending, Attempt: state.Attempt, PID: state.PID, PIDStart: state.PIDStart})
+		// A process that could not be stopped stays recorded.
+		err = s.SaveTask(task.ID, store.TaskState{Status: store.Pending, Attempt: state.Attempt, LeftPID: state.LeftPID, LeftPIDStart: state.LeftPIDStart})
 		if err == nil {
 			err = os.WriteFile(s.BaselineLog(task.ID), output, 0o644)
 		}
@@ -280,7 +284,9 @@ func readContract(root string, g contract.Goal) ([]file, error) {
 	var files []file
 	for _, p := range slices.Compact(paths) {
 		f, err := readFile(root, p)
-		if p == dogma && errors.Is(err, fs.ErrNotExist) {
+		// Draoi's .gitignore appears with its first lock or save, which a clone
+		// that only verifies has not had. The hash leaves it out.
+		if (p == dogma || p == ".draoi/.gitignore") && errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
@@ -461,7 +467,7 @@ func verify(r gitx.Repo, g contract.Goal, commit, hash string, files []file, mod
 }
 
 func mismatch(err error) error {
-	return fmt.Errorf("the new commit does not hold the files you were shown (%w); a likely cause is .gitignore keeping a contract or proof file out of the commit", err)
+	return needsApproval{fmt.Errorf("the new commit does not hold the files you were shown (%w); a likely cause is .gitignore keeping a contract or proof file out of the commit", err)}
 }
 
 func show(out io.Writer, g contract.Goal, cfg contract.Config, files []file, removed, dirty []string, base, from string, modes bool) {

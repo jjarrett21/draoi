@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jjarrett21/draoi/internal/gate"
 	"github.com/jjarrett21/draoi/internal/store"
 )
 
@@ -34,6 +35,8 @@ func (r *run) report(outcome Outcome, failed error) error {
 		var stale needsApproval
 		outcome, next = "error", fmt.Sprintf("fix the problem below, then run \"draoi run %s\"", r.g.ID)
 		switch {
+		case r.proven && !r.held:
+			next = fmt.Sprintf("attempt %d passed its check. Fix the problem below, then run \"draoi run %s\" to finish it", r.st.Attempt, r.g.ID)
 		case errors.Is(failed, context.Canceled):
 			next = fmt.Sprintf("run \"draoi run %s\" to continue it", r.g.ID)
 		case errors.Is(failed, store.ErrNotApproved) || errors.As(failed, &stale):
@@ -41,10 +44,13 @@ func (r *run) report(outcome Outcome, failed error) error {
 		case r.held:
 			next = fmt.Sprintf("branch draoi/%s already holds work that passed the task check; %s", r.g.ID, next)
 		}
+		if r.judging && !r.proven && errors.Is(failed, gate.ErrEnvironment) {
+			next += fmt.Sprintf(", or run \"draoi approve %s\", which drops that attempt and starts again", r.g.ID)
+		}
 	case outcome == Accepted:
 		next = "look over branch draoi/" + r.g.ID + " and merge it"
 	case outcome == Blocked:
-		next = fmt.Sprintf("read why below, change the task or the checks, then run \"draoi approve %s\" to try again", r.g.ID)
+		next = retry(r.g.ID)
 	case outcome == OutOfBudget:
 		next = raise(r.limit, r.g.ID)
 	}
@@ -79,6 +85,9 @@ func (r *run) report(outcome Outcome, failed error) error {
 	}
 
 	fmt.Fprintf(&b, "\n## Attempts\nLast attempt number: %d. Failed since approval: %d.\n", r.st.Attempt, r.st.Counted)
+	if r.note != "" {
+		fmt.Fprintln(&b, r.note)
+	}
 	for _, t := range r.tries {
 		agentLog := filepath.Join(r.s.AttemptDir(r.task.ID, t.n), "agent.log")
 		fmt.Fprintf(&b, "- attempt %d: %s\n  agent log: %s\n", t.n, t.result, name(agentLog))
@@ -94,13 +103,18 @@ func (r *run) report(outcome Outcome, failed error) error {
 	if r.st.CostKnown {
 		cost = fmt.Sprintf("$%.2f", r.st.CostUSD)
 	}
-	if r.unpriced || r.g.BudgetUSD > 0 && !r.st.CostKnown && r.st.Attempt > 0 {
+	if r.g.BudgetUSD > 0 && r.st.Unpriced {
 		cost += "\nBudget: budget_usd is set" + unenforced
 	}
 	fmt.Fprintf(&b, "\n## Time and cost\nTime: %s since approval\nCost: %s\n\nReview: not run (not built yet)\n",
 		time.Duration(r.elapsed()*float64(time.Second)).Round(time.Second), cost)
 
 	return replace(r.s.ReportPath(), b.String())
+}
+
+// retry is what to do about a blocked goal.
+func retry(goalID string) string {
+	return fmt.Sprintf("read why in REPORT.md, change the task or the checks, then run \"draoi approve %s\" to try again", goalID)
 }
 
 // needsApproval is an error that only approving the goal again clears.

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gate"
 	"github.com/jjarrett21/draoi/internal/gitx"
 	"github.com/jjarrett21/draoi/internal/proc"
@@ -28,21 +29,70 @@ func usablePS() error {
 	return fmt.Errorf("%w: draoi needs a ps that can report when a process started%s: %w", gate.ErrEnvironment, hint, err)
 }
 
-// stopLeftover stops the process that a run which was killed left recorded, and
-// forgets it unless it may still be alive.
+// stopLeftover stops what earlier runs left recorded: the process one was waiting
+// on when it was killed, and one that could not be stopped before. What may still
+// be alive moves to LeftPID, where no later process overwrites it.
 func stopLeftover(st *store.TaskState, out io.Writer) error {
-	// A group of 1 or less is never Draoi's, whatever the file says.
-	if st.PID > 1 {
-		err := proc.KillGroup(st.PID, st.PIDStart)
-		if errors.Is(err, proc.ErrSurvivors) {
-			fmt.Fprintf(out, "warning: process %d of an earlier run may still be alive: %s\n", st.PID, name(err.Error()))
-			return nil
+	// shortcut: one survivor is kept, so a second one replaces it; keep a list if
+	// unkillable processes turn out to happen more than once.
+	left, leftStart := 0, ""
+	for _, p := range []struct {
+		pid   int
+		start string
+	}{{st.LeftPID, st.LeftPIDStart}, {st.PID, st.PIDStart}} {
+		// A group of 1 or less is never Draoi's, whatever the file says.
+		if p.pid <= 1 {
+			continue
 		}
-		if err != nil {
-			return fmt.Errorf("%w: stop process %d of an earlier run: %w", gate.ErrEnvironment, st.PID, err)
+		err := proc.KillGroup(p.pid, p.start)
+		if errors.Is(err, proc.ErrSurvivors) {
+			fmt.Fprintf(out, "warning: process %d of an earlier run may still be alive: %s\n", p.pid, name(err.Error()))
+			left, leftStart = p.pid, p.start
+		} else if err != nil {
+			return fmt.Errorf("%w: stop process %d of an earlier run: %w", gate.ErrEnvironment, p.pid, err)
 		}
 	}
 	st.PID, st.PIDStart = 0, ""
+	st.LeftPID, st.LeftPIDStart = left, leftStart
+	return nil
+}
+
+// stopRecorded stops the leftovers of a goal whose files do not load, so that
+// its tasks are known only by their folders.
+func stopRecorded(root, goalID string, out io.Writer) error {
+	// Both before goalID is used in a path, and so that no folder is made for a
+	// goal that is not there.
+	if !contract.ValidName(goalID) {
+		return nil
+	}
+	tasks, err := os.ReadDir(filepath.Join(root, ".draoi", "goals", goalID, "tasks"))
+	if err != nil {
+		return nil // nothing recorded; loading the goal says what is wrong
+	}
+	s := store.Open(root, goalID)
+	unlock, err := s.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	for _, t := range tasks {
+		if !contract.ValidName(t.Name()) {
+			continue
+		}
+		st, err := s.LoadTask(t.Name())
+		if err != nil {
+			return err
+		}
+		if st.PID == 0 && st.LeftPID == 0 {
+			continue
+		}
+		if err := stopLeftover(&st, out); err != nil {
+			return err
+		}
+		if err := s.SaveTask(t.Name(), st); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -62,6 +112,8 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 	}
 	ev, evErr := r.s.LoadEvidence(r.task.ID, n)
 	if moved || evErr == nil && ev.Kind == "task" && ev.Proves(commit, r.approval.Hash) {
+		// approve can drop an attempt only while the branch does not hold it.
+		r.judging = !moved
 		why, err := r.judge(ctx, n, commit)
 		if err != nil {
 			return "", err
@@ -137,6 +189,9 @@ func (r *run) judge(ctx context.Context, n int, commit string) (string, error) {
 // accept moves the goal branch to commit, which passed every gate, unless it is
 // there already, and finishes the goal.
 func (r *run) accept(ctx context.Context, commit string) (Outcome, error) {
+	// From here the state stays verifying, so that the next run judges this
+	// commit again instead of paying for another.
+	r.proven = true
 	if r.tip != commit {
 		if err := r.repo.MoveRef(r.ref, commit, r.tip); err != nil {
 			return "", err
