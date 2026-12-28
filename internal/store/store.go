@@ -1,0 +1,278 @@
+// Package store keeps what Draoi knows about one goal: task state, approval, evidence and the run lock.
+package store
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+)
+
+type Status string
+
+const (
+	Pending   Status = "pending"
+	Running   Status = "running"
+	Verifying Status = "verifying"
+	Accepted  Status = "accepted"
+	Blocked   Status = "blocked"
+)
+
+type TaskState struct {
+	Status       Status  `json:"status"`
+	Reason       string  `json:"reason"`  // why blocked, or the last failure
+	Attempt      int     `json:"attempt"` // last attempt number used; never reused
+	Counted      int     `json:"counted"` // failed attempts since approval
+	PID          int     `json:"pid"`     // process Draoi is waiting on
+	PIDStart     string  `json:"pid_start"`
+	ElapsedSec   float64 `json:"elapsed_sec"` // since approval
+	CostUSD      float64 `json:"cost_usd"`    // since approval
+	CostKnown    bool    `json:"cost_known"`
+	LastTree     string  `json:"last_tree"`
+	LastFailure  string  `json:"last_failure"`
+	RestartClean bool    `json:"restart_clean"`
+}
+
+type Approval struct {
+	Hash       string    `json:"hash"`
+	BaseCommit string    `json:"base_commit"`
+	At         time.Time `json:"at"`
+}
+
+type Evidence struct {
+	Command      string    `json:"command"`
+	Commit       string    `json:"commit"`
+	ContractHash string    `json:"contract_hash"`
+	Kind         string    `json:"kind"` // "baseline", "task" or "goal"
+	ExitCode     int       `json:"exit_code"`
+	TimedOut     bool      `json:"timed_out"`
+	Start        time.Time `json:"start"`
+	End          time.Time `json:"end"`
+}
+
+// Proves reports whether e shows the check passing on this commit under this contract.
+func (e Evidence) Proves(commit, hash string) bool {
+	return commit != "" && hash != "" && e.Commit == commit && e.ContractHash == hash && e.ExitCode == 0 && !e.TimedOut
+}
+
+var ErrNotApproved = errors.New("goal is not approved")
+
+// gitignore lists what Draoi generates, relative to .draoi/, so the user's git status stays clean.
+const gitignore = `/goals/*/approval.json
+/goals/*/evidence.json
+/goals/*/lock
+/goals/*/REPORT.md
+/goals/*/tasks/*/state.json
+/goals/*/tasks/*/baseline.log
+/goals/*/tasks/*/attempts/*/prompt.md
+/goals/*/tasks/*/attempts/*/agent.log
+/goals/*/tasks/*/attempts/*/evidence.json
+/goals/*/tasks/*/attempts/*/check.log
+`
+
+// Store is the files of one goal. goalID and task names must already be validated by contract.Load.
+type Store struct{ root, goal, dir string }
+
+func Open(root, goalID string) *Store {
+	return &Store{root: root, goal: goalID, dir: filepath.Join(root, ".draoi", "goals", goalID)}
+}
+
+// Lock takes the goal's run lock, failing at once if another process holds it.
+// The OS frees it when this process dies. The file is never deleted: that would allow two holders.
+func (s *Store) Lock() (unlock func(), err error) {
+	if err := s.ignore(); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+		return nil, err
+	}
+	// os.OpenFile sets close-on-exec, so an agent cannot keep the lock after Draoi dies.
+	f, err := os.OpenFile(filepath.Join(s.dir, "lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("goal %s is already running", s.goal)
+		}
+		return nil, fmt.Errorf("lock %s: %w", f.Name(), err)
+	}
+	return func() { f.Close() }, nil
+}
+
+func (s *Store) taskDir(task string) string { return filepath.Join(s.dir, "tasks", task) }
+
+func (s *Store) attempt(task string, n int) string {
+	return filepath.Join(s.taskDir(task), "attempts", strconv.Itoa(n))
+}
+
+// AttemptDir returns the directory for attempt n, creating it.
+func (s *Store) AttemptDir(task string, n int) string {
+	dir := s.attempt(task, n)
+	_ = os.MkdirAll(dir, 0o755) // a failure shows when a file is written into it
+	return dir
+}
+
+func (s *Store) ReportPath() string { return filepath.Join(s.dir, "REPORT.md") }
+
+func (s *Store) BaselineLog(task string) string {
+	return filepath.Join(s.taskDir(task), "baseline.log")
+}
+
+func (s *Store) stateFile(task string) string { return filepath.Join(s.taskDir(task), "state.json") }
+
+func (s *Store) approvalFile() string { return filepath.Join(s.dir, "approval.json") }
+
+func (s *Store) evidenceFile(task string, n int) string {
+	return filepath.Join(s.attempt(task, n), "evidence.json")
+}
+
+func (s *Store) goalEvidenceFile() string { return filepath.Join(s.dir, "evidence.json") }
+
+// LoadTask returns a pending state for a task that has none saved.
+func (s *Store) LoadTask(task string) (TaskState, error) {
+	path := s.stateFile(task)
+	st, err := load[TaskState](path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return TaskState{Status: Pending}, nil
+	}
+	if err != nil {
+		return TaskState{}, err
+	}
+	switch st.Status {
+	case Pending, Running, Verifying, Accepted, Blocked:
+		return st, nil
+	}
+	return TaskState{}, fmt.Errorf("%s: unknown status %q", path, st.Status)
+}
+
+func (s *Store) SaveTask(task string, st TaskState) error { return s.save(s.stateFile(task), st) }
+
+func (s *Store) LoadApproval() (Approval, error) {
+	a, err := load[Approval](s.approvalFile())
+	if errors.Is(err, fs.ErrNotExist) {
+		return Approval{}, ErrNotApproved
+	}
+	return a, err
+}
+
+func (s *Store) SaveApproval(a Approval) error {
+	a.At = a.At.UTC()
+	return s.save(s.approvalFile(), a)
+}
+
+func (s *Store) LoadEvidence(task string, n int) (Evidence, error) {
+	return load[Evidence](s.evidenceFile(task, n))
+}
+
+func (s *Store) SaveEvidence(task string, n int, e Evidence) error {
+	return s.saveEvidence(s.evidenceFile(task, n), e)
+}
+
+func (s *Store) LoadGoalEvidence() (Evidence, error) { return load[Evidence](s.goalEvidenceFile()) }
+
+func (s *Store) SaveGoalEvidence(e Evidence) error {
+	return s.saveEvidence(s.goalEvidenceFile(), e)
+}
+
+func (s *Store) saveEvidence(path string, e Evidence) error {
+	e.Start, e.End = e.Start.UTC(), e.End.UTC()
+	return s.save(path, e)
+}
+
+// load reads a JSON file that holds exactly the keys of T.
+func load[T any](path string) (T, error) {
+	var v, zero T
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return zero, err
+	}
+	var got, want map[string]json.RawMessage
+	err = json.Unmarshal(b, &got) // rejects trailing data and anything but an object
+	if err == nil {
+		err = json.Unmarshal(b, &v)
+	}
+	if err == nil {
+		var full []byte
+		if full, err = json.Marshal(v); err == nil {
+			err = json.Unmarshal(full, &want)
+		}
+	}
+	// encoding/json matches keys loosely and zeroes absent ones: a missing exit_code would read as a pass.
+	if err == nil && !maps.EqualFunc(got, want, func(json.RawMessage, json.RawMessage) bool { return true }) {
+		err = errors.New("unknown or missing keys")
+	}
+	if err != nil {
+		return zero, fmt.Errorf("%s: %w", path, err)
+	}
+	return v, nil
+}
+
+func (s *Store) ignore() error {
+	path := filepath.Join(s.root, ".draoi", ".gitignore")
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return writeAtomic(path, []byte(gitignore))
+}
+
+func (s *Store) save(path string, v any) error {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false) // keep && and > in commands readable
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if err := s.ignore(); err != nil {
+		return err
+	}
+	return writeAtomic(path, b.Bytes())
+}
+
+// writeAtomic replaces path so that a kill or a failed write leaves the old file or the new one.
+func writeAtomic(path string, b []byte) (err error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	f, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			f.Close()
+			os.Remove(f.Name())
+		}
+	}()
+	if _, err := f.Write(b); err != nil {
+		return err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	return d.Sync() // without this the rename can be lost in a power cut
+}

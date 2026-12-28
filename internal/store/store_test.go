@@ -1,0 +1,473 @@
+package store
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+const helperEnv, rootEnv = "STORE_TEST_HELPER", "STORE_TEST_ROOT"
+
+// TestMain lets the test binary stand in for a second Draoi process.
+func TestMain(m *testing.M) {
+	switch os.Getenv(helperEnv) {
+	case "":
+		os.Exit(m.Run())
+	case "hold":
+		hold()
+	case "full-disk":
+		fullDisk()
+	}
+}
+
+// hold takes the lock, starts a child as Draoi starts an agent, and waits to be killed.
+func hold() {
+	unlock, err := Open(os.Getenv(rootEnv), "g").Lock()
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	defer unlock()
+	child := exec.Command("sleep", "60")
+	if err := child.Start(); err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	fmt.Println(child.Process.Pid)
+	time.Sleep(time.Minute)
+}
+
+// fullDisk saves a state too large for its file size limit, so the write fails part way.
+func fullDisk() {
+	signal.Ignore(syscall.SIGXFSZ)
+	lim := syscall.Rlimit{Cur: 512, Max: 512}
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &lim); err != nil {
+		fmt.Println(err)
+		return
+	}
+	err := Open(os.Getenv(rootEnv), "g").SaveTask("t", TaskState{Status: Blocked, Reason: strings.Repeat("x", 4096)})
+	fmt.Println(err)
+}
+
+func helper(mode, root string) *exec.Cmd {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), helperEnv+"="+mode, rootEnv+"="+root)
+	return cmd
+}
+
+var when = time.Date(2026, 1, 2, 3, 4, 5, 6, time.FixedZone("x", 3600))
+
+func goodEvidence() Evidence {
+	return Evidence{Command: "go test ./... && true", Commit: "c1", ContractHash: "h1", Kind: "task", Start: when, End: when.Add(time.Second)}
+}
+
+func write(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func read(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func files(t *testing.T, root string) []string {
+	t.Helper()
+	var out []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			rel, _ := filepath.Rel(root, p)
+			out = append(out, filepath.ToSlash(rel))
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestSave_RoundTripAndPaths(t *testing.T) {
+	root := t.TempDir()
+	s := Open(root, "g")
+	state := TaskState{
+		Status: Verifying, Reason: "r", Attempt: 3, Counted: 2, PID: 42, PIDStart: "p", ElapsedSec: 1.5,
+		CostUSD: 0.25, CostKnown: true, LastTree: "tree", LastFailure: "boom", RestartClean: true,
+	}
+	approval := Approval{Hash: "h", BaseCommit: "b", At: when}
+	ev, goalEv := goodEvidence(), goodEvidence()
+	goalEv.Kind, goalEv.ExitCode, goalEv.TimedOut = "goal", -1, true
+	for _, err := range []error{
+		s.SaveTask("t", state), s.SaveApproval(approval), s.SaveEvidence("t", 2, ev), s.SaveGoalEvidence(goalEv),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gotState, err := s.LoadTask("t")
+	if err != nil || gotState != state {
+		t.Errorf("state = %+v, %v", gotState, err)
+	}
+	approval.At = when.UTC()
+	gotApproval, err := s.LoadApproval()
+	if err != nil || !reflect.DeepEqual(gotApproval, approval) {
+		t.Errorf("approval = %+v, %v", gotApproval, err)
+	}
+	for want, load := range map[*Evidence]func() (Evidence, error){
+		&ev:     func() (Evidence, error) { return s.LoadEvidence("t", 2) },
+		&goalEv: s.LoadGoalEvidence,
+	} {
+		w := *want
+		w.Start, w.End = w.Start.UTC(), w.End.UTC()
+		if got, err := load(); err != nil || !reflect.DeepEqual(got, w) {
+			t.Errorf("evidence = %+v, %v; want %+v", got, err, w)
+		}
+	}
+
+	dir := filepath.Join(root, ".draoi/goals/g")
+	for got, want := range map[string]string{
+		s.ReportPath():        "REPORT.md",
+		s.BaselineLog("t"):    "tasks/t/baseline.log",
+		s.AttemptDir("t", 12): "tasks/t/attempts/12",
+	} {
+		if got != filepath.Join(dir, want) {
+			t.Errorf("path = %s, want %s", got, want)
+		}
+	}
+	if fi, err := os.Stat(s.AttemptDir("t", 12)); err != nil || !fi.IsDir() {
+		t.Errorf("attempt dir not created: %v", err)
+	}
+	// Exactly these files: no temp file is left behind.
+	want := []string{
+		".draoi/.gitignore", ".draoi/goals/g/approval.json", ".draoi/goals/g/evidence.json",
+		".draoi/goals/g/tasks/t/attempts/2/evidence.json", ".draoi/goals/g/tasks/t/state.json",
+	}
+	if got := files(t, root); !slices.Equal(got, want) {
+		t.Errorf("files = %v\nwant    %v", got, want)
+	}
+}
+
+func TestSave_Readable(t *testing.T) {
+	s := Open(t.TempDir(), "g")
+	if err := s.SaveEvidence("t", 1, goodEvidence()); err != nil {
+		t.Fatal(err)
+	}
+	want := `{
+  "command": "go test ./... && true",
+  "commit": "c1",
+  "contract_hash": "h1",
+  "kind": "task",
+  "exit_code": 0,
+  "timed_out": false,
+  "start": "2026-01-02T02:04:05.000000006Z",
+  "end": "2026-01-02T02:04:06.000000006Z"
+}
+`
+	if got := read(t, filepath.Join(s.AttemptDir("t", 1), "evidence.json")); got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestSave_Atomic(t *testing.T) {
+	root := t.TempDir()
+	s := Open(root, "g")
+	if err := s.SaveTask("t", TaskState{Status: Running}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, ".draoi/goals/g/tasks/t/state.json")
+	old, before := read(t, path), files(t, root)
+
+	out, err := helper("full-disk", root).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "file too large") {
+		t.Fatalf("save with a file size limit: %v: %s", err, out)
+	}
+	if got := read(t, path); got != old {
+		t.Errorf("failed write changed the file:\n%s", got)
+	}
+	if got := files(t, root); !slices.Equal(got, before) {
+		t.Errorf("failed write left %v", got)
+	}
+
+	// A new save replaces the file rather than rewriting it in place.
+	link := filepath.Join(t.TempDir(), "old")
+	if err := os.Link(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveTask("t", TaskState{Status: Accepted}); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, link) != old {
+		t.Error("save wrote into the old file")
+	}
+	if !json.Valid([]byte(read(t, path))) {
+		t.Error("saved file does not parse")
+	}
+}
+
+func TestLoad_Missing(t *testing.T) {
+	root := t.TempDir()
+	s := Open(root, "g")
+	if got, err := s.LoadTask("t"); err != nil || got != (TaskState{Status: Pending}) {
+		t.Errorf("state = %+v, %v", got, err)
+	}
+	if _, err := s.LoadApproval(); !errors.Is(err, ErrNotApproved) {
+		t.Errorf("approval: %v", err)
+	}
+	if _, err := s.LoadEvidence("t", 1); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("evidence: %v", err)
+	}
+	if _, err := s.LoadGoalEvidence(); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("goal evidence: %v", err)
+	}
+	if got := files(t, root); len(got) != 0 {
+		t.Errorf("loading wrote %v", got)
+	}
+}
+
+func TestLoadState_CorruptIsError(t *testing.T) {
+	s := Open(t.TempDir(), "g")
+	if err := errors.Join(s.SaveTask("t", TaskState{Status: Accepted}), s.SaveApproval(Approval{Hash: "h"}), s.SaveGoalEvidence(goodEvidence())); err != nil {
+		t.Fatal(err)
+	}
+	loads := map[string]func() error{
+		"tasks/t/state.json": func() error { _, err := s.LoadTask("t"); return err },
+		"approval.json":      func() error { _, err := s.LoadApproval(); return err },
+		"evidence.json":      func() error { _, err := s.LoadGoalEvidence(); return err },
+	}
+	for name, load := range loads {
+		path := filepath.Join(s.dir, name)
+		good := read(t, path)
+		first := strings.Index(good, `"`) + 1
+		bad := map[string]string{
+			"broken":      good[:len(good)/2],
+			"empty":       "",
+			"null":        "null",
+			"trailing":    good + "{}",
+			"garbage":     good + "x",
+			"unknown key": strings.Replace(good, "{", `{"extra": 1,`, 1),
+			"key case":    good[:first] + strings.ToUpper(good[first:first+1]) + good[first+1:],
+			"missing key": "{}",
+			"wrong type":  "[]",
+		}
+		for what, body := range bad {
+			write(t, path, body)
+			err := load()
+			if err == nil || !strings.Contains(err.Error(), path) || errors.Is(err, ErrNotApproved) || errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("%s %s: %v", name, what, err)
+			}
+		}
+		write(t, path, good)
+		if err := load(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+
+	state := filepath.Join(s.dir, "tasks/t/state.json")
+	good := read(t, state)
+	for _, status := range []string{"done", "Accepted", ""} {
+		write(t, state, strings.Replace(good, `"accepted"`, strconv.Quote(status), 1))
+		if _, err := s.LoadTask("t"); err == nil || !strings.Contains(err.Error(), state) {
+			t.Errorf("status %q: %v", status, err)
+		}
+	}
+	for _, status := range []Status{Pending, Running, Verifying, Accepted, Blocked} {
+		write(t, state, strings.Replace(good, "accepted", string(status), 1))
+		if got, err := s.LoadTask("t"); err != nil || got.Status != status {
+			t.Errorf("status %q: %v", status, err)
+		}
+	}
+}
+
+func TestEvidence_Proves(t *testing.T) {
+	if !goodEvidence().Proves("c1", "h1") {
+		t.Fatal("good evidence does not prove")
+	}
+	for name, tc := range map[string]struct {
+		edit         func(*Evidence)
+		commit, hash string
+	}{
+		"other commit": {func(*Evidence) {}, "c2", "h1"},
+		"other hash":   {func(*Evidence) {}, "c1", "h2"},
+		"exit code":    {func(e *Evidence) { e.ExitCode = 1 }, "c1", "h1"},
+		"signal exit":  {func(e *Evidence) { e.ExitCode = -1 }, "c1", "h1"},
+		"timed out":    {func(e *Evidence) { e.TimedOut = true }, "c1", "h1"},
+		"empty commit": {func(e *Evidence) { e.Commit = "" }, "", "h1"},
+		"empty hash":   {func(e *Evidence) { e.ContractHash = "" }, "c1", ""},
+	} {
+		e := goodEvidence()
+		tc.edit(&e)
+		if e.Proves(tc.commit, tc.hash) {
+			t.Errorf("%s: proves", name)
+		}
+	}
+}
+
+func git(t *testing.T, root string, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", root, "-c", "core.excludesFile=/dev/null"}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.Output()
+	return string(out), err
+}
+
+func TestGitignore(t *testing.T) {
+	root := t.TempDir()
+	if _, err := git(t, root, "init", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	s := Open(root, "g")
+	unlock, err := s.Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	attempt := s.AttemptDir("t", 1)
+	for _, err := range []error{
+		s.SaveTask("t", TaskState{Status: Running}), s.SaveApproval(Approval{}),
+		s.SaveEvidence("t", 1, goodEvidence()), s.SaveGoalEvidence(goodEvidence()),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, s.ReportPath(), "r")
+	write(t, s.BaselineLog("t"), "b")
+	for _, name := range []string{"prompt.md", "agent.log", "check.log"} {
+		write(t, filepath.Join(attempt, name), name)
+	}
+	generated := files(t, filepath.Join(root, ".draoi"))
+	generated = slices.DeleteFunc(generated, func(p string) bool { return p == ".gitignore" })
+	if len(generated) != 10 {
+		t.Fatalf("generated = %v", generated)
+	}
+	for _, p := range generated {
+		if _, err := git(t, root, "check-ignore", "-q", ".draoi/"+p); err != nil {
+			t.Errorf("%s is not ignored: %v", p, err)
+		}
+	}
+
+	// Everything else stays visible, including a user's files that share a generated name.
+	visible := []string{
+		".draoi/.gitignore", ".draoi/config.json", ".draoi/DOGMA.md",
+		".draoi/goals/g/GOAL.md", ".draoi/goals/g/tasks/t/TASK.md",
+		".draoi/goals/g/tasks/t/attempts/1/notes.txt",
+		"approval.json", "lock", "REPORT.md", "sub/state.json", ".draoi/evidence.json",
+	}
+	for _, p := range visible[1:] {
+		write(t, filepath.Join(root, p), "x")
+	}
+	out, err := git(t, root, "status", "--porcelain", "--untracked-files=all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		got = append(got, strings.TrimPrefix(line, "?? "))
+	}
+	slices.Sort(got)
+	slices.Sort(visible)
+	if !slices.Equal(got, visible) {
+		t.Errorf("visible to git = %v\nwant             %v", got, visible)
+	}
+}
+
+func TestGitignore_NeverOverwritten(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, ".draoi/.gitignore")
+	write(t, path, "mine\n")
+	s := Open(root, "g")
+	unlock, err := s.Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if err := s.SaveTask("t", TaskState{Status: Running}); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, path); got != "mine\n" {
+		t.Errorf("gitignore = %q", got)
+	}
+}
+
+func TestLock_SecondFails(t *testing.T) {
+	root := t.TempDir()
+	holder := helper("hold", root)
+	// Its own group, so that cleanup also reaches the child it orphans.
+	holder.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdout, err := holder.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := holder.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	t.Cleanup(func() {
+		syscall.Kill(-holder.Process.Pid, syscall.SIGKILL)
+		if !waited {
+			holder.Wait()
+		}
+	})
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := strconv.Atoi(strings.TrimSpace(line))
+	if err != nil {
+		t.Fatalf("holder: %s", line)
+	}
+
+	s := Open(root, "g")
+	start := time.Now()
+	if _, err := s.Lock(); err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Fatalf("second lock: %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("second lock waited %v", d)
+	}
+
+	if err := holder.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	holder.Process.Wait()
+	waited = true
+	if err := syscall.Kill(child, 0); err != nil {
+		t.Fatalf("child is not alive, so this proves nothing: %v", err)
+	}
+	unlock, err := s.Lock()
+	if err != nil {
+		t.Fatalf("lock after the holder was killed: %v", err)
+	}
+	unlock()
+	if _, err := os.Stat(filepath.Join(root, ".draoi/goals/g/lock")); err != nil {
+		t.Errorf("lock file removed: %v", err)
+	}
+	unlock, err = s.Lock()
+	if err != nil {
+		t.Fatalf("lock after unlock: %v", err)
+	}
+	unlock()
+}
