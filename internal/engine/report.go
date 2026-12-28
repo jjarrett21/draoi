@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,7 +30,14 @@ func (r *run) report(outcome Outcome, failed error) error {
 	var next string
 	switch {
 	case failed != nil:
+		var stale needsApproval
 		outcome, next = "error", fmt.Sprintf("fix the problem below, then run \"draoi run %s\"", r.g.ID)
+		switch {
+		case errors.Is(failed, store.ErrNotApproved) || errors.As(failed, &stale):
+			next = fmt.Sprintf("fix the problem below, then run \"draoi approve %s\"", r.g.ID)
+		case r.held:
+			next = fmt.Sprintf("branch draoi/%s already holds work that passed the task check; %s", r.g.ID, next)
+		}
 	case outcome == Accepted:
 		next = "look over branch draoi/" + r.g.ID + " and merge it"
 	case outcome == Blocked:
@@ -89,6 +97,11 @@ func (r *run) report(outcome Outcome, failed error) error {
 	return replace(r.s.ReportPath(), b.String())
 }
 
+// needsApproval is an error that only approving the goal again clears.
+type needsApproval struct{ error }
+
+func (e needsApproval) Unwrap() error { return e.error }
+
 // replace writes path by renaming over it, so that a link planted there is not
 // followed.
 func replace(path, content string) error {
@@ -116,5 +129,5 @@ func create(path string) (*os.File, error) {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
-	return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
 }

@@ -2,14 +2,17 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jjarrett21/draoi/internal/agent"
@@ -32,17 +35,24 @@ const (
 // attemptLimit is a variable so that tests need not wait whole minutes.
 var attemptLimit = func(g contract.Goal) time.Duration { return g.AttemptTimeout }
 
+// Builder makes the agent for an approved config; agent.New is one.
+type Builder func(contract.Config) (agent.Agent, error)
+
 // run is one Run. What it holds in memory is the truth: an agent can write to
 // the user's .draoi, so nothing saved there is read back once one has run.
 type run struct {
 	repo  gitx.Repo
 	s     *store.Store
+	build Builder
 	agent agent.Agent
 	out   io.Writer
 
-	g        contract.Goal
-	cfg      contract.Config
-	task     contract.Task
+	// From one copy of the files, verified against the approval.
+	g     contract.Goal
+	cfg   contract.Config
+	task  contract.Task
+	dogma []byte
+
 	approval store.Approval
 	ref      string // the goal branch
 	tip      string // where the goal branch is, as far as this run has moved it
@@ -52,8 +62,8 @@ type run struct {
 	before   float64 // seconds spent before this run
 
 	moved bool   // the goal branch holds passing work: the task is not pending again
-	prev  string // the last attempt's commit
-	cache string // the folder that holds the worktrees
+	held  bool   // the task check has passed on the goal branch, and the goal check is on
+	dir   string // the current attempt's worktree
 
 	checks []checked
 	tries  []tried
@@ -62,14 +72,16 @@ type run struct {
 
 // Run loops a on the approved task of goalID until its check passes on a commit
 // that the goal branch is then moved to, and the goal check passes there too.
-// An outcome is returned only with a nil error.
-func Run(ctx context.Context, root, goalID string, a agent.Agent, out io.Writer) (Outcome, error) {
+// An outcome is returned only with a nil error. build is given the approved
+// config, so that the agent cannot differ from what was approved.
+func Run(ctx context.Context, root, goalID string, build Builder, out io.Writer) (Outcome, error) {
 	repo, err := gitx.Find(root)
 	if err != nil {
 		return "", err
 	}
-	// Validates goalID before it is used in a path.
-	g, cfg, err := contract.Load(repo.Root, goalID)
+	// Validates goalID before it is used in a path. What it reads is not yet
+	// verified: do adopts the contract.
+	g, _, err := contract.Load(repo.Root, goalID)
 	if err != nil {
 		return "", err
 	}
@@ -80,7 +92,7 @@ func Run(ctx context.Context, root, goalID string, a agent.Agent, out io.Writer)
 	}
 	defer unlock()
 
-	r := &run{repo: repo, s: s, agent: a, out: out, g: g, cfg: cfg, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID, start: time.Now()}
+	r := &run{repo: repo, s: s, build: build, out: out, g: g, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID, start: time.Now()}
 	// An old report must not outlive a run that dies before writing its own.
 	if err := os.Remove(s.ReportPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
@@ -108,12 +120,14 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 	if r.approval, err = r.s.LoadApproval(); err != nil {
 		return "", err
 	}
-	if err := r.reload(); err != nil {
+	g, cfg, dogma, err := r.verified()
+	if err != nil {
 		return "", err
 	}
+	r.g, r.cfg, r.task, r.dogma = g, cfg, g.Tasks[0], dogma
 	again := fmt.Sprintf("run \"draoi approve %s\"", r.g.ID)
 	if r.tip, err = r.repo.Resolve(r.ref); err != nil {
-		return "", fmt.Errorf("branch draoi/%s: %w: %s", r.g.ID, err, again)
+		return "", needsApproval{fmt.Errorf("branch draoi/%s: %w: %s", r.g.ID, err, again)}
 	}
 	if r.st, err = r.s.LoadTask(r.task.ID); err != nil {
 		return "", err
@@ -128,24 +142,24 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 		r.why = r.st.Reason
 		return Blocked, nil
 	case store.Running, store.Verifying:
-		return "", fmt.Errorf("the last run was interrupted during attempt %d (process %d): %s to start over", r.st.Attempt, r.st.PID, again)
+		return "", needsApproval{fmt.Errorf("the last run was interrupted during attempt %d (process %d): %s to start over", r.st.Attempt, r.st.PID, again)}
 	case store.Accepted:
 		ev, err := r.s.LoadEvidence(r.task.ID, r.st.Attempt)
 		if err != nil || ev.Kind != "task" || !ev.Proves(r.tip, r.approval.Hash) {
-			return "", errors.Join(fmt.Errorf("task %s is marked done, but its saved evidence does not prove branch draoi/%s: %s", r.task.ID, r.g.ID, again), err)
+			return "", needsApproval{errors.Join(fmt.Errorf("task %s is marked done, but its saved evidence does not prove branch draoi/%s: %s", r.task.ID, r.g.ID, again), err)}
 		}
-		// Re-approval keeps no log: an attempt's is of the attempt's commit.
-		var log string
-		if c, err := r.repo.Resolve(r.attemptRef(r.st.Attempt)); err == nil && c == r.tip {
-			log = filepath.Join(r.s.AttemptDir(r.task.ID, r.st.Attempt), "check.log")
-		}
-		r.checks = append(r.checks, checked{"task check (saved)", ev, log})
 		r.moved = true
+		if err := r.recheck(ctx); err != nil {
+			return "", err
+		}
 		return r.finish(ctx)
 	}
 
 	if r.tip != r.approval.BaseCommit {
-		return "", fmt.Errorf("branch draoi/%s is not at the approved commit %s: %s", r.g.ID, r.approval.BaseCommit, again)
+		return "", needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s: %s", r.g.ID, r.approval.BaseCommit, again)}
+	}
+	if r.agent, err = r.build(r.cfg); err != nil {
+		return "", err
 	}
 	// MoveRef would refuse too, but only after the work is done.
 	if at, err := r.repo.CheckedOut(r.ref); err != nil {
@@ -170,12 +184,6 @@ func (r *run) work(ctx context.Context) (Outcome, error) {
 			return "", err
 		}
 	}
-	for n := r.st.Attempt; n > 0 && r.prev == ""; n-- {
-		var err error
-		if r.prev, err = r.repo.Resolve(r.attemptRef(n)); err != nil && !errors.Is(err, gitx.ErrNoRef) {
-			return "", err
-		}
-	}
 	for {
 		if outcome, err := r.attempt(ctx); outcome != "" || err != nil {
 			return outcome, err
@@ -183,18 +191,34 @@ func (r *run) work(ctx context.Context) (Outcome, error) {
 	}
 }
 
-// reload requires the contract in the checkout to still be the approved one.
-func (r *run) reload() error {
-	g, cfg, err := contract.Load(r.repo.Root, r.g.ID)
+// verified takes one private copy of the goal's files, parses and hashes that
+// copy, and requires it to be what was approved.
+func (r *run) verified() (contract.Goal, contract.Config, []byte, error) {
+	var g contract.Goal
+	var cfg contract.Config
 	var hash string
+	var dogma []byte
+	files, err := readContract(r.repo.Root, r.g)
 	if err == nil {
-		hash, err = contract.Hash(r.repo.Root, g)
+		g, cfg, hash, err = parse(files, r.g.ID)
 	}
 	if err == nil && hash == r.approval.Hash {
-		r.g, r.cfg, r.task = g, cfg, g.Tasks[0]
-		return nil
+		for _, f := range files {
+			if f.path == ".draoi/DOGMA.md" {
+				dogma = f.data
+			}
+		}
+		return g, cfg, dogma, nil
 	}
-	return errors.Join(fmt.Errorf("the goal's files changed since approval: run \"draoi approve %s\"", r.g.ID), err)
+	err = errors.Join(fmt.Errorf("the goal's files changed since approval: run \"draoi approve %s\"", r.g.ID), err)
+	return g, cfg, nil, needsApproval{err}
+}
+
+// unedited requires the checkout to still hold the approved files. Nothing read
+// here is adopted.
+func (r *run) unedited() error {
+	_, _, _, err := r.verified()
+	return err
 }
 
 func (r *run) baseline(ctx context.Context) error {
@@ -205,7 +229,7 @@ func (r *run) baseline(ctx context.Context) error {
 	defer os.Remove(log.Name())
 	defer log.Close()
 	ev, checkErr := r.check(ctx, "baseline", r.task.Check, r.tip, log)
-	output, err := os.ReadFile(log.Name())
+	output, err := io.ReadAll(io.NewSectionReader(log, 0, math.MaxInt64))
 	if err == nil {
 		err = replace(r.s.BaselineLog(r.task.ID), string(output))
 	}
@@ -214,7 +238,7 @@ func (r *run) baseline(ctx context.Context) error {
 	}
 	r.checks = append(r.checks, checked{"baseline", ev, r.s.BaselineLog(r.task.ID)})
 	if ev.ContractHash != r.approval.Hash {
-		return fmt.Errorf("branch draoi/%s does not hold the approved files: run \"draoi approve %s\"", r.g.ID, r.g.ID)
+		return needsApproval{fmt.Errorf("branch draoi/%s does not hold the approved files: run \"draoi approve %s\"", r.g.ID, r.g.ID)}
 	}
 	if err := gate.Baseline(ev, string(output), r.task); err != nil {
 		return fmt.Errorf("%w; no agent was started", err)
@@ -232,7 +256,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := r.reload(); err != nil {
+	if err := r.unedited(); err != nil {
 		return "", err
 	}
 	var budget float64 // 0 = no limit
@@ -261,8 +285,12 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	fmt.Fprintf(r.out, "Attempt %d\n", n)
 
 	start := r.tip
-	if r.st.Counted > 0 && !r.st.RestartClean && r.prev != "" {
-		start = r.prev
+	// Only a counted attempt's commit: a stopped one may not even set up (R15).
+	if r.st.LastCounted > 0 && !r.st.RestartClean {
+		var err error
+		if start, err = r.repo.Resolve(r.attemptRef(r.st.LastCounted)); err != nil {
+			return "", err
+		}
 	}
 	dir, remove, err := r.repo.AddWorktree(start)
 	if err != nil {
@@ -273,7 +301,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 			fmt.Fprintf(r.out, "warning: could not remove the attempt worktree: %s\n", name(err.Error()))
 		}
 	}()
-	r.cache = filepath.Dir(dir)
+	r.dir = dir
 
 	files := r.s.AttemptDir(r.task.ID, n)
 	log, err := create(filepath.Join(files, "agent.log"))
@@ -284,10 +312,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if err := r.setup(ctx, dir, log); err != nil {
 		return "", err
 	}
-	text, err := prompt(r.repo.Root, r.task, r.st.LastFailure)
-	if err != nil {
-		return "", err
-	}
+	text := prompt(r.dogma, r.task, r.st.LastFailure)
 	if err := replace(filepath.Join(files, "prompt.md"), text); err != nil {
 		return "", err
 	}
@@ -307,13 +332,13 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		Dir: dir, Prompt: text, Attempt: n, Env: proc.Env(r.cfg.Env),
 		BudgetUSD: budget, Log: log, OnStart: onStart,
 	})
-	timedOut := agentErr != nil && errors.Is(timed.Err(), context.DeadlineExceeded)
+	timedOut := errors.Is(agentErr, context.DeadlineExceeded)
 	if res.CostKnown {
 		r.st.CostUSD += res.CostUSD
 		r.st.CostKnown = true
 	}
 	if err := done(agentErr); err != nil {
-		return "", err
+		return "", errors.Join(err, r.unchanged())
 	}
 	// Before any other git call, which the agent's settings could steer.
 	if err := r.unchanged(); err != nil {
@@ -339,18 +364,22 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		return "", cerr
 	}
 	if err != nil {
-		return r.fail("the work could not be committed: "+err.Error(), "", "", true)
+		return r.fail("the work could not be committed: "+err.Error(), "", "", true, false)
 	}
 	if err := r.repo.MoveRef(r.attemptRef(n), commit, ""); err != nil {
 		return "", err
 	}
-	r.prev = commit
 	tree, err := r.repo.Tree(commit)
 	if err != nil {
 		return "", err
 	}
+	if ok, err := r.repo.Descends(commit, r.tip); err != nil {
+		return "", err
+	} else if !ok {
+		return r.fail("the attempt's commit does not descend from the goal branch: history was rewritten", "", tree, true, false)
+	}
 	if timedOut {
-		return r.fail(fmt.Sprintf("the agent timed out after %s", limit), "", tree, false)
+		return r.fail(fmt.Sprintf("the agent timed out after %s", limit), "", tree, false, true)
 	}
 	r.st.Status = store.Verifying
 	if err := r.save(); err != nil {
@@ -362,10 +391,10 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	if len(changed) == 0 {
-		return r.fail("no changes", "", tree, false)
+		return r.fail("no changes", "", tree, false, false)
 	}
 	if err := gate.Scope(changed, r.g, r.task, r.cfg); err != nil {
-		return r.fail(err.Error(), "", tree, true)
+		return r.fail(err.Error(), "", tree, true, false)
 	}
 	checkLog := filepath.Join(files, "check.log")
 	cl, err := create(checkLog)
@@ -382,7 +411,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		return "", errors.Join(err, checkErr)
 	}
 	if errors.Is(checkErr, gate.ErrCheckout) && !errors.Is(checkErr, gate.ErrEnvironment) {
-		return r.fail(checkErr.Error(), "", tree, true)
+		return r.fail(checkErr.Error(), "", tree, true, false)
 	}
 	if checkErr != nil {
 		return "", checkErr
@@ -392,11 +421,11 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	if !ev.Proves(commit, r.approval.Hash) {
-		output, err := tail(checkLog)
+		output, err := tail(cl)
 		if err != nil {
 			return "", err
 		}
-		return r.fail("the check "+describe(ev, r.approval.Hash), output, tree, false)
+		return r.fail("the check "+describe(ev, r.approval.Hash), output, tree, false, false)
 	}
 
 	if err := r.repo.MoveRef(r.ref, commit, r.tip); err != nil {
@@ -422,8 +451,31 @@ func describe(ev store.Evidence, hash string) string {
 	return fmt.Sprintf("failed with exit code %d", ev.ExitCode)
 }
 
+// recheck runs the task check again on a goal branch that holds finished work.
+func (r *run) recheck(ctx context.Context) error {
+	path := filepath.Join(r.s.AttemptDir(r.task.ID, r.st.Attempt), "check.log")
+	log, err := create(path)
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	ev, checkErr := r.check(ctx, "task", r.task.Check, r.tip, log)
+	if err := errors.Join(r.unchanged(), checkErr); err != nil {
+		return err
+	}
+	if err := r.stayed(); err != nil {
+		return err
+	}
+	r.checks = append(r.checks, checked{"task check", ev, path})
+	if !ev.Proves(r.tip, r.approval.Hash) {
+		return fmt.Errorf("branch draoi/%s no longer passes: the task check %s", r.g.ID, describe(ev, r.approval.Hash))
+	}
+	return nil
+}
+
 // finish runs the goal check on the goal branch, which holds the task's work.
 func (r *run) finish(ctx context.Context) (Outcome, error) {
+	r.held = true
 	path := filepath.Join(filepath.Dir(r.s.ReportPath()), "goal.log")
 	log, err := create(path)
 	if err != nil {
@@ -431,13 +483,12 @@ func (r *run) finish(ctx context.Context) (Outcome, error) {
 	}
 	defer log.Close()
 	ev, checkErr := r.check(ctx, "goal", r.g.Check, r.tip, log)
+	// The goal check can have changed the settings before anything is believed.
+	changed := r.unchanged()
 	// The task stays done, however the goal check went.
 	r.st.Status = store.Accepted
-	if err := r.save(); err != nil {
-		return "", errors.Join(err, checkErr)
-	}
-	if checkErr != nil {
-		return "", checkErr
+	if err := errors.Join(changed, r.save(), checkErr); err != nil {
+		return "", err
 	}
 	if err := r.stayed(); err != nil {
 		return "", err
@@ -447,7 +498,7 @@ func (r *run) finish(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	if !ev.Proves(r.tip, r.approval.Hash) {
-		output, err := tail(path)
+		output, err := tail(log)
 		if err != nil {
 			return "", err
 		}
@@ -458,18 +509,29 @@ func (r *run) finish(ctx context.Context) (Outcome, error) {
 }
 
 // fail counts a failed attempt, and blocks the task when the attempts are used
-// up or two in a row got nowhere.
-func (r *run) fail(reason, output, tree string, clean bool) (Outcome, error) {
+// up or two in a row got nowhere. output comes from tail. Timeouts all read
+// alike, so only their trees are compared.
+func (r *run) fail(reason, output, tree string, clean, timedOut bool) (Outcome, error) {
+	reason = Visible(reason)
+	// Hashed before the cut, which could make two failures look alike.
+	var sum string
+	if !timedOut {
+		sum = fmt.Sprintf("%x", sha256.Sum256([]byte(comparable(reason+"\n"+output, r.dir))))
+	}
+	same := r.st.Counted > 0 && (tree != "" && tree == r.st.LastTree || sum != "" && sum == r.st.LastFailureHash)
+	reason = head(reason)
 	text := reason
 	if output != "" {
 		text += "\n" + output
 	}
-	text = Visible(text)
-	same := r.st.Counted > 0 && (tree != "" && tree == r.st.LastTree || r.comparable(text) == r.comparable(r.st.LastFailure))
 	r.tries[len(r.tries)-1] = tried{r.st.Attempt, "failed", reason}
 	r.st.Counted++
 	r.st.Status, r.st.Reason = store.Pending, reason
-	r.st.LastFailure, r.st.LastTree, r.st.RestartClean = text, tree, clean
+	r.st.LastFailure, r.st.LastFailureHash, r.st.LastTree = text, sum, tree
+	r.st.RestartClean, r.st.LastCounted = clean, r.st.Attempt
+	if clean {
+		r.st.LastCounted = 0
+	}
 	var outcome Outcome
 	if same || r.st.Counted >= r.g.Attempts {
 		outcome, r.st.Status = Blocked, store.Blocked
@@ -484,10 +546,17 @@ func (r *run) fail(reason, output, tree string, clean bool) (Outcome, error) {
 
 var durations = regexp.MustCompile(`\d+(\.\d+)?(ms|µs|ns|s)\b`)
 
-// comparable removes from a failure what differs between identical ones.
-func (r *run) comparable(failure string) string {
-	if r.cache != "" {
-		failure = regexp.MustCompile(regexp.QuoteMeta(r.cache)+`/[0-9a-f]{16}`).ReplaceAllLiteralString(failure, "<worktree>")
+// comparable removes from a failure what differs between identical ones: the
+// random names of worktrees, wherever git or a check puts them, and durations.
+func comparable(failure, worktree string) string {
+	cache := regexp.QuoteMeta(filepath.Dir(worktree))
+	names := []string{filepath.Base(worktree)}
+	// The check has a worktree of its own, known only by the paths in its output.
+	for _, m := range regexp.MustCompile(cache+`/([0-9a-f]{16})`).FindAllStringSubmatch(failure, -1) {
+		names = append(names, m[1])
+	}
+	for _, n := range names {
+		failure = strings.ReplaceAll(failure, n, "<worktree>")
 	}
 	return durations.ReplaceAllLiteralString(failure, "<duration>")
 }
@@ -547,10 +616,15 @@ func (r *run) setup(ctx context.Context, dir string, log *os.File) error {
 	return err
 }
 
-// check runs gate.Check, recording its processes. A failure to save them is the
+// check runs gate.Check, recording its processes. Finished work stays accepted
+// while it runs, so that a kill cannot leave it stuck. A failure to save them is the
 // error, whatever the check did.
 func (r *run) check(ctx context.Context, kind, command, commit string, log *os.File) (store.Evidence, error) {
-	watched, onStart, done := r.watch(ctx, store.Verifying)
+	status := store.Verifying
+	if r.st.Status == store.Accepted {
+		status = store.Accepted
+	}
+	watched, onStart, done := r.watch(ctx, status)
 	ev, err := gate.Check(watched, r.repo, r.g, r.cfg, gate.CheckSpec{
 		Kind: kind, Command: command, Commit: commit, Timeout: r.g.CheckTimeout, Log: log, OnStart: onStart,
 	})
@@ -576,7 +650,7 @@ func (r *run) stayed() error {
 		err = fmt.Errorf("it is at %s, not %s", at, r.tip)
 	}
 	if err != nil {
-		return fmt.Errorf("branch draoi/%s moved during the run: %w: look at it, then run \"draoi approve %s\"", r.g.ID, err, r.g.ID)
+		return needsApproval{fmt.Errorf("branch draoi/%s moved during the run: %w: look at it, then run \"draoi approve %s\"", r.g.ID, err, r.g.ID)}
 	}
 	return nil
 }

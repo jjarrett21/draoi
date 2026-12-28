@@ -8,7 +8,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/jjarrett21/draoi/internal/engine"
 )
@@ -52,44 +54,77 @@ func TestRefusals(t *testing.T) {
 	}
 }
 
-// Only an accepted goal exits 0.
-func TestRunExitCode(t *testing.T) {
-	bin := build(t)
+// approvedRepo makes a repo whose goal "g" is approved for the fake agent's script.
+func approvedRepo(t *testing.T, script string) string {
+	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-	for script, code := range map[string]int{"mkdir -p src && touch src/done": 0, "true": 1} {
-		root := t.TempDir()
-		for path, content := range map[string]string{
-			".draoi/config.json":             `{"agent":"fake","fake_script":["` + script + `"]}`,
-			".draoi/goals/g/GOAL.md":         "---\ncheck: true\n---\nThe goal.\n",
-			".draoi/goals/g/tasks/t/TASK.md": "---\ncheck: test -f src/done || { echo not yet; exit 1; }\nexpect_failure: not yet\nno_proof_reason: a test\nowns:\n  - src/\n---\nDo it.\n",
-		} {
-			path = filepath.Join(root, path)
-			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		for _, args := range [][]string{{"init", "-q"}, {"-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "base", "--allow-empty"}} {
-			cmd := exec.Command("git", args...)
-			cmd.Dir = root
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("git %v: %v\n%s", args, err, out)
-			}
-		}
-		if err := engine.Approve(context.Background(), root, "g", strings.NewReader("y\n"), io.Discard); err != nil {
+	root := t.TempDir()
+	for path, content := range map[string]string{
+		".draoi/config.json":             `{"agent":"fake","fake_script":["` + script + `"]}`,
+		".draoi/goals/g/GOAL.md":         "---\ncheck: true\n---\nThe goal.\n",
+		".draoi/goals/g/tasks/t/TASK.md": "---\ncheck: test -f src/done || { echo not yet; exit 1; }\nexpect_failure: not yet\nno_proof_reason: a test\nowns:\n  - src/\n---\nDo it.\n",
+	} {
+		path = filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "base", "--allow-empty"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if err := engine.Approve(context.Background(), root, "g", strings.NewReader("y\n"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// Only an accepted goal exits 0.
+func TestRunExitCode(t *testing.T) {
+	bin := build(t)
+	for script, code := range map[string]int{"mkdir -p src && touch src/done": 0, "true": 1} {
+		root := approvedRepo(t, script)
 		cmd := exec.Command(bin, "run", "g")
 		cmd.Dir = root
 		out, err := cmd.CombinedOutput()
 		if got := cmd.ProcessState.ExitCode(); got != code {
 			t.Errorf("%q: exit %d (%v), want %d:\n%s", script, got, err, code, out)
 		}
+	}
+}
+
+// A hangup stops a run as an interrupt does, and its processes with it.
+func TestRunHangup(t *testing.T) {
+	bin := build(t)
+	marker := filepath.Join(t.TempDir(), "started")
+	root := approvedRepo(t, "touch "+marker+" && sleep 30")
+	cmd := exec.Command(bin, "run", "g")
+	cmd.Dir = root
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Since(start) > 20*time.Second {
+			t.Fatal("the agent did not start")
+		}
+	}
+	cmd.Process.Signal(syscall.SIGHUP)
+	cmd.Wait()
+	if code := cmd.ProcessState.ExitCode(); code != 1 {
+		t.Errorf("exit %d: %s", code, cmd.ProcessState)
 	}
 }

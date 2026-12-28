@@ -1,29 +1,24 @@
 package engine
 
 import (
-	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jjarrett21/draoi/internal/contract"
 )
 
 const (
-	tailLines = 200
-	tailBytes = 64 << 10
+	tailLines   = 200
+	tailBytes   = 64 << 10
+	reasonBytes = 8 << 10
 )
 
-// prompt is what a worker is told. failure is the last failed attempt, or "".
-func prompt(root string, task contract.Task, failure string) (string, error) {
-	// Read just after the contract's hash was compared, with no agent running.
-	dogma, err := os.ReadFile(filepath.Join(root, ".draoi/DOGMA.md"))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return "", err
-	}
+// prompt is what a worker is told. dogma and task come from the verified copy of
+// the contract; failure is the last failed attempt, or "".
+func prompt(dogma []byte, task contract.Task, failure string) string {
 	var b strings.Builder
 	if len(dogma) > 0 {
 		fmt.Fprintf(&b, "%s\n\n", strings.TrimSpace(string(dogma)))
@@ -52,37 +47,62 @@ func prompt(root string, task contract.Task, failure string) (string, error) {
 	if failure != "" {
 		fmt.Fprintf(&b, "\n## Last failure\n%s", block([]byte(failure)))
 	}
-	return b.String(), nil
+	return b.String()
 }
 
-// tail returns the last 200 lines of the file at path and at most 64 KiB of it,
-// starting at a line start where there is one.
-func tail(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
+// tail returns the end of f, made visible and then cut to 200 lines and 64 KiB,
+// starting at a line start where there is one, and says so if it cut. It reads
+// the open file, since a check can swap another, or a pipe, in at its path.
+func tail(f *os.File) (string, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return "", err
 	}
 	// One byte more than is kept, to see whether the window starts a line.
+	// Making text visible only grows it, apart from CRLF becoming LF.
 	from := max(info.Size()-tailBytes-1, 0)
 	b, err := io.ReadAll(io.NewSectionReader(f, from, tailBytes+1))
 	if err != nil {
 		return "", err
 	}
-	s := string(b)
-	if len(s) > tailBytes {
-		s = s[1:]
-		if i := strings.IndexByte(s, '\n'); b[0] != '\n' && i >= 0 && i < len(s)-1 {
-			s = s[i+1:]
+	s := Visible(string(b))
+	at := max(len(s)-tailBytes, 0)
+	if from > 0 {
+		at = max(at, 1)
+	}
+	cut := at > 0
+	if cut {
+		if i := strings.IndexByte(s[at:], '\n'); s[at-1] != '\n' && i >= 0 && at+i < len(s)-1 {
+			at += i + 1
 		}
+		for at < len(s) && !utf8.RuneStart(s[at]) {
+			at++
+		}
+		s = s[at:]
 	}
 	lines := strings.SplitAfter(s, "\n")
 	if lines[len(lines)-1] == "" {
 		lines = lines[:len(lines)-1]
 	}
-	return strings.Join(lines[max(len(lines)-tailLines, 0):], ""), nil
+	if len(lines) > tailLines {
+		lines, cut = lines[len(lines)-tailLines:], true
+	}
+	s = strings.Join(lines, "")
+	if cut {
+		s = "[cut: only the end of the output is shown]\n" + s
+	}
+	return s, nil
+}
+
+// head returns the start of a failure's reason, which an agent can make as long
+// as it likes, and says so if it cut.
+func head(reason string) string {
+	if len(reason) <= reasonBytes {
+		return reason
+	}
+	at := reasonBytes
+	for !utf8.RuneStart(reason[at]) {
+		at--
+	}
+	return reason[:at] + "\n[cut: the rest of the reason is left out]"
 }

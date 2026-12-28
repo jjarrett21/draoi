@@ -10,7 +10,6 @@ import (
 	"syscall"
 
 	"github.com/jjarrett21/draoi/internal/agent"
-	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/engine"
 	"github.com/jjarrett21/draoi/internal/gitx"
 )
@@ -25,7 +24,7 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: draoi approve|run <goal>")
 		return 2
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	if err := commands[args[0]](ctx, args[1]); err != nil {
 		// An error can quote what an agent wrote.
@@ -52,16 +51,7 @@ func loop(ctx context.Context, goalID string) error {
 	if err != nil {
 		return err
 	}
-	// Run refuses to start the agent unless this configuration is the approved one.
-	_, cfg, err := contract.Load(repo.Root, goalID)
-	if err != nil {
-		return err
-	}
-	a, err := agent.New(cfg)
-	if err != nil {
-		return err
-	}
-	outcome, err := engine.Run(ctx, repo.Root, goalID, a, os.Stdout)
+	outcome, err := engine.Run(ctx, repo.Root, goalID, agent.New, os.Stdout)
 	if err == nil && outcome != engine.Accepted {
 		err = fmt.Errorf("goal %s is %s", goalID, outcome)
 	}

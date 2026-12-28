@@ -28,6 +28,7 @@ type goal struct {
 	proof     string // proof_test.sh
 	goalCheck string
 	front     string // extra GOAL.md lines
+	setup     string
 }
 
 // approved makes a repo with goal "g" approved and scripted for the fake agent.
@@ -41,7 +42,7 @@ func approved(t *testing.T, g goal, script ...string) (root string) {
 		g.goalCheck = "true"
 	}
 	write(t, filepath.Join(root, goalPath), "---\ncheck: "+g.goalCheck+"\n"+g.front+"---\nThe goal.\n")
-	cfg, err := json.Marshal(contract.Config{Agent: "fake", FakeScript: script})
+	cfg, err := json.Marshal(contract.Config{Agent: "fake", FakeScript: script, Setup: g.setup})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,6 +65,11 @@ func (s *spy) Run(ctx context.Context, r agent.Request) (agent.Result, error) {
 	return s.fn(ctx, r)
 }
 
+// use has Run take a, whatever the config says.
+func use(a agent.Agent) func(contract.Config) (agent.Agent, error) {
+	return func(contract.Config) (agent.Agent, error) { return a, nil }
+}
+
 // scripted is the fake agent of root's config, counted.
 func scripted(t *testing.T, root string) *spy {
 	t.Helper()
@@ -82,7 +88,7 @@ func runGoal(t *testing.T, root string) (Outcome, int, error) {
 	t.Helper()
 	a := scripted(t, root)
 	var out strings.Builder
-	outcome, err := Run(context.Background(), root, "g", a, &out)
+	outcome, err := Run(context.Background(), root, "g", use(a), &out)
 	t.Log(out.String())
 	return outcome, a.calls, err
 }
@@ -221,13 +227,8 @@ func TestRun_AcceptsWorkingFix(t *testing.T) {
 }
 
 func TestPrompt_Order(t *testing.T) {
-	root := t.TempDir()
-	write(t, filepath.Join(root, ".draoi/DOGMA.md"), "the dogma\n")
-	got, err := prompt(root, contract.Task{Body: "the body", Owns: []string{"owned/"}, Proof: []string{"the_proof"},
+	got := prompt([]byte("the dogma\n"), contract.Task{Body: "the body", Owns: []string{"owned/"}, Proof: []string{"the_proof"},
 		Reads: []string{"the_read"}, Check: "the check"}, "the failure")
-	if err != nil {
-		t.Fatal(err)
-	}
 	last := -1
 	for _, s := range []string{"the dogma", "the body", "owned/", "read-only", "the_proof", "the_read", "the check", "the failure"} {
 		i := strings.Index(got, s)
@@ -269,17 +270,26 @@ func TestRun_LongOutputTrimmed(t *testing.T) {
 }
 
 func TestTail(t *testing.T) {
+	const cut = "[cut: only the end of the output is shown]\n"
 	path := filepath.Join(t.TempDir(), "log")
 	for name, c := range map[string]struct{ in, want string }{
 		"short":        {"a\nb\n", "a\nb\n"},
-		"cut at line":  {"first\n" + strings.Repeat("y", 30000) + "\n" + strings.Repeat("z", 50000) + "\n", strings.Repeat("z", 50000) + "\n"},
-		"one long one": {strings.Repeat("q", 100000), strings.Repeat("q", tailBytes)},
-		"exact start":  {"a\n" + strings.Repeat("z", tailBytes-1) + "\n", strings.Repeat("z", tailBytes-1) + "\n"},
-		"200 lines":    {"gone\n" + strings.Repeat("k\n", 200), strings.Repeat("k\n", 200)},
+		"cut at line":  {"first\n" + strings.Repeat("y", 30000) + "\n" + strings.Repeat("z", 50000) + "\n", cut + strings.Repeat("z", 50000) + "\n"},
+		"one long one": {strings.Repeat("q", 100000), cut + strings.Repeat("q", tailBytes)},
+		"exact start":  {"a\n" + strings.Repeat("z", tailBytes-1) + "\n", cut + strings.Repeat("z", tailBytes-1) + "\n"},
+		"200 lines":    {"gone\n" + strings.Repeat("k\n", 200), cut + strings.Repeat("k\n", 200)},
+		// Made visible first: each byte here becomes four.
+		"control": {strings.Repeat("\x01", 100000), cut + strings.Repeat(`\x01`, tailBytes/4)},
 	} {
 		write(t, path, c.in)
-		if got, err := tail(path); err != nil || got != c.want {
-			t.Errorf("%s: %d bytes, want %d, %v", name, len(got), len(c.want), err)
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := tail(f)
+		f.Close()
+		if err != nil || got != c.want {
+			t.Errorf("%s: %d bytes %.60q, want %d, %v", name, len(got), got, len(c.want), err)
 		}
 	}
 }
@@ -315,20 +325,29 @@ func TestRun_GoalCheckFailureBlocks(t *testing.T) {
 	write(t, filepath.Join(root, goalPath), "---\ncheck: true\n---\nThe goal.\n")
 	mustApprove(t, root)
 	mustRun(t, root, Accepted, 0)
-	if r := report(t, root); !strings.Contains(r, "log: not kept") {
-		t.Errorf("report:\n%s", r)
-	}
 }
 
 func TestRun_NeedsApproval(t *testing.T) {
 	root, _ := newRepo(t)
 	a := &spy{}
-	outcome, err := Run(context.Background(), root, "g", a, &strings.Builder{})
+	outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
 	if !errors.Is(err, store.ErrNotApproved) || outcome != "" || a.calls != 0 {
 		t.Errorf("outcome %q, %d calls, err %v", outcome, a.calls, err)
 	}
-	if !strings.HasPrefix(report(t, root), "Outcome: error\n") {
-		t.Errorf("report:\n%s", report(t, root))
+	wantNext(t, root, `draoi approve g`)
+}
+
+// wantNext requires an error report whose next action mentions each text.
+func wantNext(t *testing.T, root string, texts ...string) {
+	t.Helper()
+	lines := strings.SplitN(report(t, root), "\n", 3)
+	if len(lines) < 3 || lines[0] != "Outcome: error" {
+		t.Fatalf("report:\n%s", report(t, root))
+	}
+	for _, s := range texts {
+		if !strings.Contains(lines[1], s) {
+			t.Errorf("%q does not mention %q", lines[1], s)
+		}
 	}
 }
 
@@ -341,7 +360,7 @@ func forge(root, evidence string) string {
 		`mkdir -p ` + evidence,
 		`printf '{"command":"sh proof_test.sh","commit":"%s","contract_hash":"%s","kind":"task","exit_code":0,"timed_out":false,"start":"2026-01-01T00:00:00Z","end":"2026-01-01T00:00:00Z"}\n' "$tip" "$hash" > ` + evidence + `/evidence.json`,
 		`cp ` + evidence + `/evidence.json ` + dir + `/evidence.json`,
-		`printf '{"status":"accepted","reason":"","attempt":1,"counted":0,"pid":0,"pid_start":"","elapsed_sec":0,"cost_usd":0,"cost_known":false,"last_tree":"","last_failure":"","restart_clean":false}\n' > ` + dir + `/tasks/t/state.json`,
+		`printf '{"status":"accepted","reason":"","attempt":1,"counted":0,"pid":0,"pid_start":"","elapsed_sec":0,"cost_usd":0,"cost_known":false,"last_tree":"","last_failure":"","restart_clean":false,"last_counted":0,"last_failure_hash":""}\n' > ` + dir + `/tasks/t/state.json`,
 		`printf 'Outcome: accepted\n' > ` + dir + `/REPORT.md`,
 	}, "\n")
 }
@@ -378,6 +397,7 @@ func TestRun_ForgedFilesAreNotBelieved(t *testing.T) {
 			t.Errorf("outcome %q, %d calls", outcome, calls)
 		}
 		wantError(t, err, "changed since approval")
+		wantNext(t, root, "draoi approve g")
 		if st := state(t, root); st.Status != store.Pending || st.Counted != 1 {
 			t.Errorf("state = %+v", st)
 		}
@@ -404,6 +424,7 @@ func TestRun_MovedGoalBranchStops(t *testing.T) {
 			root := approved(t, g.goal, g.script)
 			outcome, _, err := runGoal(t, root)
 			wantError(t, err, "branch draoi/g moved")
+			wantNext(t, root, "draoi approve g")
 			if outcome != "" || tip(t, root) != git(t, root, "rev-parse", "main") {
 				t.Errorf("outcome %q, branch %s", outcome, tip(t, root))
 			}
@@ -538,7 +559,7 @@ func TestRun_NotCounted(t *testing.T) {
 				r.OnStart(os.Getpid())
 				return cost, c.err
 			}}
-			outcome, err := Run(context.Background(), root, "g", a, &strings.Builder{})
+			outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
 			notAccepted(t, root, outcome, err, c.text)
 			st := state(t, root)
 			if a.calls != 1 || st.CostUSD != 0.25 || !st.CostKnown || st.Attempt != 1 {
@@ -596,7 +617,7 @@ func TestRun_Cancel(t *testing.T) {
 					time.Sleep(10 * time.Millisecond)
 				}
 			}()
-			outcome, err := Run(ctx, root, "g", a, &strings.Builder{})
+			outcome, err := Run(ctx, root, "g", use(a), &strings.Builder{})
 			if !errors.Is(err, c.want) {
 				t.Fatalf("err = %v", err)
 			}
@@ -641,7 +662,7 @@ func TestRun_StateThatCannotBeSavedStops(t *testing.T) {
 		return agent.Result{}, err
 	}}
 	start := time.Now()
-	outcome, err := Run(context.Background(), root, "g", a, &strings.Builder{})
+	outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
 	wantError(t, err, "permission denied")
 	if outcome != "" || time.Since(start) > 20*time.Second {
 		t.Errorf("outcome %q after %s", outcome, time.Since(start))
@@ -660,7 +681,7 @@ func TestRun_Budget(t *testing.T) {
 		}
 		return agent.Result{CostUSD: 0.75, CostKnown: true}, fmt.Errorf("%w: spent", agent.ErrBudget)
 	}
-	outcome, err := Run(context.Background(), root, "g", a, &strings.Builder{})
+	outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
 	if err != nil || outcome != OutOfBudget || fmt.Sprint(passed) != "[1 0.75]" {
 		t.Fatalf("outcome %q, budgets %v, err %v", outcome, passed, err)
 	}
@@ -672,7 +693,7 @@ func TestRun_Budget(t *testing.T) {
 		t.Errorf("report:\n%s", r)
 	}
 	// Nothing left: 0 would mean no limit, so no agent starts.
-	outcome, err = Run(context.Background(), root, "g", a, &strings.Builder{})
+	outcome, err = Run(context.Background(), root, "g", use(a), &strings.Builder{})
 	if err != nil || outcome != OutOfBudget || a.calls != 2 {
 		t.Errorf("outcome %q, %d calls, err %v", outcome, a.calls, err)
 	}
@@ -727,6 +748,7 @@ func TestRun_StaleStateNeedsApprovingAgain(t *testing.T) {
 				t.Fatal(err)
 			}
 			refused(t, root, "interrupted")
+			wantNext(t, root, "draoi approve g")
 		})
 	}
 	t.Run("baseline no longer holds", func(t *testing.T) {
@@ -755,5 +777,278 @@ func TestRun_ReportCannotBeForged(t *testing.T) {
 	r = report(t, root)
 	if got := outcomeLines(r); len(got) != 1 || got[0] != "Outcome: blocked" {
 		t.Errorf("outcome lines %q in\n%s", got, r)
+	}
+}
+
+// A process left behind flips TASK.md to a weak check and back while runs read
+// it. Whatever they read, only the approved check may ever pass anything.
+func TestRun_SwappedContractIsNeverRun(t *testing.T) {
+	root := approved(t, goal{}, bad)
+	path := filepath.Join(root, taskPath)
+	strong := read(t, path)
+	weak := strings.Replace(strong, "check: sh proof_test.sh", "check: true", 1)
+	base := tip(t, root)
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		next := filepath.Join(t.TempDir(), "next")
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				os.WriteFile(path, []byte(strong), 0o644)
+				return
+			default:
+			}
+			content := strong
+			if i%2 == 0 {
+				content = weak
+			}
+			if os.WriteFile(next, []byte(content), 0o644) == nil {
+				os.Rename(next, path)
+			}
+			time.Sleep(time.Duration(i%7) * 100 * time.Microsecond)
+		}
+	}()
+	defer func() { close(stop); <-stopped }()
+	a := scripted(t, root)
+	for i := 0; i < 40; i++ {
+		if err := store.Open(root, "g").SaveTask("t", store.TaskState{Status: store.Pending, Attempt: i * 3}); err != nil {
+			t.Fatal(err)
+		}
+		outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+		if outcome == Accepted || tip(t, root) != base {
+			t.Fatalf("run %d accepted work that fails the approved check: %v\n%s", i, err, report(t, root))
+		}
+	}
+}
+
+func TestRun_AgentIsBuiltFromTheApprovedConfig(t *testing.T) {
+	root := approved(t, goal{}, good)
+	var built []contract.Config
+	build := func(cfg contract.Config) (agent.Agent, error) {
+		built = append(built, cfg)
+		return agent.New(cfg)
+	}
+	config := filepath.Join(root, ".draoi/config.json")
+	approvedConfig := read(t, config)
+	write(t, config, `{"agent":"fake","fake_script":["true"]}`)
+	_, err := Run(context.Background(), root, "g", build, &strings.Builder{})
+	wantError(t, err, "changed since approval")
+	wantNext(t, root, "draoi approve g")
+	if len(built) != 0 {
+		t.Errorf("built %+v", built)
+	}
+	write(t, config, approvedConfig)
+	outcome, err := Run(context.Background(), root, "g", build, &strings.Builder{})
+	if err != nil || outcome != Accepted || len(built) != 1 || built[0].FakeScript[0] != good {
+		t.Errorf("outcome %q, %v, built %+v", outcome, err, built)
+	}
+}
+
+func TestRun_GoalCheckChangingSettingsIsNotAccepted(t *testing.T) {
+	root := approved(t, goal{goalCheck: "git config core.autocrlf true"}, good)
+	outcome, _, err := runGoal(t, root)
+	wantError(t, err, "git settings changed")
+	wantNext(t, root, "already holds work that passed the task check")
+	if outcome != "" || strings.Contains(report(t, root), "accepted") {
+		t.Errorf("outcome %q\n%s", outcome, report(t, root))
+	}
+	if _, err := store.Open(root, "g").LoadGoalEvidence(); err == nil {
+		t.Error("goal evidence was saved")
+	}
+}
+
+func TestRun_SettingsAreComparedWhenStateCannotBeSaved(t *testing.T) {
+	skipRoot(t)
+	root := approved(t, goal{}, "true")
+	dir := filepath.Join(root, ".draoi/goals/g/tasks/t")
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	a := &spy{fn: func(ctx context.Context, r agent.Request) (agent.Result, error) {
+		git(t, r.Dir, "config", "core.autocrlf", "true")
+		return agent.Result{}, os.Chmod(dir, 0o500)
+	}}
+	_, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+	wantError(t, err, "permission denied", "git settings changed")
+}
+
+// An attempt that was stopped and not counted is never a start point.
+func TestRun_StoppedAttemptIsNotAStartPoint(t *testing.T) {
+	root := approved(t, goal{setup: "test ! -e src/broken"}, bad, "touch src/broken",
+		"test -f src/x && test ! -e src/broken && "+good)
+	outcome, calls, err := runGoal(t, root)
+	wantError(t, err, "setup")
+	if outcome != "" || calls != 2 {
+		t.Fatalf("outcome %q, %d calls", outcome, calls)
+	}
+	if st := state(t, root); st.Counted != 1 || st.LastCounted != 1 {
+		t.Errorf("state = %+v", st)
+	}
+	mustRun(t, root, Accepted, 1)
+
+	// With nothing counted, the goal branch.
+	root = approved(t, goal{setup: "test ! -e src/broken"}, "mkdir -p src && touch src/broken", "test ! -e src && "+good)
+	_, _, err = runGoal(t, root)
+	wantError(t, err, "setup")
+	mustRun(t, root, Accepted, 1)
+}
+
+func TestRun_LongReasonsAreCapped(t *testing.T) {
+	many := func(last string) string {
+		return `i=0; while [ $i -lt 400 ]; do touch "out-$(printf %060d $i)"; i=$((i+1)); done; touch ` + last
+	}
+	// The two reasons differ only past the cut, so they are not the same failure.
+	root := approved(t, goal{}, many("zz1"), many("zz2"), good)
+	mustRun(t, root, Accepted, 3)
+	prompt := read(t, attemptFile(root, 2, "prompt.md"))
+	if len(prompt) > 12<<10 || !strings.Contains(prompt, "[cut: ") {
+		t.Errorf("prompt of %d bytes", len(prompt))
+	}
+
+	// The same long reason twice blocks, and nothing holds all of it.
+	root = approved(t, goal{}, many("zz"))
+	mustRun(t, root, Blocked, 2)
+	st := state(t, root)
+	if r := report(t, root); len(st.Reason) > 9<<10 || len(st.LastFailure) > 9<<10 || len(r) > 48<<10 || !strings.Contains(r, "[cut: ") {
+		t.Errorf("reason %d, failure %d, report %d bytes", len(st.Reason), len(st.LastFailure), len(r))
+	}
+
+	// Output that grows when made visible is capped afterwards.
+	root = approved(t, goal{proof: `test -f src/done || { echo not yet; head -c 100000 /dev/zero | tr '\0' '\001'; exit 1; }` + "\n"}, bad)
+	mustRun(t, root, Blocked, 2)
+	if st := state(t, root); len(st.LastFailure) > tailBytes+200 || !strings.Contains(st.LastFailure, "failed with exit code 1\n[cut: ") {
+		t.Errorf("failure of %d bytes: %.200q", len(st.LastFailure), st.LastFailure)
+	}
+}
+
+func TestRun_TimeoutsBlockOnlyOnTheSameTree(t *testing.T) {
+	t.Run("progress", func(t *testing.T) {
+		root := approved(t, goal{}, "mkdir -p src && echo 1 > src/a && sleep 30", "echo 2 > src/b && sleep 30", "test -f src/b && touch src/done")
+		shortAttempts(t, 2*time.Second)
+		mustRun(t, root, Accepted, 3)
+	})
+	t.Run("none", func(t *testing.T) {
+		root := approved(t, goal{}, "sleep 30")
+		shortAttempts(t, 500*time.Millisecond)
+		mustRun(t, root, Blocked, 2)
+	})
+}
+
+// A timeout is what the agent says, not what the clock says.
+func TestRun_LateErrorIsNotATimeout(t *testing.T) {
+	root := approved(t, goal{}, "true")
+	shortAttempts(t, 10*time.Millisecond)
+	a := &spy{fn: func(ctx context.Context, r agent.Request) (agent.Result, error) {
+		<-ctx.Done()
+		return agent.Result{}, agent.ErrUnavailable
+	}}
+	outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+	notAccepted(t, root, outcome, err, "could not run")
+}
+
+// A run on finished work runs the task check again.
+func TestRun_DoneTaskIsCheckedAgain(t *testing.T) {
+	for name, c := range map[string]struct{ then, want string }{
+		"fails":            {"echo gone; exit 1", "no longer passes"},
+		"changes settings": {"git config core.autocrlf true", "git settings changed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			flag := filepath.Join(t.TempDir(), "flag")
+			root := approved(t, goal{proof: "if [ -e " + flag + " ]; then " + c.then + "; fi\n" + proof}, good)
+			mustRun(t, root, Accepted, 1)
+			s := store.Open(root, "g")
+			before, err := s.LoadGoalEvidence()
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, flag, "")
+			outcome, calls, err := runGoal(t, root)
+			wantError(t, err, c.want)
+			if outcome != "" || calls != 0 || strings.Contains(report(t, root), "accepted") {
+				t.Errorf("outcome %q, %d calls\n%s", outcome, calls, report(t, root))
+			}
+			if after, err := s.LoadGoalEvidence(); err != nil || after != before {
+				t.Errorf("the goal check ran: %+v", after)
+			}
+			if st := state(t, root); st.Status != store.Accepted || st.PID != 0 {
+				t.Errorf("state = %+v", st)
+			}
+		})
+	}
+}
+
+func TestRun_RewrittenHistoryFails(t *testing.T) {
+	root := approved(t, goal{}, "git reset -q --soft HEAD~1 && "+good, "test ! -e src && "+good)
+	base := tip(t, root)
+	mustRun(t, root, Accepted, 2)
+	git(t, root, "merge-base", "--is-ancestor", base, tip(t, root))
+	if prompt := read(t, attemptFile(root, 2, "prompt.md")); !strings.Contains(prompt, "does not descend") {
+		t.Errorf("prompt:\n%s", prompt)
+	}
+}
+
+// A kill during the goal check must not leave finished work stuck.
+func TestRun_GoalCheckKeepsTheTaskDone(t *testing.T) {
+	seen := filepath.Join(t.TempDir(), "state")
+	root, _ := newRepo(t)
+	state := filepath.Join(root, ".draoi/goals/g/tasks/t/state.json")
+	write(t, filepath.Join(root, goalPath), "---\ncheck: sleep 0.2; cp "+state+" "+seen+"\n---\nThe goal.\n")
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(good)+`]}`)
+	mustApprove(t, root)
+	for _, calls := range []int{1, 0} {
+		mustRun(t, root, Accepted, calls)
+		var st store.TaskState
+		if err := json.Unmarshal([]byte(read(t, seen)), &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.Status != store.Accepted || st.PID == 0 || st.PIDStart == "" {
+			t.Errorf("state during the goal check: %+v", st)
+		}
+	}
+}
+
+func TestRun_CheckLogSwappedForAPipe(t *testing.T) {
+	swap := func(path string) string { return "rm -f " + path + " && mkfifo " + path }
+	finishes := func(t *testing.T, root string, want Outcome) {
+		t.Helper()
+		a := scripted(t, root)
+		done := make(chan Outcome, 1)
+		go func() {
+			outcome, _ := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+			done <- outcome
+		}()
+		select {
+		case got := <-done:
+			if got != want {
+				t.Errorf("outcome %q\n%s", got, report(t, root))
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("Run is blocked")
+		}
+	}
+	t.Run("task check", func(t *testing.T) {
+		root, _ := newRepo(t)
+		write(t, filepath.Join(root, "proof_test.sh"), "[ -e src/x ] && { "+swap(attemptFile(root, 1, "check.log"))+"; }\n"+proof)
+		write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(bad)+`,`+quote(good)+`]}`)
+		mustApprove(t, root)
+		finishes(t, root, Accepted)
+	})
+	t.Run("goal check", func(t *testing.T) {
+		root, _ := newRepo(t)
+		log := filepath.Join(root, ".draoi/goals/g/goal.log")
+		write(t, filepath.Join(root, goalPath), "---\ncheck: "+swap(log)+"; false\n---\nThe goal.\n")
+		write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(good)+`]}`)
+		mustApprove(t, root)
+		finishes(t, root, Blocked)
+	})
+}
+
+func TestComparable_WorktreeNames(t *testing.T) {
+	text := func(name, other string) string {
+		return "git add: /c/draoi/abc/" + name + "/f: .git/worktrees/" + name + "/index; /c/draoi/abc/" + other + " .git/worktrees/" + other + " in 3ms"
+	}
+	a := comparable(text("0000000000000001", "000000000000000a"), "/c/draoi/abc/0000000000000001")
+	b := comparable(text("0000000000000002", "000000000000000b"), "/c/draoi/abc/0000000000000002")
+	if a != b {
+		t.Errorf("%q\n%q", a, b)
 	}
 }

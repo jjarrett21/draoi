@@ -38,6 +38,9 @@ type TaskState struct {
 	LastTree     string  `json:"last_tree"`
 	LastFailure  string  `json:"last_failure"`
 	RestartClean bool    `json:"restart_clean"`
+	LastCounted  int     `json:"last_counted"` // attempt the next one starts from; 0 = the goal branch
+	// Hash of the whole last failure, which LastFailure may have cut; "" matches none.
+	LastFailureHash string `json:"last_failure_hash"`
 }
 
 type Approval struct {

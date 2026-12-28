@@ -383,6 +383,16 @@ func scan(root string, ignored []string, links map[string]string) (nested []stri
 	return nested, err
 }
 
+// Descends reports whether ancestor is commit or in its history.
+func (r Repo) Descends(commit, ancestor string) (bool, error) {
+	_, err := r.git("merge-base", "--is-ancestor", ancestor, commit)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // ChangedFiles lists the paths that differ between two commits' trees.
 func (r Repo) ChangedFiles(from, to string) ([]string, error) {
 	a, err := r.Tree(from)
