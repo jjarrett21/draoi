@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -168,6 +169,8 @@ func TestScope(t *testing.T) {
 		{"main.go", outside},
 		{"Login/a.go", outside},
 		{"login2/a.go", outside},
+		{"login/login_te\ufb06.go", proof}, // st ligature: the same file on APFS
+		{"login/login_te\ufb05.go", proof}, // long-s t
 	} {
 		err := Scope([]string{tc.file}, g, task, cfg)
 		switch {
@@ -195,6 +198,224 @@ func TestScope(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "ok.go") {
 		t.Errorf("allowed file named: %v", err)
+	}
+}
+
+func TestScope_MultiCharacterFolds(t *testing.T) {
+	for proof, alias := range map[string]string{
+		"a/off.go": "a/o\ufb00.go", "a/fi.go": "a/\ufb01.go", "a/fl.go": "a/\ufb02.go",
+		"a/ffi.go": "a/\ufb03.go", "a/ffl.go": "a/\ufb04.go", "a/st.go": "a/\ufb05.go",
+		"a/St.go": "a/\ufb06.go", "a/pass.go": "a/pa\u00df.go", "a/PASS.go": "a/pa\u1e9e.go",
+		"a/gro\u00df.go": "a/GROSS.go",
+	} {
+		g := contract.Goal{Proof: []string{proof}}
+		err := Scope([]string{alias}, g, contract.Task{Owns: []string{"a/"}}, contract.Config{})
+		if err == nil || !strings.Contains(err.Error(), "proof files") {
+			t.Errorf("%q over %q: %v", alias, proof, err)
+		}
+	}
+}
+
+func TestScope_QuotesAwkwardNames(t *testing.T) {
+	for _, name := range []string{"x\nproof files: forged", "x\r.go", `x".go`, "x'.go", "x\u2028y", "x\xff"} {
+		err := Scope([]string{name}, contract.Goal{}, contract.Task{}, contract.Config{})
+		if err == nil || !strings.HasSuffix(err.Error(), "outside owns: "+strconv.Quote(name)) {
+			t.Errorf("%q: %v", name, err)
+		}
+	}
+	err := Scope([]string{"a b/\u00e9.go"}, contract.Goal{}, contract.Task{}, contract.Config{})
+	if err == nil || !strings.HasSuffix(err.Error(), ": a b/\u00e9.go") {
+		t.Errorf("plain name: %v", err)
+	}
+}
+
+// cancelDuring wraps git so that ctx is cancelled while the nth call naming
+// word is running. That call then fails, as an interrupted git would, or goes
+// on to succeed.
+func cancelDuring(t *testing.T, word string, nth int, fail bool) context.Context {
+	t.Helper()
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	then := ""
+	if fail {
+		then = "exit 130"
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+for a in "$@"; do
+	if [ "$a" = %s ]; then
+		echo >> %[2]s/calls
+		if [ "$(wc -l < %[2]s/calls)" -eq %d ]; then
+			: > %[2]s/started
+			while [ ! -e %[2]s/go ]; do sleep 0.01; done
+			%[4]s
+		fi
+		break
+	fi
+done
+exec %[5]s "$@"
+`, word, dir, nth, then, real)
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := os.Getenv("PATH")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+path)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		for {
+			if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
+				cancel()
+				os.WriteFile(filepath.Join(dir, "go"), nil, 0o644)
+				return
+			}
+			select {
+			case <-done:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(done)
+		if ctx.Err() == nil {
+			t.Errorf("git %s call %d never happened", word, nth)
+		}
+		cancel()
+	})
+	return ctx
+}
+
+func TestSetup_CancelDuringStatus(t *testing.T) {
+	for _, fail := range []bool{true, false} {
+		t.Run(fmt.Sprint("fail=", fail), func(t *testing.T) {
+			r, head := newRepo(t)
+			dir := worktree(t, r, head)
+			ctx := cancelDuring(t, "status", 1, fail)
+			err := Setup(ctx, r, contract.Config{Setup: "echo > junk.txt"}, dir, nil, nil)
+			if !errors.Is(err, context.Canceled) || errors.Is(err, ErrEnvironment) {
+				t.Errorf("err = %v", err)
+			}
+		})
+	}
+}
+
+func TestCheck_CancelDuringGit(t *testing.T) {
+	for _, tc := range []struct {
+		word string
+		nth  int
+	}{
+		{"rev-parse", 1},
+		{"worktree", 1},
+		{"status", 1}, // the checkout guard
+		{"status", 2}, // after setup
+	} {
+		for _, fail := range []bool{true, false} {
+			t.Run(fmt.Sprint(tc.word, tc.nth, " fail=", fail), func(t *testing.T) {
+				r, head := newRepo(t)
+				ctx := cancelDuring(t, tc.word, tc.nth, fail)
+				ev, err := Check(ctx, r, goal, contract.Config{Setup: "true"}, spec(head, "true"))
+				if !errors.Is(err, context.Canceled) || errors.Is(err, ErrEnvironment) || errors.Is(err, ErrCheckout) || ev != (store.Evidence{}) {
+					t.Errorf("ev = %+v, err = %v", ev, err)
+				}
+			})
+		}
+	}
+}
+
+// commitBoth commits, through plumbing, one more file under a name the disk may
+// treat as an existing one's.
+func commitBoth(t *testing.T, r gitx.Repo, name string) string {
+	t.Helper()
+	blob := filepath.Join(t.TempDir(), "blob")
+	write(t, blob, "the agent's version\n")
+	hash := git(t, r.Root, "hash-object", "-w", blob)
+	// On stdin: git rewrites the Unicode form of arguments on macOS.
+	cmd := exec.Command("git", "update-index", "--index-info")
+	cmd.Dir = r.Root
+	cmd.Stdin = strings.NewReader("100644 " + hash + "\t" + name + "\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("update-index: %v\n%s", err, out)
+	}
+	tree := git(t, r.Root, "write-tree")
+	return git(t, r.Root, "commit-tree", tree, "-p", "HEAD", "-m", "alias")
+}
+
+func TestCheck_AliasedNamesDoNotCheckOut(t *testing.T) {
+	for _, tc := range []struct{ name, first, second string }{
+		{"ligature", "login_test.go", "login_te\ufb06.go"},
+		{"case", "login_test.go", "Login_test.go"},
+		{"normalization", "caf\u00e9_test.go", "cafe\u0301_test.go"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := t.TempDir()
+			write(t, filepath.Join(probe, tc.first), "")
+			if _, err := os.Lstat(filepath.Join(probe, tc.second)); errors.Is(err, os.ErrNotExist) {
+				t.Skip("this disk keeps the names apart")
+			}
+			r, _ := newRepo(t)
+			write(t, filepath.Join(r.Root, tc.first), "the approved proof\n")
+			git(t, r.Root, "add", "-A")
+			git(t, r.Root, "commit", "-qm", "proof")
+			commit := commitBoth(t, r, tc.second)
+			marker := filepath.Join(t.TempDir(), "ran")
+			cfg := contract.Config{Setup: ": > " + marker}
+			ev, err := Check(context.Background(), r, goal, cfg, spec(commit, ": > "+marker))
+			if !errors.Is(err, ErrCheckout) || errors.Is(err, ErrEnvironment) || ev != (store.Evidence{}) {
+				t.Fatalf("ev = %+v, err = %v", ev, err)
+			}
+			if !strings.Contains(err.Error(), "does not check out") || !strings.Contains(err.Error(), "_te") {
+				t.Errorf("err = %v", err)
+			}
+			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+				t.Error("setup or the check ran")
+			}
+		})
+	}
+}
+
+func TestCheck_OrdinaryCommitsPassTheGuard(t *testing.T) {
+	for name, prepare := range map[string]func(t *testing.T, dir string){
+		"plain": func(t *testing.T, dir string) {},
+		"autocrlf": func(t *testing.T, dir string) {
+			git(t, dir, "config", "core.autocrlf", "true")
+			write(t, filepath.Join(dir, "dos.txt"), "a\r\nb\r\n")
+		},
+		"crlf in the blob": func(t *testing.T, dir string) {
+			write(t, filepath.Join(dir, "dos.txt"), "a\r\nb\r\n")
+			git(t, dir, "add", "-A")
+			git(t, dir, "config", "core.autocrlf", "true")
+		},
+		"executable and symlink": func(t *testing.T, dir string) {
+			write(t, filepath.Join(dir, "run.sh"), "#!/bin/sh\n")
+			if err := os.Chmod(filepath.Join(dir, "run.sh"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("run.sh", filepath.Join(dir, "link")); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, _ := newRepo(t)
+			prepare(t, r.Root)
+			git(t, r.Root, "add", "-A")
+			git(t, r.Root, "commit", "-qm", name, "--allow-empty")
+			ev, err := Check(context.Background(), r, goal, contract.Config{}, spec("HEAD", "true"))
+			if err != nil || ev.ExitCode != 0 {
+				t.Errorf("ev = %+v, err = %v", ev, err)
+			}
+		})
+	}
+}
+
+func TestCheck_EmptySetupNeedsNoTempFile(t *testing.T) {
+	r, head := newRepo(t)
+	t.Setenv("TMPDIR", "/nonexistent")
+	if _, err := Check(context.Background(), r, goal, contract.Config{}, spec(head, "true")); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -470,6 +691,7 @@ func TestBaseline(t *testing.T) {
 		{"pass mode", pass, store.Evidence{}, "", nil},
 		{"pass mode, failing", pass, store.Evidence{ExitCode: 3}, "", []string{"pass", "3"}},
 		{"pass mode, timeout", pass, store.Evidence{TimedOut: true}, "", []string{"pass", "timed out"}},
+		{"nothing expected", contract.Task{Baseline: "fail"}, store.Evidence{ExitCode: 1}, "boom", []string{"expect_failure"}},
 	} {
 		tc.ev.Command = "go test ./login/"
 		err := Baseline(tc.ev, tc.output, tc.task)

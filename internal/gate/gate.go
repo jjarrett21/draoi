@@ -9,8 +9,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gitx"
@@ -21,6 +23,9 @@ import (
 // ErrEnvironment means the check could not be run fairly: neither the agent's
 // failure nor proof.
 var ErrEnvironment = errors.New("environment problem")
+
+// ErrCheckout means a commit's files cannot all be written as it records them.
+var ErrCheckout = errors.New("checkout does not match the commit")
 
 const maxNamed = 10
 
@@ -49,6 +54,10 @@ func Setup(ctx context.Context, r gitx.Repo, cfg contract.Config, dir string, lo
 	}
 
 	dirty, err := r.Dirty(dir)
+	// An interrupt also reaches git, so the cancel explains whatever git said.
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return ctx.Err()
+	}
 	if err != nil {
 		return fmt.Errorf("%w: after setup: %w", ErrEnvironment, err)
 	}
@@ -96,8 +105,9 @@ func paths(dir string) map[string]bool {
 func Scope(changed []string, g contract.Goal, t contract.Task, cfg contract.Config) error {
 	// The deny rules ignore case: on macOS an added Login_test.go overwrites
 	// login_test.go at checkout.
-	// shortcut: Unicode normalization is not folded; do that if proof or
-	// protected paths ever use non-ASCII names.
+	// shortcut: fold covers every alias spelled with ASCII on one side, not
+	// Unicode normalization or other non-ASCII foldings, which can alias a
+	// non-ASCII name. Check's ErrCheckout guard catches those.
 	draoi := []string{".draoi/"}
 	proofs := fold(append(g.ProofFiles(), t.Proof...)...)
 	protected := fold(cfg.Protected...)
@@ -126,7 +136,7 @@ func Scope(changed []string, g contract.Goal, t contract.Task, cfg contract.Conf
 	var bad []string
 	for i, files := range found {
 		if len(files) > 0 {
-			bad = append(bad, rules[i]+": "+strings.Join(files, ", "))
+			bad = append(bad, rules[i]+": "+names(files))
 		}
 	}
 	if bad == nil {
@@ -135,12 +145,34 @@ func Scope(changed []string, g contract.Goal, t contract.Task, cfg contract.Conf
 	return fmt.Errorf("changes out of scope:\n%s", strings.Join(bad, "\n"))
 }
 
+// multiFold holds the case foldings to several ASCII letters, which the
+// strings package leaves alone and APFS does not.
+var multiFold = strings.NewReplacer(
+	"\u00df", "ss", // sharp s; its capital lowers to it
+	"\ufb00", "ff", "\ufb01", "fi", "\ufb02", "fl", "\ufb03", "ffi", "\ufb04", "ffl",
+	"\ufb05", "st", "\ufb06", "st",
+)
+
 func fold(paths ...string) []string {
 	out := make([]string, len(paths))
 	for i, p := range paths {
-		out[i] = strings.ToLower(strings.ToUpper(p)) // upper first folds letters such as the long s
+		p = strings.ToLower(strings.ToUpper(p)) // upper first folds letters such as the long s
+		out[i] = multiFold.Replace(p)
 	}
 	return out
+}
+
+// names joins file names, which an agent chooses, so that none can forge part of
+// a message.
+func names(files []string) string {
+	out := make([]string, len(files))
+	for i, f := range files {
+		out[i] = f
+		if !utf8.ValidString(f) || strings.ContainsFunc(f, func(r rune) bool { return !strconv.IsPrint(r) || r == '"' || r == '\'' }) {
+			out[i] = strconv.Quote(f)
+		}
+	}
+	return strings.Join(out, ", ")
 }
 
 // CheckSpec is one run of a check.
@@ -152,7 +184,8 @@ type CheckSpec struct {
 }
 
 // Check runs s.Command on a fresh worktree of s.Commit. A failing command is
-// evidence, not an error. With an error the evidence is empty.
+// evidence, not an error. With an error the evidence is empty. A commit whose
+// files do not check out as recorded is ErrCheckout.
 func Check(ctx context.Context, r gitx.Repo, g contract.Goal, cfg contract.Config, s CheckSpec) (ev store.Evidence, err error) {
 	if err := ctx.Err(); err != nil {
 		return store.Evidence{}, err
@@ -187,6 +220,22 @@ func Check(ctx context.Context, r gitx.Repo, g contract.Goal, cfg contract.Confi
 		}
 	}()
 
+	// Two names the disk treats as one leave one file holding the other's content.
+	dirty, err := r.Dirty(dir)
+	if cerr := ctx.Err(); cerr != nil {
+		return store.Evidence{}, cerr
+	}
+	if err != nil {
+		return broken("inspect the check worktree", err)
+	}
+	if n := len(dirty); n > 0 {
+		var more string
+		if n > maxNamed {
+			dirty, more = dirty[:maxNamed], fmt.Sprintf(" and %d more", n-maxNamed)
+		}
+		return store.Evidence{}, fmt.Errorf("%w: commit %s does not check out to the files it records: %s%s", ErrCheckout, commit, names(dirty), more)
+	}
+
 	// Before setup, which could change the files.
 	hash, err := contract.Hash(dir, g)
 	if err != nil {
@@ -220,6 +269,9 @@ func Check(ctx context.Context, r gitx.Repo, g contract.Goal, cfg contract.Confi
 // checkSetup runs Setup under its own time limit, keeping its output out of
 // s.Log unless it fails: Baseline searches that log.
 func checkSetup(ctx context.Context, r gitx.Repo, cfg contract.Config, dir string, s CheckSpec) error {
+	if cfg.Setup == "" {
+		return ctx.Err()
+	}
 	out, err := os.CreateTemp("", "draoi-setup-*")
 	if err != nil {
 		return fmt.Errorf("%w: setup log: %w", ErrEnvironment, err)
@@ -253,6 +305,9 @@ func Baseline(ev store.Evidence, output string, t contract.Task) error {
 	want := fmt.Sprintf("to fail with %q in its output", t.ExpectFailure)
 	if t.Baseline == "pass" {
 		want = "to pass (baseline: pass)"
+	}
+	if t.Baseline != "pass" && t.ExpectFailure == "" {
+		return fmt.Errorf(`baseline: %q has no "expect_failure", so any failure would be accepted`, ev.Command)
 	}
 	var got string
 	switch {
