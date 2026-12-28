@@ -19,10 +19,16 @@ import (
 )
 
 const (
-	poll  = 10 * time.Millisecond
-	grace = 5 * time.Second // between SIGTERM and SIGKILL
-	reap  = time.Second     // for a killed process to disappear
+	poll      = 10 * time.Millisecond
+	grace     = 5 * time.Second // between SIGTERM and SIGKILL
+	killWait  = 2 * time.Second // for SIGKILL to take effect
+	pipeWait  = time.Second     // for stdin to close after exit
+	psTimeout = 5 * time.Second
 )
+
+// ErrSurvivors means processes in the group were still alive after SIGKILL, or
+// could not be shown to be dead.
+var ErrSurvivors = errors.New("proc: processes still alive")
 
 type Cmd struct {
 	Dir     string
@@ -33,7 +39,8 @@ type Cmd struct {
 	OnStart func(pid int)
 }
 
-// Run returns the exit code, or -1 and ctx.Err() if ctx ended before the command did.
+// Run returns the exit code, or -1 and ctx.Err() if ctx ended before the command
+// did. An error wrapping ErrSurvivors can accompany either.
 func Run(ctx context.Context, c Cmd) (int, error) {
 	if len(c.Argv) == 0 {
 		return -1, errors.New("proc: empty command")
@@ -54,7 +61,7 @@ func Run(ctx context.Context, c Cmd) (int, error) {
 		cmd.Stdout, cmd.Stderr = c.Out, c.Out
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = reap // an escaped child may hold the stdin pipe open
+	cmd.WaitDelay = pipeWait // an escaped child may hold the stdin pipe open
 	if err := cmd.Start(); err != nil {
 		return -1, err
 	}
@@ -63,73 +70,134 @@ func Run(ctx context.Context, c Cmd) (int, error) {
 		c.OnStart(pid)
 	}
 
-	// Group IDs can be reused, but not while the group has a member, and the
-	// leader counts until it is reaped. So on a normal exit we signal before
-	// reaping (exited does not reap). On cancel the leader must be reaped for
-	// the group to drain, so stopGroup signals only a group it has just seen
-	// to be non-empty and never touches it again once empty.
+	var stop error // why a command that has not exited must be stopped
 	tick := time.NewTicker(poll)
 	defer tick.Stop()
-	for !exited(pid) {
+	for stop == nil {
+		done, err := exited(pid)
+		if done {
+			break
+		}
+		if stop = err; stop != nil {
+			break
+		}
 		select {
 		case <-tick.C:
 		case <-ctx.Done():
-			if exited(pid) {
-				continue // it finished by itself first; keep its result
+			// If it finished by itself first, keep its result.
+			if done, _ := exited(pid); !done {
+				stop = ctx.Err()
 			}
-			done := make(chan struct{})
-			go func() { cmd.Wait(); close(done) }()
-			stopGroup(pid)
-			cmd.Process.Kill() // in case the leader left its group; no-op once reaped
-			<-done
-			return -1, ctx.Err()
 		}
 	}
-	syscall.Kill(-pid, syscall.SIGKILL)
+
+	// A group ID cannot be reused while the leader is unreaped, so every signal
+	// to the group is sent before cmd.Wait.
+	if stop != nil {
+		syscall.Kill(-pid, syscall.SIGTERM)
+		await(pid, 0, grace)
+	}
+	survivors := await(pid, syscall.SIGKILL, killWait)
+
+	if stop != nil {
+		cmd.Process.Kill() // in case the leader left its group
+		waited := make(chan struct{})
+		go func() { cmd.Wait(); close(waited) }()
+		select {
+		case <-waited:
+		case <-time.After(pipeWait + killWait): // a leader that cannot die
+		}
+		if survivors != nil {
+			stop = errors.Join(stop, survivors)
+		}
+		return -1, stop
+	}
 	err := cmd.Wait()
-	waitEmpty(pid, reap)
 	if cmd.ProcessState == nil {
-		return -1, err
+		return -1, errors.Join(err, survivors)
 	}
 	if ws := cmd.ProcessState.Sys().(syscall.WaitStatus); ws.Signaled() {
-		return 128 + int(ws.Signal()), nil
+		return 128 + int(ws.Signal()), survivors
 	}
-	return cmd.ProcessState.ExitCode(), nil
+	return cmd.ProcessState.ExitCode(), survivors
 }
 
-// exited reports whether the child pid has terminated, leaving it unreaped.
-func exited(pid int) bool {
-	const pPID, wNOHANG, wEXITED = 1, 0x1, 0x4
-	wNOWAIT := 0x01000000
+// waitid options: WNOHANG, WEXITED and WNOWAIT (leave the child unreaped).
+var waitOptions = func() uintptr {
 	if runtime.GOOS == "darwin" {
-		wNOWAIT = 0x20
+		return 0x1 | 0x4 | 0x20
 	}
-	var info [16]uint64 // siginfo_t
-	_, _, errno := syscall.Syscall6(syscall.SYS_WAITID, pPID, uintptr(pid),
-		uintptr(unsafe.Pointer(&info)), uintptr(wNOHANG|wEXITED|wNOWAIT), 0, 0)
-	if errno != 0 {
-		return errno != syscall.EINTR // no such child: nothing left to wait for
-	}
-	// si_code: exited, killed or dumped. macOS can also report stops.
-	code := int32(info[1])
-	return code >= 1 && code <= 3
-}
+	return 0x1 | 0x4 | 0x01000000
+}()
 
-func stopGroup(pgid int) {
-	if syscall.Kill(-pgid, syscall.SIGTERM) == syscall.ESRCH || waitEmpty(pgid, grace) {
-		return
-	}
-	syscall.Kill(-pgid, syscall.SIGKILL)
-	waitEmpty(pgid, reap)
-}
-
-func waitEmpty(pgid int, limit time.Duration) bool {
-	for end := time.Now().Add(limit); time.Now().Before(end); time.Sleep(poll) {
-		if syscall.Kill(-pgid, 0) == syscall.ESRCH {
-			return true
+// exited reports whether the child pid has terminated, without reaping it.
+func exited(pid int) (bool, error) {
+	const pPID = 1
+	for {
+		var info [16]uint64 // siginfo_t
+		_, _, errno := syscall.Syscall6(syscall.SYS_WAITID, pPID, uintptr(pid),
+			uintptr(unsafe.Pointer(&info)), waitOptions, 0, 0)
+		switch errno {
+		case 0:
+			// si_code: exited, killed or dumped. macOS can also report stops.
+			code := int32(info[1])
+			return code >= 1 && code <= 3, nil
+		case syscall.EINTR:
+		case syscall.ECHILD:
+			return true, nil
+		default:
+			return false, fmt.Errorf("proc: waitid %d: %w", pid, errno)
 		}
 	}
-	return false
+}
+
+// await waits for the group to have no live member, sending sig (unless 0)
+// before each look so that a child forked during the last one is caught.
+func await(pgid int, sig syscall.Signal, limit time.Duration) error {
+	for end := time.Now().Add(limit); ; time.Sleep(poll) {
+		if sig != 0 {
+			syscall.Kill(-pgid, sig)
+		}
+		alive, err := live(pgid)
+		if !alive {
+			return nil
+		}
+		if time.Now().After(end) {
+			return errors.Join(fmt.Errorf("%w in group %d", ErrSurvivors, pgid), err)
+		}
+	}
+}
+
+// live reports whether the group has a member that is not a zombie. kill cannot
+// tell: with only zombies left it gives EPERM on macOS and success on Linux.
+func live(pgid int) (bool, error) {
+	if syscall.Kill(-pgid, 0) == syscall.ESRCH {
+		return false, nil
+	}
+	out, err := ps("-A", "-o", "pgid=,stat=")
+	if err != nil {
+		return true, fmt.Errorf("proc: list processes: %w", err)
+	}
+	id := strconv.Itoa(pgid)
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Fields(line); len(f) >= 2 && f[0] == id && f[1][0] != 'Z' {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func ps(args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), psTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ps", args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC")
+	cmd.WaitDelay = pipeWait
+	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		err = fmt.Errorf("ps: %w", ctx.Err())
+	}
+	return string(out), err
 }
 
 func Shell(command string) []string { return []string{"/bin/sh", "-c", command} }
@@ -148,13 +216,11 @@ func Env(extra []string) []string {
 
 // StartTime identifies a process across PID reuse.
 func StartTime(pid int) (string, error) {
-	cmd := exec.Command("ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
-	cmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC")
-	out, err := cmd.Output()
+	out, err := ps("-o", "lstart=", "-p", strconv.Itoa(pid))
 	if err != nil {
 		return "", fmt.Errorf("proc: start time of %d: %w", pid, err)
 	}
-	s := strings.TrimSpace(string(out))
+	s := strings.TrimSpace(out)
 	if s == "" {
 		return "", fmt.Errorf("proc: no process %d", pid)
 	}
@@ -163,6 +229,11 @@ func StartTime(pid int) (string, error) {
 
 // KillGroup stops the group led by pid, if pid is still the process that started
 // at startTime.
+//
+// The caller is not the leader's parent and cannot hold its ID, so the start time
+// is checked again before SIGKILL. A window remains: if the group empties and the
+// ID is reused after that check (or between two SIGKILL resends), the new group
+// is signaled. If the leader is gone by then, SIGKILL is not sent.
 func KillGroup(pid int, startTime string) error {
 	if pid <= 1 {
 		return fmt.Errorf("proc: refusing to kill group %d", pid)
@@ -175,8 +246,15 @@ func KillGroup(pid int, startTime string) error {
 	if err != nil {
 		return err
 	}
-	if now == startTime {
-		stopGroup(pid)
+	if now != startTime {
+		return nil
 	}
-	return nil
+	syscall.Kill(-pid, syscall.SIGTERM)
+	if await(pid, 0, grace) == nil {
+		return nil
+	}
+	if now, err := StartTime(pid); err != nil || now != startTime {
+		return errors.Join(fmt.Errorf("%w in group %d: leader can no longer be verified, SIGKILL not sent", ErrSurvivors, pid), err)
+	}
+	return await(pid, syscall.SIGKILL, killWait)
 }

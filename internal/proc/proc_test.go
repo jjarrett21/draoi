@@ -28,15 +28,18 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// sh is a shell command whose process group is killed if the test fails.
+// sh is a shell command. If the test fails, the PIDs it recorded in dir/child*
+// are killed.
 func sh(t *testing.T, dir, script string) Cmd {
-	return Cmd{Dir: dir, Argv: Shell(script), OnStart: func(pid int) {
-		t.Cleanup(func() {
+	t.Cleanup(func() {
+		files, _ := filepath.Glob(filepath.Join(dir, "child*"))
+		for _, f := range files {
 			if t.Failed() {
-				syscall.Kill(-pid, syscall.SIGKILL)
+				syscall.Kill(readPID(t, f), syscall.SIGKILL)
 			}
-		})
-	}}
+		}
+	})
+	return Cmd{Dir: dir, Argv: Shell(script)}
 }
 
 func readPID(t *testing.T, file string) int {
@@ -74,6 +77,17 @@ func TestRun_ReturnsExitCode(t *testing.T) {
 	code, err := Run(context.Background(), sh(t, t.TempDir(), "exit 7"))
 	if code != 7 || err != nil {
 		t.Fatalf("got %d, %v", code, err)
+	}
+}
+
+// The unreaped leader is not a survivor and must not cost a wait.
+func TestRun_NoWaitForZombieLeader(t *testing.T) {
+	start := time.Now()
+	if code, err := Run(context.Background(), sh(t, t.TempDir(), "exit 0")); code != 0 || err != nil {
+		t.Fatalf("got %d, %v", code, err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("took %v", d)
 	}
 }
 
@@ -124,7 +138,7 @@ func TestRun_TimeoutKillsChildren(t *testing.T) {
 	if code != -1 || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("got %d, %v", code, err)
 	}
-	if d := time.Since(start); d > 7*time.Second {
+	if d := time.Since(start); d > 2*time.Second { // no grace wait for dead processes
 		t.Fatalf("took %v", d)
 	}
 	assertGone(t, readPID(t, filepath.Join(dir, "child")))
@@ -142,8 +156,21 @@ func TestRun_TimeoutIsNotSuccess(t *testing.T) {
 func TestRun_KillsAfterGracePeriod(t *testing.T) {
 	dir := t.TempDir()
 	start := time.Now()
-	_, err := Run(within(t, 200*time.Millisecond),
-		sh(t, dir, `(trap '' TERM; exec sleep 300) & echo $! > child; wait`))
+	c := sh(t, dir, `(trap '' TERM; exec sleep 300) & echo $! > child; wait`)
+	// Midway through the grace period the dead leader must still be unreaped, so
+	// that its group ID cannot be reused before the SIGKILL.
+	stat := make(chan string, 1)
+	c.OnStart = func(pid int) {
+		go func() {
+			time.Sleep(2 * time.Second)
+			out, _ := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+			stat <- strings.TrimSpace(string(out))
+		}()
+	}
+	_, err := Run(within(t, 200*time.Millisecond), c)
+	if got := <-stat; !strings.HasPrefix(got, "Z") {
+		t.Errorf("leader state during grace = %q, want zombie", got)
+	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
 	}
@@ -167,7 +194,7 @@ func TestRun_ExitBeforeCancelKeepsCode(t *testing.T) {
 	defer cancel()
 	c := sh(t, t.TempDir(), "exit 7")
 	c.OnStart = func(pid int) {
-		for !exited(pid) {
+		for done := false; !done; done, _ = exited(pid) {
 			time.Sleep(time.Millisecond)
 		}
 		cancel()
@@ -308,5 +335,115 @@ func TestKillGroup_RefusesLowPID(t *testing.T) {
 		if KillGroup(pid, "x") == nil {
 			t.Fatalf("pid %d accepted", pid)
 		}
+	}
+}
+
+// members lists the live (non-zombie) processes in a group.
+func members(t *testing.T, pgid int) (pids []int) {
+	t.Helper()
+	out, err := exec.Command("ps", "-A", "-o", "pid=,pgid=,stat=").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if f := strings.Fields(line); len(f) == 3 && f[1] == strconv.Itoa(pgid) && f[2][0] != 'Z' {
+			pid, _ := strconv.Atoi(f[0])
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+// The leader exits while loops in its group are still forking.
+func TestRun_NoSurvivorsWhileForking(t *testing.T) {
+	const script = `for i in 1 2 3 4 5 6 7 8; do
+	(j=0; while [ $j -lt 40 ]; do sleep 30 & j=$((j+1)); done) &
+done
+sleep 0.0$((RANDOM % 5 + 1))`
+	for i := 0; i < 40; i++ {
+		var pgid int
+		c := Cmd{Argv: Shell(script), OnStart: func(pid int) { pgid = pid }}
+		code, err := Run(context.Background(), c)
+		if left := members(t, pgid); len(left) > 0 {
+			for _, pid := range left {
+				syscall.Kill(pid, syscall.SIGKILL)
+			}
+			t.Fatalf("run %d returned (%d, %v) with %d live processes", i, code, err, len(left))
+		}
+		if code != 0 || err != nil {
+			t.Fatalf("run %d: got %d, %v", i, code, err)
+		}
+	}
+}
+
+// fakePS puts a ps script first on PATH.
+func fakePS(t *testing.T, script string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\n"+script+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// A ps that always shows a live member stands in for an unkillable process.
+func TestSurvivorsAreReported(t *testing.T) {
+	pgid := filepath.Join(t.TempDir(), "pgid")
+	fakePS(t, `case "$*" in *lstart*) echo then;; *) echo "$(cat `+pgid+`) S";; esac`)
+	record := func(pid int) { os.WriteFile(pgid, []byte(strconv.Itoa(pid)), 0o600) }
+	run := func(ctx context.Context, then string) (int, error) {
+		// The command must not outrun record.
+		c := sh(t, t.TempDir(), "while [ ! -s "+pgid+" ]; do :; done; "+then)
+		c.OnStart = record
+		defer os.Remove(pgid)
+		return Run(ctx, c)
+	}
+
+	if code, err := run(context.Background(), "exit 3"); code != 3 || !errors.Is(err, ErrSurvivors) {
+		t.Errorf("exit: got %d, %v", code, err)
+	}
+	code, err := run(within(t, 200*time.Millisecond), "exec sleep 300")
+	if code != -1 || !errors.Is(err, ErrSurvivors) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("cancel: got %d, %v", code, err)
+	}
+
+	c := exec.Command("sleep", "300") // left unreaped, so the group stays visible
+	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Process.Kill(); c.Wait() })
+	record(c.Process.Pid)
+	if err := KillGroup(c.Process.Pid, "then"); !errors.Is(err, ErrSurvivors) {
+		t.Errorf("KillGroup: %v", err)
+	}
+}
+
+func TestRun_WaitErrorIsNotAnExit(t *testing.T) {
+	old := waitOptions
+	waitOptions = 0 // invalid: waitid returns EINVAL
+	t.Cleanup(func() { waitOptions = old })
+	var pid int
+	c := sh(t, t.TempDir(), "exec sleep 300")
+	c.OnStart = func(p int) { pid = p }
+	code, err := Run(within(t, 10*time.Second), c)
+	if code != -1 || !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("got %d, %v", code, err)
+	}
+	assertGone(t, pid)
+}
+
+func TestHungPS(t *testing.T) {
+	pid, _ := sleeper(t)
+	fakePS(t, "exec sleep 8")
+	start := time.Now()
+	if _, err := StartTime(pid); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("StartTime: %v", err)
+	}
+	if err := KillGroup(pid, "then"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("KillGroup: %v", err)
+	}
+	if d := time.Since(start); d > 14*time.Second {
+		t.Fatalf("took %v", d)
 	}
 }
