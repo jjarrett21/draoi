@@ -120,7 +120,12 @@ func (s *Store) Lock() (unlock func(), err error) {
 		}
 		return nil, fmt.Errorf("lock %s: %w", f.Name(), err)
 	}
-	return func() { f.Close() }, nil
+	// Unlocked by hand: a child being started holds a copy of f until it execs,
+	// and closing alone would leave the lock held until then.
+	return func() {
+		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+	}, nil
 }
 
 func (s *Store) taskDir(task string) string { return filepath.Join(s.dir, "tasks", task) }
