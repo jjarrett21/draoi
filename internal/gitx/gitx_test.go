@@ -304,6 +304,28 @@ func TestCommitAll_Submodule(t *testing.T) {
 		write(t, filepath.Join(dir, "sm", "new.go"), "package sm\n")
 		refuses(t, r, dir, "sm")
 	})
+	// A .git with no commit: git add and update-index both pass over the files.
+	for name, start := range map[string]func(t *testing.T, inner string){
+		"git init, no commit": func(t *testing.T, inner string) { git(t, inner, "init", "-q") },
+		"empty .git folder": func(t *testing.T, inner string) {
+			if err := os.Mkdir(filepath.Join(inner, ".git"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, _ := worktree(t, r)
+			start(t, filepath.Join(dir, "sm"))
+			// git add itself refuses a .git folder that is not a repository.
+			if name == "git init, no commit" {
+				if c := commitAll(t, r, dir); c != from {
+					t.Errorf("nothing but .git gave a new commit %s", c)
+				}
+			}
+			write(t, filepath.Join(dir, "sm", "new.go"), "package sm\n")
+			refuses(t, r, dir, "sm")
+		})
+	}
 	t.Run("initialised", func(t *testing.T) {
 		dir, _ := worktree(t, r)
 		git(t, dir, "submodule", "--quiet", "update", "--init")
@@ -1039,6 +1061,70 @@ func TestPruneWorktrees_LeavesTheUsersRegistration(t *testing.T) {
 			}
 			if entries, _ := os.ReadDir(filepath.Dir(dir)); len(entries) != 0 {
 				t.Errorf("left in the cache: %v", entries)
+			}
+		})
+	}
+}
+
+func TestCommitAll_WorktreeConfigNeverPointsAtTheUsersCheckout(t *testing.T) {
+	r := newRepo(t)
+	write(t, filepath.Join(r.Root, "d", "f"), "f\n")
+	git(t, r.Root, "add", "-A")
+	git(t, r.Root, "commit", "-qm", "d")
+	git(t, r.Root, "config", "core.worktree", r.Root)
+	git(t, r.Root, "config", "core.bare", "false")
+	git(t, r.Root, "sparse-checkout", "set", "d")
+	write(t, filepath.Join(r.Root, "base.txt"), "the user's edit\n")
+
+	dir, _ := worktree(t, r)
+	write(t, filepath.Join(dir, "base.txt"), "agent\n")
+	commitAll(t, r, dir)
+	git(t, dir, "reset", "-q", "--hard")
+
+	if b, err := os.ReadFile(filepath.Join(r.Root, "base.txt")); err != nil || string(b) != "the user's edit\n" {
+		t.Fatalf("the user's checkout holds %q, %v", b, err)
+	}
+	own := filepath.Join(git(t, dir, "rev-parse", "--absolute-git-dir"), "config.worktree")
+	for _, key := range []string{"core.worktree", "core.bare"} {
+		if v, err := tryGit(dir, "config", "--file", own, "--get", key); err == nil {
+			t.Errorf("%s = %s reached the worktree", key, v)
+		}
+	}
+}
+
+func TestCacheFolderReplacedByLink(t *testing.T) {
+	for _, suffix := range []string{"", ".locks"} {
+		t.Run("repo"+suffix, func(t *testing.T) {
+			r := newRepo(t)
+			dir, remove := worktree(t, r)
+			if err := remove(); err != nil {
+				t.Fatal(err)
+			}
+			folder := filepath.Dir(dir) + suffix
+			target := t.TempDir()
+			keep := []string{filepath.Join(target, "precious", "f"), filepath.Join(target, "notes.lock")}
+			for _, path := range keep {
+				write(t, path, "k")
+			}
+			if err := os.RemoveAll(folder); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, folder); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.PruneWorktrees(); err == nil {
+				t.Error("PruneWorktrees accepted a link")
+			}
+			if _, _, err := r.AddWorktree(head(t, r)); err == nil {
+				t.Error("AddWorktree accepted a link")
+			}
+			for _, path := range keep {
+				if !exists(path) {
+					t.Errorf("%s was deleted", path)
+				}
+			}
+			if entries, err := os.ReadDir(target); err != nil || len(entries) != len(keep) {
+				t.Errorf("the target changed: %v, %v", entries, err)
 			}
 		})
 	}

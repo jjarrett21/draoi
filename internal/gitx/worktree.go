@@ -33,6 +33,24 @@ func (r Repo) cacheDir() (string, error) {
 	return filepath.Join(base, hex.EncodeToString(sum[:6])), nil
 }
 
+// realFolders fails if the repo's cache or locks folder is there but is not a
+// folder: through a link, Draoi would delete files at its target.
+func realFolders(cache string) error {
+	for _, path := range []string{cache, cache + ".locks"} {
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%s is not a folder; remove it", path)
+		}
+	}
+	return nil
+}
+
 func lockPath(cache, name string) string { return filepath.Join(cache+".locks", name+".lock") }
 
 // AddWorktree checks commit out, detached, in a new folder under the cache.
@@ -56,6 +74,9 @@ func (r Repo) AddWorktree(commit string) (dir string, remove func() error, err e
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return "", nil, err
 		}
+	}
+	if err := realFolders(cache); err != nil {
+		return "", nil, err
 	}
 	b := make([]byte, 8)
 	if _, err := rand.Read(b); err != nil {
@@ -195,6 +216,9 @@ func (r Repo) PruneWorktrees() error {
 	}
 	cache, err := r.cacheDir()
 	if err != nil {
+		return err
+	}
+	if err := realFolders(cache); err != nil {
 		return err
 	}
 	names := map[string]bool{}

@@ -219,17 +219,24 @@ func (r Repo) CommitAll(dir, base, message string) (string, error) {
 	// Newer git's add skips submodules marked ignore=all; update-index does not.
 	for path := range links {
 		full := filepath.Join(dir, path)
-		if _, err := os.Lstat(full); errors.Is(err, fs.ErrNotExist) {
+		info, err := os.Lstat(full)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
 			if _, err := git(fresh, "update-index", "--force-remove", "--", path); err != nil {
 				return "", err
 			}
-		} else if _, err := os.Lstat(filepath.Join(full, ".git")); err == nil {
-			if _, err := git(fresh, "update-index", "--", path); err != nil {
-				return "", err
+		case err == nil && info.IsDir():
+			// --git-dir stops the lookup falling through to the outer repo.
+			if _, err := run(full, nil, "--git-dir=.git", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err == nil {
+				if _, err := git(fresh, "update-index", "--", path); err != nil {
+					return "", err
+				}
+				continue
 			}
-		} else if info, err := os.Lstat(full); err == nil && info.IsDir() {
-			if inside, err := os.ReadDir(full); err != nil || len(inside) > 0 {
-				return "", errors.Join(fmt.Errorf("files in submodule %s, which is not initialised, cannot be committed", path), err)
+			// Not initialised, or no commit: git passes over any files here.
+			inside, err := os.ReadDir(full)
+			if err != nil || slices.ContainsFunc(inside, func(e fs.DirEntry) bool { return e.Name() != ".git" }) {
+				return "", errors.Join(fmt.Errorf("files in submodule %s, which has no commit checked out, cannot be committed", path), err)
 			}
 		}
 	}
@@ -289,8 +296,9 @@ func (r Repo) CommitAll(dir, base, message string) (string, error) {
 	return commit, nil
 }
 
-// resetWorktreeConfig gives the worktree the repo's config.worktree again: the
-// agent can write its own, for example to hide mode changes.
+// resetWorktreeConfig gives the worktree the repo's config.worktree again, as
+// git's worktree add does: the agent can write its own, for example to hide
+// mode changes.
 func (r Repo) resetWorktreeConfig(admin string) error {
 	source, err := r.git("rev-parse", "--path-format=absolute", "--git-path", "config.worktree")
 	if err != nil {
@@ -307,7 +315,18 @@ func (r Repo) resetWorktreeConfig(admin string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(own, b, 0o644)
+	if err := os.WriteFile(own, b, 0o644); err != nil {
+		return err
+	}
+	// Either would point plain git in the worktree at the user's checkout.
+	for _, key := range []string{"core.worktree", "core.bare"} {
+		_, err := r.git("config", "--file", own, "--unset-all", key)
+		var exit *exec.ExitError
+		if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 5) { // 5: not set
+			return err
+		}
+	}
+	return nil
 }
 
 // gitlinks maps each submodule pointer in "ls-files -s -z" or "ls-tree -z"
