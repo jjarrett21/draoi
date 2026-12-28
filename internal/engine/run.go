@@ -32,6 +32,9 @@ const (
 // attemptLimit is a variable so that tests need not wait whole minutes.
 var attemptLimit = func(g contract.Goal) time.Duration { return g.AttemptTimeout }
 
+// checkLimit is a variable for the same reason.
+var checkLimit = func(g contract.Goal) time.Duration { return g.CheckTimeout }
+
 // goalLimit is a variable for the same reason.
 var goalLimit = func(g contract.Goal) time.Duration { return g.GoalTimeout }
 
@@ -351,7 +354,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	fmt.Fprintf(r.out, "Attempt %d\n", n)
 
 	start := r.tip
-	// Only a counted attempt's commit: a stopped one may not even set up (R15).
+	// Only a counted attempt's commit: a stopped one may not even set up.
 	if r.st.LastCounted > 0 && !r.st.RestartClean {
 		commit, err := r.repo.Resolve(r.attemptRef(r.st.LastCounted))
 		switch {
@@ -692,7 +695,7 @@ func (r *run) watch(ctx context.Context, status store.Status) (context.Context, 
 
 func (r *run) setup(ctx context.Context, dir string, log *os.File) error {
 	watched, onStart, done := r.watch(ctx, store.Verifying)
-	timed, cancel := context.WithTimeout(watched, r.g.CheckTimeout)
+	timed, cancel := context.WithTimeout(watched, checkLimit(r.g))
 	defer cancel()
 	err := gate.Setup(timed, r.repo, r.cfg, dir, log, onStart)
 	if serr := done(err); serr != nil {
@@ -714,7 +717,7 @@ func (r *run) check(ctx context.Context, kind, command, commit string, log *os.F
 	}
 	watched, onStart, done := r.watch(ctx, status)
 	ev, err := gate.Check(watched, r.repo, r.g, r.cfg, gate.CheckSpec{
-		Kind: kind, Command: command, Commit: commit, Timeout: r.g.CheckTimeout, Log: log, OnStart: onStart,
+		Kind: kind, Command: command, Commit: commit, Timeout: checkLimit(r.g), Log: log, OnStart: onStart,
 	})
 	if serr := done(err); serr != nil {
 		return store.Evidence{}, serr

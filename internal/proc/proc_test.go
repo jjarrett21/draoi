@@ -154,6 +154,7 @@ func TestRun_TimeoutIsNotSuccess(t *testing.T) {
 
 // The leader dies at once; a child that ignores SIGTERM gets 5 seconds, then SIGKILL.
 func TestRun_KillsAfterGracePeriod(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	start := time.Now()
 	c := sh(t, dir, `(trap '' TERM; exec sleep 300) & echo $! > child; wait`)
@@ -356,6 +357,7 @@ func members(t *testing.T, pgid int) (pids []int) {
 
 // The leader exits while loops in its group are still forking.
 func TestRun_NoSurvivorsWhileForking(t *testing.T) {
+	t.Parallel()
 	const script = `for i in 1 2 3 4 5 6 7 8; do
 	(j=0; while [ $j -lt 40 ]; do sleep 30 & j=$((j+1)); done) &
 done
@@ -481,6 +483,7 @@ func group(t *testing.T, script string) (leader, child int, done <-chan struct{}
 const stubborn = `(trap '' TERM; exec sh -c 'echo $$ > "$CHILD"; exec sleep 60') & wait`
 
 func TestKillGroup_LeaderDiesFirst(t *testing.T) {
+	t.Parallel()
 	leader, child, _ := group(t, stubborn)
 	start, err := StartTime(leader)
 	if err != nil {

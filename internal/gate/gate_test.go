@@ -151,7 +151,7 @@ func TestScope(t *testing.T) {
 		{"login/login.go", ""},
 		{"go.mod", ""},        // protected, but owned
 		{"login/Keys.go", ""}, // protected, inside an owned folder
-		{"vendor", ""},        // R11: a folder replaced by a file
+		{"vendor", ""},        // a folder replaced by a file
 		{".draoi/config.json", draoi},
 		{".draoi", draoi},
 		{".Draoi/goals/g/GOAL.md", draoi},

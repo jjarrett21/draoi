@@ -125,7 +125,7 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	}
 
 	// An accepted task may stay so only if its task file and proof are those of
-	// the commit that was accepted (R6). The goal branch can hold later edits.
+	// the commit that was accepted. The goal branch can hold later edits.
 	recheck := false
 	if old != "" && state.Status == store.Accepted {
 		paths := append(slices.Clone(task.Proof), ".draoi/goals/"+goalID+"/tasks/"+task.ID+"/TASK.md")
@@ -161,7 +161,7 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	if ev.ContractHash != hash {
 		return mismatch(errors.New("contract hash differs"))
 	}
-	// An accepted task whose work still passes stays accepted (R6).
+	// An accepted task whose work still passes stays accepted.
 	kept := recheck && ev.ExitCode == 0 && !ev.TimedOut
 	if !kept {
 		if err := gate.Baseline(ev, string(output), task); err != nil {

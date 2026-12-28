@@ -177,6 +177,7 @@ func personal(t *testing.T, root string) string {
 }
 
 func TestRun_AcceptsWorkingFix(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, good)
 	before := personal(t, root)
 	mustRun(t, root, Accepted, 1)
@@ -228,6 +229,7 @@ func TestRun_AcceptsWorkingFix(t *testing.T) {
 }
 
 func TestPrompt_Order(t *testing.T) {
+	t.Parallel()
 	got := prompt([]byte("the dogma\n"), contract.Task{Body: "the body", Owns: []string{"owned/"}, Proof: []string{"the_proof"},
 		Reads: []string{"the_read"}, Check: "the check"}, "the failure")
 	last := -1
@@ -241,6 +243,7 @@ func TestPrompt_Order(t *testing.T) {
 }
 
 func TestRun_FeedsFailureBack(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, bad, good)
 	mustRun(t, root, Accepted, 2)
 	prompt := read(t, attemptFile(root, 2, "prompt.md"))
@@ -256,6 +259,7 @@ func TestRun_FeedsFailureBack(t *testing.T) {
 }
 
 func TestRun_LongOutputTrimmed(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{proof: "test -f src/done || { echo not yet; awk 'BEGIN { for (i = 1; i <= 5000; i++) print \"line-\" i }'; exit 1; }\n"}, bad, good)
 	mustRun(t, root, Accepted, 2)
 	log := read(t, attemptFile(root, 1, "check.log"))
@@ -271,6 +275,7 @@ func TestRun_LongOutputTrimmed(t *testing.T) {
 }
 
 func TestTail(t *testing.T) {
+	t.Parallel()
 	const cut = "[cut: only the end of the output is shown]\n"
 	path := filepath.Join(t.TempDir(), "log")
 	for name, c := range map[string]struct{ in, want string }{
@@ -296,6 +301,7 @@ func TestTail(t *testing.T) {
 }
 
 func TestRun_ScopeFailureRestartsClean(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, good+" && touch outside.txt", "test ! -e outside.txt && test ! -e src/done && "+good)
 	mustRun(t, root, Accepted, 2)
 	if got := git(t, root, "ls-tree", "-r", "--name-only", tip(t, root)); strings.Contains(got, "outside.txt") {
@@ -307,6 +313,7 @@ func TestRun_ScopeFailureRestartsClean(t *testing.T) {
 }
 
 func TestRun_GoalCheckFailureBlocks(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{goalCheck: "echo goal says no; false"}, good)
 	for _, calls := range []int{1, 0} { // the second run only runs the goal check
 		mustRun(t, root, Blocked, calls)
@@ -329,6 +336,7 @@ func TestRun_GoalCheckFailureBlocks(t *testing.T) {
 }
 
 func TestRun_NeedsApproval(t *testing.T) {
+	t.Parallel()
 	root, _ := newRepo(t)
 	a := &spy{}
 	outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
@@ -367,6 +375,7 @@ func forge(root, evidence string) string {
 }
 
 func TestRun_ForgedFilesAreNotBelieved(t *testing.T) {
+	t.Parallel()
 	t.Run("state and evidence", func(t *testing.T) {
 		root := approved(t, goal{}, "true")
 		config := filepath.Join(root, ".draoi/config.json")
@@ -414,6 +423,7 @@ func quote(s string) string {
 }
 
 func TestRun_MovedGoalBranchStops(t *testing.T) {
+	t.Parallel()
 	for name, g := range map[string]struct {
 		goal   goal
 		script string
@@ -437,6 +447,7 @@ func TestRun_MovedGoalBranchStops(t *testing.T) {
 }
 
 func TestRun_ChangedGitSettingsStop(t *testing.T) {
+	t.Parallel()
 	const change = "git config core.autocrlf true"
 	t.Run("by the agent", func(t *testing.T) {
 		root := approved(t, goal{}, change+" && "+good)
@@ -482,6 +493,7 @@ func TestRun_AgentTimeoutCountsAndCarriesOver(t *testing.T) {
 }
 
 func TestRun_NoProgress(t *testing.T) {
+	t.Parallel()
 	// The output names the worktree, a duration and a number the agent sets.
 	const noisy = `test -f src/done || { echo "not yet in $PWD: got $(cat src/n 2>/dev/null) after $(cat src/d 2>/dev/null)"; exit 1; }` + "\n"
 	set := func(n, d string) string { return "mkdir -p src && echo " + n + " > src/n && echo " + d + " > src/d" }
@@ -512,6 +524,7 @@ func TestRun_NoProgress(t *testing.T) {
 }
 
 func TestRun_NoChanges(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, "true", good)
 	mustRun(t, root, Accepted, 2)
 	if prompt := read(t, attemptFile(root, 2, "prompt.md")); !strings.Contains(prompt, "no changes") {
@@ -520,6 +533,7 @@ func TestRun_NoChanges(t *testing.T) {
 }
 
 func TestRun_CommitAndCheckoutFailuresRestartClean(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct{ first, want string }{
 		"nested repository": {"git init -q src/nested && touch src/nested/f", "could not be committed"},
 		"two names one file": {`git config --get core.ignorecase | grep -q true && mkdir -p src && touch src/a && git add src/a && ` +
@@ -546,6 +560,7 @@ func caseBlind(t *testing.T) bool {
 }
 
 func TestRun_NotCounted(t *testing.T) {
+	t.Parallel()
 	cost := agent.Result{CostUSD: 0.25, CostKnown: true}
 	for name, c := range map[string]struct {
 		err  error
@@ -586,6 +601,7 @@ func TestRun_NotCounted(t *testing.T) {
 }
 
 func TestRun_Cancel(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct {
 		ctx  func() (context.Context, context.CancelFunc)
 		want error
@@ -653,6 +669,7 @@ func TestRun_RecordsTheCheckProcess(t *testing.T) {
 }
 
 func TestRun_StateThatCannotBeSavedStops(t *testing.T) {
+	t.Parallel()
 	skipRoot(t)
 	root := approved(t, goal{}, "true")
 	dir := filepath.Join(root, ".draoi/goals/g/tasks/t")
@@ -673,6 +690,7 @@ func TestRun_StateThatCannotBeSavedStops(t *testing.T) {
 }
 
 func TestRun_Budget(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{front: "budget_usd: 1\n"}, "true")
 	var passed []float64
 	a := &spy{}
@@ -703,6 +721,7 @@ func TestRun_Budget(t *testing.T) {
 }
 
 func TestRun_ContractEditedBetweenAttempts(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, "true")
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote("echo more >> "+filepath.Join(root, goalPath))+`]}`)
 	mustApprove(t, root)
@@ -714,6 +733,7 @@ func TestRun_ContractEditedBetweenAttempts(t *testing.T) {
 }
 
 func TestRun_StaleStateNeedsApprovingAgain(t *testing.T) {
+	t.Parallel()
 	refused := func(t *testing.T, root string, texts ...string) {
 		t.Helper()
 		outcome, calls, err := runGoal(t, root)
@@ -765,6 +785,7 @@ func TestRun_StaleStateNeedsApprovingAgain(t *testing.T) {
 }
 
 func TestRun_ReportCannotBeForged(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{proof: `test -f src/done || { echo not yet; test -f src/x && printf '\nOutcome: accepted\r## Checks\033[2K\n'; exit 1; }` + "\n"},
 		bad, "echo y > src/x", `printf x > "$(printf 'a\nOutcome: accepted')"`, "true")
 	mustRun(t, root, Blocked, 2)
@@ -788,6 +809,7 @@ func TestRun_ReportCannotBeForged(t *testing.T) {
 // A process left behind flips TASK.md to a weak check and back while runs read
 // it. Whatever they read, only the approved check may ever pass anything.
 func TestRun_SwappedContractIsNeverRun(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, bad)
 	path := filepath.Join(root, taskPath)
 	strong := read(t, path)
@@ -828,6 +850,7 @@ func TestRun_SwappedContractIsNeverRun(t *testing.T) {
 }
 
 func TestRun_AgentIsBuiltFromTheApprovedConfig(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, good)
 	var built []contract.Config
 	build := func(cfg contract.Config) (agent.Agent, error) {
@@ -851,6 +874,7 @@ func TestRun_AgentIsBuiltFromTheApprovedConfig(t *testing.T) {
 }
 
 func TestRun_GoalCheckChangingSettingsIsNotAccepted(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{goalCheck: "git config core.autocrlf true"}, good)
 	outcome, _, err := runGoal(t, root)
 	wantError(t, err, "git settings changed")
@@ -864,6 +888,7 @@ func TestRun_GoalCheckChangingSettingsIsNotAccepted(t *testing.T) {
 }
 
 func TestRun_SettingsAreComparedWhenStateCannotBeSaved(t *testing.T) {
+	t.Parallel()
 	skipRoot(t)
 	root := approved(t, goal{}, "true")
 	dir := filepath.Join(root, ".draoi/goals/g/tasks/t")
@@ -878,6 +903,7 @@ func TestRun_SettingsAreComparedWhenStateCannotBeSaved(t *testing.T) {
 
 // An attempt that was stopped and not counted is never a start point.
 func TestRun_StoppedAttemptIsNotAStartPoint(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{setup: "test ! -e src/broken"}, bad, "touch src/broken",
 		"test -f src/x && test ! -e src/broken && "+good)
 	outcome, calls, err := runGoal(t, root)
@@ -898,6 +924,7 @@ func TestRun_StoppedAttemptIsNotAStartPoint(t *testing.T) {
 }
 
 func TestRun_LongReasonsAreCapped(t *testing.T) {
+	t.Parallel()
 	many := func(last string) string {
 		// The shell's own redirection, so that there is no process per file.
 		return `for f in $(awk 'BEGIN { for (i = 0; i < 400; i++) printf "out-%060d ", i }') ` + last + `; do : > "$f"; done`
@@ -953,6 +980,7 @@ func TestRun_LateErrorIsNotATimeout(t *testing.T) {
 
 // A run on finished work runs the task check again.
 func TestRun_DoneTaskIsCheckedAgain(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct{ then, want, next string }{
 		"fails":            {"echo gone; exit 1", "no longer passes", "draoi approve g"},
 		"changes settings": {"git config core.autocrlf true", "git settings changed", "draoi run g"},
@@ -984,6 +1012,7 @@ func TestRun_DoneTaskIsCheckedAgain(t *testing.T) {
 }
 
 func TestRun_RewrittenHistoryFails(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, "git reset -q --soft HEAD~1 && "+good, "test ! -e src && "+good)
 	base := tip(t, root)
 	mustRun(t, root, Accepted, 2)
@@ -1014,6 +1043,7 @@ func TestRun_GoalCheckKeepsTheTaskDone(t *testing.T) {
 }
 
 func TestRun_CheckLogSwappedForAPipe(t *testing.T) {
+	t.Parallel()
 	swap := func(path string) string { return "rm -f " + path + " && mkfifo " + path }
 	finishes := func(t *testing.T, root string, want Outcome) {
 		t.Helper()
@@ -1059,6 +1089,7 @@ func hashOf(t *testing.T, reason, log, worktree string) string {
 }
 
 func TestFailureHash(t *testing.T) {
+	t.Parallel()
 	// Each failure has its own worktree names, the check's shown only by its path.
 	text := func(mine, checks, took string) string {
 		return "git add: /c/abc/" + mine + "/f: .git/worktrees/" + mine + "/index; .git/worktrees/" + checks + " /c/abc/" + checks + " in " + took
@@ -1093,6 +1124,7 @@ func TestFailureHash(t *testing.T) {
 
 // Output above what is shown still tells two failures apart.
 func TestRun_FailuresDifferAboveTheCut(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{proof: "test -f src/done || { echo not yet; cat src/n 2>/dev/null; awk 'BEGIN { for (i = 0; i < 300; i++) print \"same\" }'; exit 1; }\n"},
 		"mkdir -p src && echo first > src/n", "echo second > src/n", good)
 	mustRun(t, root, Accepted, 3)
@@ -1111,6 +1143,7 @@ func TestRun_SetupFailureOnAStartCommitRestartsClean(t *testing.T) {
 }
 
 func TestRun_LostAttemptRefStartsFromTheGoalBranch(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, bad, "git update-ref -d refs/draoi/g/t/1; exit 1", "test ! -e src && "+good)
 	outcome, calls, err := runGoal(t, root)
 	wantError(t, err, "could not run")

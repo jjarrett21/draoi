@@ -52,21 +52,35 @@ func task(body string) string {
 
 const proof = "test -f src/done || { echo not yet; exit 1; }\n"
 
+// TestMain moves HOME, and so git's global config and the cache folder, to a
+// temporary place once for every test, so that tests can run at once.
+func TestMain(m *testing.M) {
+	os.Exit(func() int {
+		home, err := os.MkdirTemp("", "draoi-home-*")
+		if err != nil {
+			panic(err)
+		}
+		defer os.RemoveAll(home)
+		builtDir = home
+		for name, value := range map[string]string{
+			"HOME": home, "XDG_CACHE_HOME": filepath.Join(home, "cache"),
+			"XDG_CONFIG_HOME": filepath.Join(home, "config"), "GIT_CONFIG_NOSYSTEM": "1",
+		} {
+			os.Setenv(name, value)
+		}
+		return m.Run()
+	}())
+}
+
 // newRepo makes a repo with an uncommitted goal "g". marker is a file outside
-// the repo that setup creates. HOME, and so git's global config and the cache
-// folder, is at a temporary place.
+// the repo that setup creates.
 func newRepo(t *testing.T) (root, marker string) {
 	t.Helper()
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
-	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	marker = filepath.Join(home, "setup-ran")
+	marker = filepath.Join(t.TempDir(), "setup-ran")
 	git(t, root, "init", "-q", "-b", "main")
 	git(t, root, "config", "user.name", "T")
 	git(t, root, "config", "user.email", "t@example.com")
@@ -185,6 +199,7 @@ func wantError(t *testing.T, err error, texts ...string) {
 }
 
 func TestApprove_NoRunsNothing(t *testing.T) {
+	t.Parallel()
 	root, marker := newRepo(t)
 	before := snapshot(t, root)
 	for _, answer := range []string{"n\n", "\n", "", "y", "yes please\n", "ye\n"} {
@@ -197,6 +212,7 @@ func TestApprove_NoRunsNothing(t *testing.T) {
 }
 
 func TestApprove_CommitsProofBeforeWork(t *testing.T) {
+	t.Parallel()
 	root, marker := newRepo(t)
 	write(t, filepath.Join(root, "base.txt"), "edited\n")
 	write(t, filepath.Join(root, "staged.txt"), "staged\n")
@@ -274,6 +290,7 @@ func TestApprove_CommitsProofBeforeWork(t *testing.T) {
 }
 
 func TestApprove_BadBaselineSavesNothing(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct {
 		script, want string
 		is           error
@@ -303,6 +320,7 @@ func TestApprove_BadBaselineSavesNothing(t *testing.T) {
 }
 
 func TestApprove_AgainAfterEdit(t *testing.T) {
+	t.Parallel()
 	root, _ := newRepo(t)
 	mustApprove(t, root)
 	s := store.Open(root, "g")
@@ -335,6 +353,7 @@ func TestApprove_AgainAfterEdit(t *testing.T) {
 }
 
 func TestApprove_ShowsControlCharacters(t *testing.T) {
+	t.Parallel()
 	root, _ := newRepo(t)
 	write(t, filepath.Join(root, "proof_test.sh"), "true\x1b[2K\rhidden \u202e \u009b \x07 \xff\r\nnext\n")
 	write(t, filepath.Join(root, "bad\x1b\nname"), "x\n")
@@ -353,6 +372,7 @@ func TestApprove_ShowsControlCharacters(t *testing.T) {
 }
 
 func TestApprove_EditWhileAsking(t *testing.T) {
+	t.Parallel()
 	for _, file := range []string{"proof_test.sh", taskPath, ".draoi/config.json"} {
 		t.Run(file, func(t *testing.T) {
 			root, marker := newRepo(t)
@@ -374,6 +394,7 @@ func TestApprove_EditWhileAsking(t *testing.T) {
 }
 
 func TestApprove_SymlinkInBaseCommit(t *testing.T) {
+	t.Parallel()
 	for name, target := range map[string]string{"folder": "sub", "file": "sub/p.sh"} {
 		t.Run(name, func(t *testing.T) {
 			root, marker := newRepo(t)
@@ -411,6 +432,7 @@ func TestApprove_SymlinkInBaseCommit(t *testing.T) {
 }
 
 func TestApprove_NotNormalized(t *testing.T) {
+	t.Parallel()
 	root, marker := newRepo(t)
 	write(t, filepath.Join(root, "crlf.txt"), "a\r\n")
 	git(t, root, "add", "crlf.txt")
@@ -426,6 +448,7 @@ func TestApprove_NotNormalized(t *testing.T) {
 }
 
 func TestApprove_BranchCheckedOut(t *testing.T) {
+	t.Parallel()
 	root, _ := newRepo(t)
 	other := filepath.Join(t.TempDir(), "other")
 	git(t, root, "worktree", "add", "-q", "-b", "draoi/g", other)
@@ -439,6 +462,7 @@ func TestApprove_BranchCheckedOut(t *testing.T) {
 }
 
 func TestApprove_NoCommits(t *testing.T) {
+	t.Parallel()
 	root, _ := newRepo(t)
 	if err := os.RemoveAll(filepath.Join(root, ".git")); err != nil {
 		t.Fatal(err)
@@ -449,6 +473,7 @@ func TestApprove_NoCommits(t *testing.T) {
 }
 
 func TestApprove_CancelWhileWaiting(t *testing.T) {
+	t.Parallel()
 	root, marker := newRepo(t)
 	before := snapshot(t, root)
 	in, w := io.Pipe() // never answers
@@ -469,6 +494,7 @@ func TestApprove_CancelWhileWaiting(t *testing.T) {
 }
 
 func TestApprove_IgnoredProof(t *testing.T) {
+	t.Parallel()
 	root, marker := newRepo(t)
 	write(t, filepath.Join(root, ".gitignore"), "proof_test.sh\n")
 	git(t, root, "add", ".gitignore")
@@ -510,6 +536,7 @@ func accepted(t *testing.T) (root string, s *store.Store, st store.TaskState) {
 }
 
 func TestApprove_AcceptedStillPasses(t *testing.T) {
+	t.Parallel()
 	root, s, want := accepted(t)
 	write(t, filepath.Join(root, goalPath), "---\ncheck: true\nattempts: 5\n---\nThe goal.\n")
 	mustApprove(t, root)
@@ -530,6 +557,7 @@ func TestApprove_AcceptedStillPasses(t *testing.T) {
 }
 
 func TestApprove_AcceptedNoLongerPasses(t *testing.T) {
+	t.Parallel()
 	for name, change := range map[string]func(t *testing.T, root string){
 		"check fails": func(t *testing.T, root string) {
 			commitOnBranch(t, root, func(dir string) {
@@ -568,6 +596,7 @@ func TestApprove_AcceptedNoLongerPasses(t *testing.T) {
 
 // A changed task must pass the baseline again even if its new check would pass.
 func TestApprove_AcceptedButTaskChanged(t *testing.T) {
+	t.Parallel()
 	root, _, _ := accepted(t)
 	write(t, filepath.Join(root, taskPath), task("Something else."))
 	before := snapshot(t, root)
@@ -577,6 +606,7 @@ func TestApprove_AcceptedButTaskChanged(t *testing.T) {
 }
 
 func TestApprove_PartWayFailureLeavesUnapproved(t *testing.T) {
+	t.Parallel()
 	root, _ := newRepo(t)
 	mustApprove(t, root)
 	// The check puts a folder where the state file goes, so saving it fails.
@@ -590,6 +620,7 @@ func TestApprove_PartWayFailureLeavesUnapproved(t *testing.T) {
 }
 
 func TestApprove_Headings(t *testing.T) {
+	t.Parallel()
 	t.Run("setup failed", func(t *testing.T) {
 		root, _ := newRepo(t)
 		write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":["true"],"setup":"echo broke; exit 3"}`)
@@ -610,6 +641,7 @@ func TestApprove_Headings(t *testing.T) {
 // A stop between the branch move and the state save leaves a changed task
 // marked accepted, with the change already on the branch.
 func TestApprove_AcceptedAfterAStop(t *testing.T) {
+	t.Parallel()
 	root, _ := newRepo(t)
 	passTask := strings.ReplaceAll(task("Keep it passing."), "expect_failure: not yet", "baseline: pass")
 	write(t, filepath.Join(root, taskPath), passTask)
@@ -647,6 +679,7 @@ func TestApprove_AcceptedAfterAStop(t *testing.T) {
 }
 
 func TestApprove_AcceptedWithoutPassingEvidence(t *testing.T) {
+	t.Parallel()
 	for name, change := range map[string]func(ev *store.Evidence){
 		"missing":        nil,
 		"failed":         func(ev *store.Evidence) { ev.ExitCode = 1 },
@@ -717,6 +750,7 @@ func skipRoot(t *testing.T) {
 }
 
 func TestApprove_RemovingTheOldApprovalFails(t *testing.T) {
+	t.Parallel()
 	skipRoot(t)
 	root, _, approval, head := reapproval(t, "chmod 555 .draoi/goals/g")
 	dir := filepath.Join(root, ".draoi/goals/g")
@@ -727,6 +761,7 @@ func TestApprove_RemovingTheOldApprovalFails(t *testing.T) {
 }
 
 func TestApprove_MovingTheBranchFails(t *testing.T) {
+	t.Parallel()
 	root, _, approval, head := reapproval(t, "touch .git/refs/heads/draoi/g.lock")
 	_, err := approve(root, "y\n")
 	wantError(t, err, "g.lock")
@@ -734,6 +769,7 @@ func TestApprove_MovingTheBranchFails(t *testing.T) {
 }
 
 func TestMoveUnapproved_PuttingBackFails(t *testing.T) {
+	t.Parallel()
 	root, _ := newRepo(t)
 	mustApprove(t, root)
 	moveErr := errors.New("move failed")
@@ -748,6 +784,7 @@ func TestMoveUnapproved_PuttingBackFails(t *testing.T) {
 }
 
 func TestApprove_SavingTheApprovalFails(t *testing.T) {
+	t.Parallel()
 	skipRoot(t)
 	root, _ := newRepo(t)
 	dir := filepath.Join(root, ".draoi/goals/g")
@@ -768,6 +805,7 @@ func removedList(out string) string {
 }
 
 func TestApprove_RemovedDogma(t *testing.T) {
+	t.Parallel()
 	root, _ := newRepo(t)
 	write(t, filepath.Join(root, ".draoi/DOGMA.md"), "rules\n")
 	mustApprove(t, root)
@@ -784,6 +822,7 @@ func TestApprove_RemovedDogma(t *testing.T) {
 }
 
 func TestApprove_RenamedTask(t *testing.T) {
+	t.Parallel()
 	root, _ := newRepo(t)
 	mustApprove(t, root)
 	tasks := filepath.Join(root, ".draoi/goals/g/tasks")
@@ -802,6 +841,7 @@ func TestApprove_RenamedTask(t *testing.T) {
 
 // The base commit's DOGMA.md is a symlink, and the person has deleted it.
 func TestApprove_RemovalThroughSymlink(t *testing.T) {
+	t.Parallel()
 	root, marker := newRepo(t)
 	outside := filepath.Join(t.TempDir(), "dogma")
 	write(t, outside, "outside\n")
@@ -833,6 +873,7 @@ func (r unread) Read([]byte) (int, error) {
 }
 
 func TestApprove_OutputFails(t *testing.T) {
+	t.Parallel()
 	root, marker := newRepo(t)
 	before := snapshot(t, root)
 	err := Approve(context.Background(), root, "g", unread{t}, failingWriter{})
@@ -842,6 +883,7 @@ func TestApprove_OutputFails(t *testing.T) {
 }
 
 func TestApprove_IgnoredDraoiGitignore(t *testing.T) {
+	t.Parallel()
 	root, marker := newRepo(t)
 	write(t, filepath.Join(root, ".gitignore"), ".draoi/.gitignore\n")
 	git(t, root, "add", ".gitignore")
@@ -854,6 +896,7 @@ func TestApprove_IgnoredDraoiGitignore(t *testing.T) {
 }
 
 func TestApprove_NoFileMode(t *testing.T) {
+	t.Parallel()
 	root, _ := newRepo(t)
 	git(t, root, "config", "core.filemode", "false")
 	if err := os.Chmod(filepath.Join(root, "proof_test.sh"), 0o755); err != nil {
@@ -865,6 +908,7 @@ func TestApprove_NoFileMode(t *testing.T) {
 }
 
 func TestVerify_DroppedExecutableBit(t *testing.T) {
+	t.Parallel()
 	root, _ := newRepo(t)
 	mustApprove(t, root)
 	r, err := gitx.Find(root)

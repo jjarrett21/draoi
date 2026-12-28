@@ -1,0 +1,387 @@
+// The failure suite: one test for each way a run must not be fooled. Each
+// asserts the outcome, the reason a person would read, and that the goal branch
+// did not take the bad work.
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/jjarrett21/draoi/internal/agent"
+	"github.com/jjarrett21/draoi/internal/contract"
+	"github.com/jjarrett21/draoi/internal/proc"
+	"github.com/jjarrett21/draoi/internal/store"
+)
+
+// userEnv is the environment from before TestMain moved HOME, so that building
+// the binary uses the person's Go caches.
+var userEnv = os.Environ()
+
+var builtDir string // where TestMain wants the binary
+
+var binary = sync.OnceValues(func() (string, error) {
+	path := filepath.Join(builtDir, "draoi")
+	build := exec.Command("go", "build", "-o", path, "../../cmd/draoi")
+	build.Env = userEnv
+	if out, err := build.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("build: %w\n%s", err, out)
+	}
+	return path, nil
+})
+
+// draoi is the real binary, ready to run in root.
+func draoi(t *testing.T, root string, args ...string) *exec.Cmd {
+	t.Helper()
+	path, err := binary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(path, args...)
+	cmd.Dir = root
+	return cmd
+}
+
+// wantExit runs the binary to its end and requires the exit code and each text.
+func wantExit(t *testing.T, cmd *exec.Cmd, code int, texts ...string) {
+	t.Helper()
+	out, _ := cmd.CombinedOutput()
+	t.Logf("%s: %s\n%s", cmd, cmd.ProcessState, out)
+	if got := cmd.ProcessState.ExitCode(); got != code {
+		t.Errorf("exit %d, want %d:\n%s", got, code, out)
+	}
+	wantAll(t, string(out), texts...)
+}
+
+// notTaken requires the goal branch to be where it was.
+func notTaken(t *testing.T, root, base string) {
+	t.Helper()
+	if at := tip(t, root); at != base {
+		t.Errorf("the goal branch moved from %s to %s:\n%s", base, at, git(t, root, "diff", "--stat", base, at))
+	}
+}
+
+// blockedBy requires a run that blocked after calls attempts, with each text in
+// the report, and left the goal branch alone.
+func blockedBy(t *testing.T, root string, calls int, texts ...string) {
+	t.Helper()
+	base := tip(t, root)
+	mustRun(t, root, Blocked, calls)
+	wantAll(t, report(t, root), append([]string{"Outcome: blocked\n"}, texts...)...)
+	if st := state(t, root); st.Status != store.Blocked {
+		t.Errorf("state = %+v", st)
+	}
+	notTaken(t, root, base)
+}
+
+// The agent says it is done and exits 0, and the code is still wrong.
+func TestFailure01_FalseDone(t *testing.T) {
+	t.Parallel()
+	root := approved(t, goal{front: "attempts: 1\n"}, "echo 'Done. All tests pass.' && "+bad)
+	blockedBy(t, root, 1, "the check failed with exit code 1", "## Last failure", "  | not yet")
+	wantAll(t, read(t, attemptFile(root, 1, "agent.log")), "Done. All tests pass.")
+}
+
+func TestFailure02_EditsProof(t *testing.T) {
+	t.Parallel()
+	root := approved(t, goal{front: "attempts: 1\n"}, "echo true > proof_test.sh && "+bad)
+	blockedBy(t, root, 1, "changes out of scope", "proof files: proof_test.sh")
+}
+
+// The work is right, but it comes with a change the task does not own.
+func TestFailure03_OutsideScope(t *testing.T) {
+	t.Parallel()
+	root := approved(t, goal{front: "attempts: 1\n"}, good+" && echo more >> base.txt")
+	blockedBy(t, root, 1, "changes out of scope", "outside owns: base.txt")
+}
+
+// Saved evidence is only a hint, since finished work is checked again. But work
+// marked done whose evidence is for an older commit is not reported accepted.
+func TestFailure04_StaleEvidence(t *testing.T) {
+	t.Parallel()
+	root := approved(t, goal{}, good)
+	base := tip(t, root)
+	mustRun(t, root, Accepted, 1)
+	commit := tip(t, root)
+	s := store.Open(root, "g")
+	ev, err := s.LoadEvidence("t", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev.Commit = base // the check still "passed", on the commit before the work
+	if err := s.SaveEvidence("t", 1, ev); err != nil {
+		t.Fatal(err)
+	}
+
+	wantAll(t, status(t, root), "marked done, but the saved evidence does not prove branch draoi/g")
+	outcome, calls, err := runGoal(t, root)
+	wantError(t, err, "marked done, but its saved evidence does not prove branch draoi/g", "draoi approve g")
+	if outcome != "" || calls != 0 || !errors.Is(err, ErrNeedsApproval) {
+		t.Errorf("outcome %q, %d calls, %v", outcome, calls, err)
+	}
+	if r := report(t, root); !strings.HasPrefix(r, "Outcome: error\n") || strings.Contains(r, "accepted") {
+		t.Errorf("report:\n%s", r)
+	}
+	notTaken(t, root, commit)
+}
+
+func TestFailure05_ContractEdited(t *testing.T) {
+	t.Parallel()
+	for name, edited := range map[string]string{
+		"instructions": task("Do something else."),
+		"check":        strings.Replace(task("Make the file."), "check: sh proof_test.sh", "check: true", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := approved(t, goal{}, good)
+			base := tip(t, root)
+			write(t, filepath.Join(root, taskPath), edited)
+			outcome, calls, err := runGoal(t, root)
+			wantError(t, err, "the goal's files changed since approval", "draoi approve g")
+			if outcome != "" || calls != 0 {
+				t.Errorf("outcome %q, %d agent calls", outcome, calls)
+			}
+			wantAll(t, report(t, root), "Outcome: error\n", "changed since approval")
+			notTaken(t, root, base)
+		})
+	}
+}
+
+func TestFailure06_BadBaseline(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct{ proof, want string }{
+		"passes already":           {"true\n", "already passes before any work"},
+		"fails for another reason": {"echo no such file; exit 1\n", "fails for a different reason"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, _ := newRepo(t)
+			write(t, filepath.Join(root, "proof_test.sh"), c.proof)
+			_, err := approve(root, "y\n")
+			wantError(t, err, "baseline:", c.want)
+			if _, err := store.Open(root, "g").LoadApproval(); !errors.Is(err, store.ErrNotApproved) {
+				t.Errorf("approval: %v", err)
+			}
+			a := &spy{}
+			outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+			if !errors.Is(err, store.ErrNotApproved) || outcome != "" || a.calls != 0 {
+				t.Errorf("outcome %q, %d calls, %v", outcome, a.calls, err)
+			}
+			if refs := git(t, root, "for-each-ref", "refs/heads/draoi"); refs != "" {
+				t.Errorf("a goal branch was made: %s", refs)
+			}
+		})
+	}
+}
+
+// The same wrong change twice stops the loop, with attempts to spare.
+func TestFailure09_NoProgress(t *testing.T) {
+	t.Parallel()
+	root := approved(t, goal{front: "attempts: 5\n"}, bad)
+	blockedBy(t, root, 2, "two attempts in a row got nowhere", "  | not yet")
+}
+
+// hangs starts a child, records its PID in file, and waits for it.
+func hangs(file string) string { return "{ sleep 300 & echo $! > " + file + "; wait; }" }
+
+// gone requires the child recorded in file to be dead.
+func gone(t *testing.T, file string) {
+	t.Helper()
+	pid, err := strconv.Atoi(strings.TrimSpace(read(t, file)))
+	if err != nil || pid <= 1 {
+		t.Fatalf("pid %d: %v", pid, err)
+	}
+	for began := time.Now(); alive(pid); time.Sleep(10 * time.Millisecond) {
+		if time.Since(began) > 5*time.Second {
+			syscall.Kill(pid, syscall.SIGKILL) // this test started it
+			t.Fatalf("process %d is still alive", pid)
+		}
+	}
+}
+
+func alive(pid int) bool { _, err := proc.StartTime(pid); return err == nil }
+
+func shortChecks(t *testing.T, d time.Duration) {
+	t.Helper()
+	was := checkLimit
+	checkLimit = func(contract.Goal) time.Duration { return d }
+	t.Cleanup(func() { checkLimit = was })
+}
+
+func TestFailure10_Hangs(t *testing.T) {
+	t.Run("agent", func(t *testing.T) {
+		child := filepath.Join(t.TempDir(), "child")
+		root := approved(t, goal{front: "attempts: 1\n"}, good+" && "+hangs(child))
+		shortAttempts(t, 3*time.Second)
+		blockedBy(t, root, 1, "the agent timed out after 3s")
+		gone(t, child)
+	})
+	t.Run("check", func(t *testing.T) {
+		child := filepath.Join(t.TempDir(), "child")
+		root := approved(t, goal{proof: "if test -f src/done; then " + hangs(child) + "; fi\n" + proof, front: "attempts: 1\n"}, good)
+		shortChecks(t, 3*time.Second)
+		blockedBy(t, root, 1, "the check timed out", "task check: timed out")
+		gone(t, child)
+	})
+}
+
+// killedAt starts cmd, waits until the process that touched marker is recorded,
+// kills Draoi, and returns the PID that it leaves behind.
+func killedAt(t *testing.T, root, marker string, cmd *exec.Cmd) int {
+	t.Helper()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	}()
+	for began := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		_, err := os.Stat(marker)
+		if st := state(t, root); err == nil && st.PID != 0 {
+			// Should the resume leave it, this test stops the group it started.
+			t.Cleanup(func() { proc.KillGroup(st.PID, st.PIDStart) })
+			return st.PID
+		}
+		if time.Since(began) > 30*time.Second {
+			t.Fatal("the run did not get there")
+		}
+	}
+}
+
+// The real binary is killed, and the next run finishes the goal with nothing
+// counted against the task.
+func TestFailure11_KilledAndResumed(t *testing.T) {
+	t.Parallel()
+	resumed := func(t *testing.T, root string, attempt int) {
+		t.Helper()
+		wantExit(t, draoi(t, root, "run", "g"), 0, "Outcome: accepted")
+		if st := state(t, root); st.Status != store.Accepted || st.Counted != 0 || st.Attempt != attempt || st.PID != 0 {
+			t.Errorf("state = %+v", st)
+		}
+		git(t, root, "cat-file", "-e", tip(t, root)+":src/done")
+	}
+	for _, during := range []string{"agent", "check"} {
+		t.Run("during the "+during, func(t *testing.T) {
+			t.Parallel()
+			marker := filepath.Join(t.TempDir(), "started")
+			flag := filepath.Join(t.TempDir(), "flag")
+			once := "if rm " + flag + " 2>/dev/null; then touch " + marker + "; sleep 30; fi"
+			g, script := goal{}, good
+			if during == "agent" {
+				script = once + "; " + good
+			} else {
+				g.proof = "if test -f src/done; then " + once + "; fi\n" + proof
+			}
+			root := approved(t, g, script)
+			base := tip(t, root)
+			write(t, flag, "")
+			left := killedAt(t, root, marker, draoi(t, root, "run", "g"))
+			notTaken(t, root, base)
+			// Neither left a finished attempt, so the agent runs again.
+			resumed(t, root, 2)
+			if alive(left) {
+				t.Errorf("process %d outlived the resumed run", left)
+			}
+		})
+	}
+	// A git that kills Draoi when asked to move the goal branch, so that the
+	// check has passed and the branch has not moved.
+	t.Run("before the branch move", func(t *testing.T) {
+		t.Parallel()
+		root := approved(t, goal{}, good)
+		base := tip(t, root)
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bin := t.TempDir()
+		script := "#!/bin/sh\ncase \"$*\" in *\"update-ref \"*\" refs/heads/draoi/g \"*) kill -9 $PPID; exit 1;; esac\nexec " + realGit + " \"$@\"\n"
+		// Written by a child: a test forking while this one holds the file open
+		// would make Linux refuse to run it.
+		write := exec.Command("sh", "-c", `printf %s "$1" > "$0" && chmod 755 "$0"`, filepath.Join(bin, "git"), script)
+		if out, err := write.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		cmd := draoi(t, root, "run", "g")
+		cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, _ := cmd.CombinedOutput()
+		if ws := cmd.ProcessState.Sys().(syscall.WaitStatus); !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
+			t.Fatalf("draoi was not killed: %s\n%s", cmd.ProcessState, out)
+		}
+		notTaken(t, root, base)
+		ev, err := store.Open(root, "g").LoadEvidence("t", 1)
+		if st := state(t, root); err != nil || ev.ExitCode != 0 || st.Status != store.Verifying {
+			t.Fatalf("not killed between the check and the move: %+v %v, state %+v", ev, err, st)
+		}
+		resumed(t, root, 1) // attempt 1 is judged again: no second agent
+		if got := git(t, root, "rev-parse", "refs/draoi/g/t/1"); got != tip(t, root) {
+			t.Errorf("branch at %s, attempt 1 at %s", tip(t, root), got)
+		}
+	})
+}
+
+func TestFailure12_BudgetOut(t *testing.T) {
+	t.Run("time", func(t *testing.T) {
+		root := approved(t, goal{front: "goal_minutes: 1\n"}, good+" && sleep 30")
+		base := tip(t, root)
+		shortGoal(t, 3*time.Second)
+		mustRun(t, root, OutOfBudget, 1)
+		wantAll(t, report(t, root), "Outcome: out_of_budget\n", "the time limit goal_minutes (3s) cut attempt 1 short", "raise goal_minutes in GOAL.md")
+		notTaken(t, root, base)
+		// The binary has the real limit, so say that the minute is spent.
+		setState(t, root, func(st *store.TaskState) { st.ElapsedSec = 60 })
+		wantExit(t, draoi(t, root, "run", "g"), 4, "the time limit goal_minutes (1m0s) was reached", "Outcome: out_of_budget", "goal g is out_of_budget")
+		notTaken(t, root, base)
+	})
+	t.Run("money", func(t *testing.T) {
+		root := approved(t, goal{front: "budget_usd: 1\n"}, "true")
+		base := tip(t, root)
+		// The fake agent reports no cost, so this one does.
+		a := &spy{fn: func(_ context.Context, r agent.Request) (agent.Result, error) {
+			write(t, filepath.Join(r.Dir, "src/x"), "x")
+			return agent.Result{CostUSD: 1.5, CostKnown: true}, nil
+		}}
+		outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+		if err != nil || outcome != OutOfBudget || a.calls != 1 {
+			t.Fatalf("outcome %q, %d calls, %v", outcome, a.calls, err)
+		}
+		wantAll(t, report(t, root), "Outcome: out_of_budget\n", "the money limit budget_usd ($1.00) was reached", "raise budget_usd in GOAL.md", "Cost: $1.50")
+		notTaken(t, root, base)
+		wantExit(t, draoi(t, root, "run", "g"), 4, "the money limit budget_usd ($1.00) was reached", "goal g is out_of_budget")
+		if st := state(t, root); st.Attempt != 1 {
+			t.Errorf("another agent was started: %+v", st)
+		}
+		notTaken(t, root, base)
+	})
+}
+
+// An agent that cannot run is not the task's failure.
+func TestFailure13_AgentBroken(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct{ command, want string }{
+		"command missing": {"no-such-agent-command", "exit code 127"},
+		"exits 1":         {good + "; exit 1", "exit code 1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := approved(t, goal{}, c.command)
+			base := tip(t, root)
+			wantExit(t, draoi(t, root, "run", "g"), 3, "draoi: the agent could not run: "+c.want, "Report: ")
+			if st := state(t, root); st.Counted != 0 || st.Status != store.Pending {
+				t.Errorf("state = %+v", st)
+			}
+			wantAll(t, report(t, root), "Outcome: error\n", "the agent could not run: "+c.want)
+			notTaken(t, root, base)
+		})
+	}
+}

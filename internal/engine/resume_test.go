@@ -56,6 +56,7 @@ func wantAll(t *testing.T, s string, texts ...string) {
 
 // As a kill after the evidence was saved leaves it, with the branch moved or not.
 func TestResume_AroundTheBranchMove(t *testing.T) {
+	t.Parallel()
 	for _, moved := range []bool{false, true} {
 		t.Run(map[bool]string{false: "not moved", true: "moved"}[moved], func(t *testing.T) {
 			root := approved(t, goal{}, good)
@@ -112,6 +113,7 @@ func forged(t *testing.T, root, script string, status store.Status, moveBranch b
 }
 
 func TestResume_ForgedEvidence(t *testing.T) {
+	t.Parallel()
 	for name, script := range map[string]string{"fails the check": bad, "breaks scope": good + " && touch outside"} {
 		t.Run(name, func(t *testing.T) {
 			root := approved(t, goal{}, good)
@@ -140,6 +142,7 @@ func TestResume_ForgedEvidence(t *testing.T) {
 }
 
 func TestResume_ChangedSettings(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, "git config core.quotepath false && "+good, good)
 	_, _, err := runGoal(t, root)
 	wantError(t, err, "git settings changed")
@@ -154,6 +157,7 @@ func TestResume_ChangedSettings(t *testing.T) {
 }
 
 func TestStatus_AfterASettingsRefusal(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, "git config core.quotepath false && "+good)
 	if _, _, err := runGoal(t, root); err == nil {
 		t.Fatal("no error")
@@ -193,6 +197,7 @@ func TestLimit_CheckOutlastsTheGoal(t *testing.T) {
 }
 
 func TestLimit_Money(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{front: "budget_usd: 1\n"}, bad)
 	a := &spy{fn: func(_ context.Context, r agent.Request) (agent.Result, error) {
 		write(t, filepath.Join(r.Dir, "src/x"), "x")
@@ -207,6 +212,7 @@ func TestLimit_Money(t *testing.T) {
 }
 
 func TestLimit_UnknownCost(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{front: "budget_usd: 1\n"}, good)
 	var out strings.Builder
 	outcome, err := Run(context.Background(), root, "g", use(scripted(t, root)), &out)
@@ -219,6 +225,7 @@ func TestLimit_UnknownCost(t *testing.T) {
 }
 
 func TestStatus(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, good)
 	wantAll(t, status(t, root), "Status: pending", "draoi run g", "0 of 3", "of 3h0m0s")
 	setState(t, root, func(st *store.TaskState) { st.Status, st.PID, st.PIDStart = store.Running, 1<<30, "never" })
@@ -259,6 +266,7 @@ func TestStatus(t *testing.T) {
 }
 
 func TestVerify_ContractDiffersFromHead(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, good)
 	var out strings.Builder
 	// HEAD has none of the contract files yet.
@@ -309,6 +317,7 @@ func TestFailureHash_RepeatedNames(t *testing.T) {
 
 // The contract is committed by hand and Draoi has never run in the clone.
 func TestVerify_FreshClone(t *testing.T) {
+	t.Parallel()
 	origin, _ := newRepo(t)
 	write(t, filepath.Join(origin, "src/done"), "")
 	git(t, origin, "add", "-A")
@@ -382,6 +391,7 @@ func TestRun_KeepsPassingWork(t *testing.T) {
 }
 
 func TestApprove_FinishedWorkOnTheBranch(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, good)
 	mustRun(t, root, Accepted, 1)
 	if err := os.Remove(attemptFile(root, 1, "evidence.json")); err != nil {
@@ -394,6 +404,7 @@ func TestApprove_FinishedWorkOnTheBranch(t *testing.T) {
 }
 
 func TestApprove_ContractProblemsNeedApproval(t *testing.T) {
+	t.Parallel()
 	t.Run("deleted while asking", func(t *testing.T) {
 		root, _ := newRepo(t)
 		out := &hook{fn: func() { os.Remove(filepath.Join(root, "proof_test.sh")) }}
@@ -416,6 +427,7 @@ func TestApprove_ContractProblemsNeedApproval(t *testing.T) {
 }
 
 func TestLimit_BeforeTheBaseline(t *testing.T) {
+	t.Parallel()
 	for limit, spend := range map[string]func(st *store.TaskState){
 		"goal_minutes": func(st *store.TaskState) { st.ElapsedSec = 1e9 },
 		"budget_usd":   func(st *store.TaskState) { st.CostUSD, st.CostKnown = 5, true },
@@ -430,6 +442,7 @@ func TestLimit_BeforeTheBaseline(t *testing.T) {
 }
 
 func TestLimit_NoCostNoticeUnlessAnAgentFinished(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{front: "budget_usd: 1\n"}, "exit 3")
 	var out strings.Builder
 	if _, err := Run(context.Background(), root, "g", use(scripted(t, root)), &out); err == nil {
@@ -444,6 +457,7 @@ func TestLimit_NoCostNoticeUnlessAnAgentFinished(t *testing.T) {
 
 // A group whose leader has gone cannot be signalled, so it survives.
 func TestRun_SurvivorStaysRecorded(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, good)
 	mustRun(t, root, Accepted, 1)
 	leader := exec.Command("sh", "-c", "sleep 30 >/dev/null 2>&1 &")
@@ -476,6 +490,7 @@ func TestRun_SurvivorStaysRecorded(t *testing.T) {
 }
 
 func TestResume_SetupFailsOnTheAttempt(t *testing.T) {
+	t.Parallel()
 	flag := filepath.Join(t.TempDir(), "flag")
 	root := approved(t, goal{setup: "test ! -e " + flag}, good)
 	base := tip(t, root)
@@ -492,6 +507,7 @@ func TestResume_SetupFailsOnTheAttempt(t *testing.T) {
 }
 
 func TestStatus_AfterAFailedGoalCheck(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{goalCheck: "false"}, good)
 	mustRun(t, root, Blocked, 1)
 	next := strings.SplitN(report(t, root), "\n", 3)[1]
