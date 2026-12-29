@@ -499,6 +499,31 @@ func TestVerify_FreshClone(t *testing.T) {
 	}
 }
 
+// Something else has the lock: verify stops if there is an approval to protect.
+func TestVerify_Locked(t *testing.T) {
+	t.Parallel()
+	root := approved(t, goal{}, good)
+	write(t, filepath.Join(root, "src/done"), "")
+	git(t, root, "add", "-A")
+	git(t, root, "commit", "-qm", "contract and work")
+	unlock, err := opened(root).Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ok, err := Verify(context.Background(), root, "g", &strings.Builder{})
+	if ok {
+		t.Error("passed")
+	}
+	wantError(t, err, "already running here or in another worktree of this repo")
+	if err := os.Remove(filepath.Join(root, ".draoi/goals/g/approval.json")); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := Verify(context.Background(), root, "g", &strings.Builder{}); !ok || err != nil {
+		t.Errorf("not approved: ok %v, %v", ok, err)
+	}
+}
+
 // keptThenFinished requires a run whose branch move failed to have kept the
 // passing work, and a later run to finish it without an agent.
 func keptThenFinished(t *testing.T, root string, outcome Outcome, err error, fix func()) {

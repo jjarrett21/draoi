@@ -524,7 +524,7 @@ func TestResume_UnparsableContract(t *testing.T) {
 	}
 }
 
-// While a run is live, status shows it and a second run leaves it alone.
+// While a run is live, status shows it, and a second run and verify leave it alone.
 func TestRunTwice(t *testing.T) {
 	t.Parallel()
 	marker := filepath.Join(t.TempDir(), "started")
@@ -534,6 +534,7 @@ func TestRunTwice(t *testing.T) {
 	before := state(t, root)
 	wantExit(t, root, 0, []string{"status", "g"}, "Status: running")
 	wantExit(t, root, 3, run1, "already running")
+	wantExit(t, root, 3, []string{"verify", "g"}, "already running")
 	after := state(t, root)
 	if after != before || !alive(before.PID) {
 		t.Errorf("the first run was disturbed: %+v then %+v", before, after)

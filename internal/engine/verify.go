@@ -14,9 +14,9 @@ import (
 )
 
 // Verify runs the task check and the goal check on HEAD and reports whether both
-// passed. It needs no agent and no approval, and saves nothing. An approval that changes
-// meanwhile is removed, and the saved state and reviews are put back: the checks can run
-// an agent's code.
+// passed. It needs no agent and no approval, and saves nothing. If there is an approval, it
+// holds the goal's locks. An approval that changes meanwhile is removed, and the saved
+// state and reviews are put back: the checks can run an agent's code.
 func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed bool, err error) {
 	repo, err := gitx.Find(root)
 	if err != nil {
@@ -34,15 +34,16 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 	ctx, seal := newGuard(ctx, s, goalID)
 	defer seal.cancel()
 	// So that nothing but the checks can change what is saved meanwhile. Without an approval
-	// nothing saved is believed, and a run that has the lock writes it back from memory.
-	held := false
-	if !seal.want.Same(store.Seen{}) {
-		if unlock, err := s.Lock(); err == nil {
-			defer unlock()
-			held = true
+	// nothing saved is believed, and a clone may have nowhere to lock.
+	held := !seal.want.Same(store.Seen{})
+	if held {
+		unlock, err := s.Lock()
+		if err != nil {
+			return false, err
 		}
+		defer unlock()
 	}
-	restore, err := remember(s, g, seal.want, held)
+	restore, err := remember(s, g, held)
 	if err != nil {
 		return false, err
 	}
@@ -108,12 +109,12 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 }
 
 // remember returns a function that puts the saved state, reviews and record back as they
-// are now, under the goal's locks, which held says are taken already. Without an approval
-// there is nothing for the record to protect, so one that cannot be read is an error only
-// when it has to be put back.
-func remember(s *store.Store, g contract.Goal, approval store.Seen, held bool) (func() error, error) {
+// are now, under the goal's locks, which held says are taken already: there is an approval.
+// Without one there is nothing for the record to protect, so one that cannot be read is an
+// error only when it has to be put back.
+func remember(s *store.Store, g contract.Goal, held bool) (func() error, error) {
 	rec, recErr := s.LoadRecord()
-	if recErr != nil && !approval.Same(store.Seen{}) {
+	if recErr != nil && held {
 		return nil, recErr
 	}
 	back := s.KeepTask(g.Tasks[0].ID)
