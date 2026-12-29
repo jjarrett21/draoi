@@ -136,7 +136,7 @@ func Doctor(ctx context.Context, root string, personal contract.Personal, in io.
 			return cmp.Or(err, ctx.Err())
 		case errors.Is(err, agent.ErrUnavailable):
 			d.problem(who+": "+err.Error(), "then run \"draoi doctor\" again")
-		case errors.Is(err, context.DeadlineExceeded):
+		case errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, proc.ErrSurvivors):
 			d.say("unknown", who+": its program did not answer in time")
 		case err != nil:
 			d.say("unknown", who+": "+err.Error())
@@ -178,9 +178,8 @@ func (d *diagnosis) commands(ctx context.Context, r gitx.Repo, cfg contract.Conf
 	defer os.Remove(log.Name())
 	defer log.Close()
 	limit := checkLimit(contract.Goal{CheckTimeout: 10 * time.Minute}) // of a goal that sets none
-	failed := func(text, do string) error {
+	showOutput := func() error {
 		output, err := tail(log)
-		d.problem(text, do)
 		if output != "" {
 			fmt.Fprintf(d.out, "         The end of its output:\n%s", block([]byte(output)))
 		}
@@ -194,8 +193,9 @@ func (d *diagnosis) commands(ctx context.Context, r gitx.Repo, cfg contract.Conf
 	case ctx.Err() != nil:
 		return cmp.Or(err, ctx.Err())
 	case err != nil:
-		err = failed("setup: "+strings.TrimPrefix(err.Error(), gate.ErrEnvironment.Error()+": "),
+		d.problem("setup: "+strings.TrimPrefix(err.Error(), gate.ErrEnvironment.Error()+": "),
 			`make it work in a fresh checkout, or change "setup" in .draoi/config.json`)
+		err = showOutput()
 		d.skip("a setup that passes", "check")
 		return err
 	case cfg.Setup == "":
@@ -220,15 +220,16 @@ func (d *diagnosis) commands(ctx context.Context, r gitx.Repo, cfg contract.Conf
 	case ctx.Err() != nil:
 		return cmp.Or(err, ctx.Err())
 	case errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, proc.ErrSurvivors):
-		return failed(fmt.Sprintf("check: did not finish within %s: %s", limit, name(cfg.Check)), "make it faster, or set a higher check_minutes in each goal")
+		d.problem(fmt.Sprintf("check: did not finish within %s: %s", limit, name(cfg.Check)), "make it faster, or set a higher check_minutes in each goal")
 	case err != nil:
-		return failed("check: "+name(cfg.Check)+": "+err.Error(), change)
+		d.problem("check: "+name(cfg.Check)+": "+err.Error(), change)
 	case code == 126 || code == 127: // the shell's codes for what it cannot run or find
-		return failed(fmt.Sprintf("check: cannot run, exit code %d: %s", code, name(cfg.Check)), change)
+		d.problem(fmt.Sprintf("check: cannot run, exit code %d: %s", code, name(cfg.Check)), change)
 	case code != 0:
 		d.say("ok", fmt.Sprintf("check: runs in a clean worktree, and fails there with exit code %d: %s", code, name(cfg.Check)))
 	default:
 		d.say("ok", "check: runs and passes in a clean worktree: "+name(cfg.Check))
+		return nil
 	}
-	return nil
+	return showOutput()
 }

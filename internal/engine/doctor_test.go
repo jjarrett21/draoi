@@ -31,7 +31,14 @@ func statuses(out string) string {
 	return strings.Join(all, " ")
 }
 
-const loggedIn = `test "$*" = "auth status" || test "$*" = "login status" || exit 9; echo me@example.com`
+// loginHelp answers as agents that know the login commands do.
+const loginHelp = `case "$*" in
+"auth status --help") echo "Usage: claude auth status [options]"; exit;;
+"login status --help") echo "Usage: codex login status [OPTIONS]"; exit;;
+esac
+`
+
+const loggedIn = loginHelp + `test "$*" = "auth status" || test "$*" = "login status" || exit 9; echo me@example.com`
 
 func TestDoctor(t *testing.T) {
 	const both = `{"agent":"claude","setup":"echo installing","check":"echo testing"}`
@@ -53,13 +60,13 @@ func TestDoctor(t *testing.T) {
 		"broken config":    {`{"agnet":"claude"}`, nil, true, "ok ok problem unknown unknown unknown unknown", []string{"agnet"}},
 		"no agent set":     {`{"check":"true"}`, nil, true, "ok ok problem unknown unknown unknown unknown", []string{"no agent is set"}},
 		"agent missing":    {`{"agent":"codex","check":"true"}`, nil, true, "ok ok ok problem unknown ok ok", []string{"codex", "install it"}},
-		"logged out":       {both, map[string]string{"claude": "exit 1"}, true, "ok ok ok ok problem ok ok", []string{"claude auth login"}},
-		"login unclear":    {both, map[string]string{"claude": "exit 2"}, true, "ok ok ok ok unknown ok ok", nil},
+		"logged out":       {both, map[string]string{"claude": loginHelp + "exit 1"}, true, "ok ok ok ok problem ok ok", []string{"claude auth login"}},
+		"login unclear":    {both, map[string]string{"claude": loginHelp + "exit 2"}, true, "ok ok ok ok unknown ok ok", nil},
 		"setup fails":      {`{"agent":"claude","setup":"echo no network; exit 3","check":"true"}`, nil, true, "ok ok ok ok ok problem unknown", []string{"exit code 3", "  | no network\n", `"setup"`}},
 		"setup litters":    {`{"agent":"claude","setup":"echo > litter","check":"true"}`, nil, true, "ok ok ok ok ok problem unknown", []string{"litter", ".gitignore"}},
 		"check not there":  {`{"agent":"claude","setup":"echo installing","check":"no-such-tool"}`, nil, true, "ok ok ok ok ok ok problem", []string{"127", "  | ", "no-such-tool", `"check"`}},
 		"check cannot run": {`{"agent":"claude","check":"exit 126"}`, nil, true, "ok ok ok ok ok ok problem", []string{"126"}},
-		"check fails":      {`{"agent":"claude","check":"echo one test failed; exit 1"}`, nil, true, "ok ok ok ok ok ok ok", []string{"exit code 1"}},
+		"check fails":      {`{"agent":"claude","check":"echo one test failed; exit 1"}`, nil, true, "ok ok ok ok ok ok ok", []string{"exit code 1", "  | one test failed\n"}},
 		"no default check": {`{"agent":"claude"}`, nil, true, "ok ok ok ok ok ok unknown", []string{"each goal needs its own"}},
 		"two agents": {`{"agents":{"a":{"use":"claude"},"b":{"use":"codex"},"c":{"command":["tool"]}},"roles":{"build":"a","review":"b","takeover":"b","plan":"c"},"check":"true"}`,
 			map[string]string{"codex": loggedIn, "tool": "exit 1"}, true, "ok ok ok ok ok ok ok ok unknown ok ok", []string{"agent a", "agent b", "agent c"}},
@@ -136,7 +143,7 @@ func TestDoctor_Consent(t *testing.T) {
 	ran := filepath.Join(t.TempDir(), "ran")
 	t.Setenv("DRAOI_TEST_SECRET", "x")
 	t.Setenv("DRAOI_TEST_NAMED", "x")
-	onlyOnPath(t, map[string]string{"claude": "echo > " + ran + `; test -z "$DRAOI_TEST_SECRET" && test -n "$DRAOI_TEST_NAMED"`})
+	onlyOnPath(t, map[string]string{"claude": "echo > " + ran + "\n" + loginHelp + `test -z "$DRAOI_TEST_SECRET" && test -n "$DRAOI_TEST_NAMED"`})
 	root := bare(t, true)
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"claude","env":["DRAOI_TEST_NAMED"],"setup":"echo > `+ran+`","check":"true"}`)
 	for _, c := range []struct {

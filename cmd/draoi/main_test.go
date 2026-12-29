@@ -905,9 +905,12 @@ func TestDoctor(t *testing.T) {
 	t.Parallel()
 	root := approvedRepo(t, good)
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"claude","check":"exit 1"}`)
-	in := t.TempDir()
-	if err := os.WriteFile(filepath.Join(in, "claude"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
+	in, out := t.TempDir(), t.TempDir()
+	for dir, code := range map[string]string{in: "0", out: "1"} {
+		script := "#!/bin/sh\ncase \"$*\" in *--help) echo 'Usage: claude auth status [options]'; exit;; esac\nexit " + code + "\n"
+		if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, c := range []struct {
 		typed, path string // typed is "" for no terminal
@@ -916,7 +919,7 @@ func TestDoctor(t *testing.T) {
 	}{
 		{"", "", 2, "not a terminal"},
 		{"n\n", "", 1, "not looked at"},
-		{"y\n", "", 3, "claude auth login"},
+		{"y\n", out + ":", 3, "claude auth login"},
 		{"", in + ":", 0, "exit code 1"},
 	} {
 		cmd := exec.Command(bin, "doctor")
