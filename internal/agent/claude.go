@@ -41,10 +41,6 @@ func (c claude) args(settings string, budget float64) []string {
 }
 
 func (c claude) Run(ctx context.Context, r Request) (Result, error) {
-	before, err := r.Log.Stat() // setup has written to it too
-	if err != nil {
-		return Result{}, fmt.Errorf("%w: agent log: %w", ErrUnavailable, err)
-	}
 	env := r.Env
 	if env == nil {
 		env = proc.Env(nil)
@@ -58,23 +54,25 @@ func (c claude) Run(ctx context.Context, r Request) (Result, error) {
 	}
 	r.Env = append(slices.Clip(env), noMemory+"=1") // the last value counts
 	a := contract.Agent(c)
-	code, err := start(ctx, a, "claude", c.args(string(settings), r.BudgetUSD), r)
+	var last *result
+	var said string // the last line that is not JSON: how it reports a problem before it starts
+	code, err := logged(ctx, a, "claude", c.args(string(settings), r.BudgetUSD), r, func(line []byte) {
+		var got result
+		json.Unmarshal(line, &got) // a field of another type does not hide the rest
+		if got.Type == "result" {
+			last = &got
+		} else if line[0] != '{' {
+			said = string(line)
+		}
+	})
 	var res Result
-	// Up to where it is now: something that got away can still be writing to it.
-	after, statErr := r.Log.Stat()
-	if statErr != nil {
-		return res, errors.Join(fmt.Errorf("%w: agent log: %w", ErrUnavailable, statErr), err)
-	}
-	last, said, readErr := lastResult(io.NewSectionReader(r.Log, before.Size(), max(0, after.Size()-before.Size())))
 	// A negative cost would give budget back.
 	if last != nil && last.Cost != nil && *last.Cost >= 0 {
 		res = Result{CostUSD: *last.Cost, CostKnown: true}
 	}
 	switch {
 	case err != nil:
-		return res, stopped(ctx, err)
-	case readErr != nil:
-		return res, fmt.Errorf("%w: agent log: %w", ErrUnavailable, readErr)
+		return res, err
 	case last == nil:
 		return res, failed(a, r, strings.TrimSpace(fmt.Sprintf("no result (exit code %d) %s", code, short(said))))
 	case strings.HasPrefix(last.Subtype, "error_max_budget"):
@@ -153,25 +151,32 @@ func (r result) message() string {
 	return "no reason given"
 }
 
-// lastResult returns the last result line of log, or nil, and the last line that
-// is not JSON, which is how Claude Code reports a problem before it starts.
-func lastResult(log io.Reader) (last *result, said string, err error) {
-	for in := bufio.NewReader(log); ; {
-		line, err := in.ReadBytes('\n') // of any length
-		if line = bytes.TrimSpace(line); len(line) > 0 {
-			var r result
-			json.Unmarshal(line, &r) // a field of another type does not hide the rest
-			if r.Type == "result" {
-				last = &r
-			} else if line[0] != '{' {
-				said = string(line)
-			}
+// logged starts program for a, and then gives each line that is not blank and was
+// added to the log meanwhile to line, also if there is an error.
+func logged(ctx context.Context, a contract.Agent, program string, args []string, r Request, line func([]byte)) (int, error) {
+	before, err := r.Log.Stat() // setup has written to it too
+	if err != nil {
+		return -1, fmt.Errorf("%w: agent log: %w", ErrUnavailable, err)
+	}
+	code, err := start(ctx, a, program, args, r)
+	// Up to where it is now: something that got away can still be writing to it.
+	after, statErr := r.Log.Stat()
+	if statErr != nil {
+		return code, errors.Join(fmt.Errorf("%w: agent log: %w", ErrUnavailable, statErr), err)
+	}
+	for in := bufio.NewReader(io.NewSectionReader(r.Log, before.Size(), max(0, after.Size()-before.Size()))); ; {
+		b, readErr := in.ReadBytes('\n') // of any length
+		if b = bytes.TrimSpace(b); len(b) > 0 {
+			line(b)
 		}
-		if errors.Is(err, io.EOF) {
-			return last, said, nil
-		}
-		if err != nil {
-			return last, said, err
+		switch {
+		case readErr == nil:
+		case err != nil:
+			return code, stopped(ctx, err)
+		case errors.Is(readErr, io.EOF):
+			return code, nil
+		default:
+			return code, fmt.Errorf("%w: agent log: %w", ErrUnavailable, readErr)
 		}
 	}
 }

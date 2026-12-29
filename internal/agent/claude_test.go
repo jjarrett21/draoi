@@ -19,8 +19,13 @@ import (
 // stub puts a claude that runs script first on PATH.
 func stub(t *testing.T, script string) {
 	t.Helper()
+	stubAs(t, "claude", script)
+}
+
+func stubAs(t *testing.T, name, script string) {
+	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))

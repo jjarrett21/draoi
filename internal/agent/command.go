@@ -45,8 +45,8 @@ func Installed(a contract.Agent) error {
 	switch {
 	case len(a.Command) > 0:
 		program = a.Command[0]
-	case a.Use == "claude":
-		program = "claude"
+	case a.Use == "claude", a.Use == "codex":
+		program = a.Use
 	default:
 		return nil
 	}

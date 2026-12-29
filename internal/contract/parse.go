@@ -135,8 +135,8 @@ func loadConfig(root string) (Config, error) {
 					errs = append(errs, fmt.Errorf(`%q needs "agent" beside it, or belongs in an entry of "agents"`, key))
 				}
 			}
-		} else if c.Agent != "claude" && c.Agent != "fake" {
-			errs = append(errs, fmt.Errorf(`"agent" must be claude or fake, got %q`, c.Agent))
+		} else if !slices.Contains(kinds, c.Agent) {
+			errs = append(errs, fmt.Errorf(`"agent" must be %s, got %q`, kindNames, c.Agent))
 		}
 		errs = append(errs, validateConfig(c)...)
 	}

@@ -177,6 +177,8 @@ func TestInstalled_Missing(t *testing.T) {
 			`agent mine: "/no/such/tool" is not a program that can be run: install it, or change the agent in .draoi/config.json`},
 		{contract.Agent{Name: "claude", Use: "claude"},
 			`agent claude: "claude" was not found on your PATH: install it, or change the agent in .draoi/config.json`},
+		{contract.Agent{Name: "mine", Use: "codex"},
+			`agent mine: "codex" was not found on your PATH: install it, or change the agent in .draoi/config.json`},
 	} {
 		err := Installed(c.agent)
 		if !errors.Is(err, ErrUnavailable) || err.Error() != c.want {

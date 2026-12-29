@@ -2,7 +2,7 @@
 
 Draoi runs a coding agent on a task you approved, again and again, until the task's check passes. The agent saying "done" counts for nothing. Draoi commits what the agent left, runs your check on a fresh checkout of that exact commit, and moves the goal branch only if it passes.
 
-This is early work. It handles one task per goal. The agent is [Claude Code](#claude-code), a command of your own, or a scripted one that the demo and the tests use.
+This is early work. It handles one task per goal. The agent is [Claude Code](#claude-code), Codex, a command of your own, or a scripted one that the demo and the tests use.
 
 ## Demo
 
@@ -153,12 +153,12 @@ Make add.sh print the sum of its two arguments.
 
 | `config.json` key | Meaning |
 |---|---|
-| `agent` | `claude` runs Claude Code. `fake` runs a script. |
+| `agent` | `claude` runs Claude Code. `codex` runs Codex. `fake` runs a script. |
 | `fake_script` | List of shell commands for `fake`: one per attempt, and the last one repeats. |
 | `setup` | Command run in a new worktree before each check and attempt. It must leave no changed or unignored files. |
 | `env` | Names of extra environment variables to pass in. Otherwise commands get only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG` and `TERM`. |
 | `protected` | Paths that owning a folder around them does not open up. A protected path may change only if an `owns` entry that covers it is itself inside a protected pattern. |
-| `model` | For `claude`: the model to use. |
+| `model` | For `claude` and `codex`: the model to use. |
 | `allowed_tools` | For `claude`: list of permission rules for what it may do without asking, such as `Bash(go test:*)`. |
 
 ## Commands
@@ -220,7 +220,7 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 **Trust**
 
 - Draoi runs the repo's own shell commands. Running it on a repo you do not trust runs that repo's code. `verify` runs them without asking.
-- Agents are not sandboxed. They run as you, with your files, ports, databases and network. The worktrees of agents and checks share a parent folder. So a file that an agent writes next to its worktree can be read during a check by a tool that looks in parent folders for its settings.
+- Draoi does not sandbox agents. They run as you, with your files, ports, databases and network, unless they limit themselves, as Codex does. The worktrees of agents and checks share a parent folder. So a file that an agent writes next to its worktree can be read during a check by a tool that looks in parent folders for its settings.
 - Draoi detects changes to the repo's settings that can alter what git checks out or commits, to the goal branch and saved approval during a run, and to the proof files. It does not detect every write elsewhere.
 - It does not check remotes, credentials, aliases, or hooks in `.git/hooks`. A hook that an agent leaves there runs the next time you use git yourself.
 - An agent that kills Draoi during its attempt can still forge the local approval, because it runs as you. After any run that did not end by itself or with one Ctrl-C, including `kill -9`, run `draoi approve <goal>` again before the next `run`, and read the files and agents it shows. Reading the files on `draoi/<goal>` is not enough: the agent can also have changed your personal config, `~/.config/draoi/config.json` or `$XDG_CONFIG_HOME/draoi/config.json`, which says what runs as the agent, and forged an approval to match.
@@ -274,7 +274,7 @@ go vet ./...
 go test -race ./...
 ```
 
-The tests use real git in temporary folders, with no network and no model. One more test runs Claude Code on a tiny task, uses your login and costs money, so it is skipped unless you ask for it: `DRAOI_LIVE=1 go test -count=1 -run Live -v ./internal/agent/`. There are no dependencies outside the Go standard library.
+The tests use real git in temporary folders, with no network and no model. Two more tests run Claude Code and Codex on a tiny task, use your logins and cost money or usage, so they are skipped unless you ask for them: `DRAOI_LIVE=1 go test -count=1 -run Live -v ./internal/agent/`. There are no dependencies outside the Go standard library.
 
 ## Credits
 

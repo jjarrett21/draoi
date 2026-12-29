@@ -140,7 +140,7 @@ func TestLoad_Rejects(t *testing.T) {
 		{"unknown config key", put(configPath, `{"agent":"claude","modle":"x"}`), "unknown key"},
 		{"config key case", put(configPath, `{"Agent":"claude"}`), "unknown key"},
 		{"bad json", put(configPath, `{"agent":"claude"} x`), "config.json"},
-		{"bad agent", put(configPath, `{"agent":"codex"}`), `"agent"`},
+		{"bad agent", put(configPath, `{"agent":"other"}`), `"agent"`},
 		{"fake without script", put(configPath, `{"agent":"fake"}`), "fake_script"},
 		{"no proof and no reason", edit(taskPath, "proof:\n  - login/login_test.go\n", ""), `"no_proof_reason"`},
 		{"no owns", edit(taskPath, "owns:\n  - login/\n", ""), `"owns"`},

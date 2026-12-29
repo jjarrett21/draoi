@@ -66,9 +66,16 @@ func TestResolve(t *testing.T) {
 		"unset roles use build": {config: `{` + two + `,"roles":{"build":"b","review":"a"}}`, want: Setup{b, b, a, b}},
 		"personal agent replaces all": {config: `{` + two + `,"roles":{"build":"b","review":"a"}}`, personal: `{"agent":"claude"}`,
 			want: everyRole(mine(claude))},
+		"old form, codex": {config: `{"agent":"codex","model":"m"}`, want: everyRole(Agent{Name: "codex", Use: "codex", Model: "m"})},
+		"old form, codex, keys of the others": {config: `{"agent":"codex","allowed_tools":["Read"],"fake_script":["true"]}`,
+			want: everyRole(Agent{Name: "codex", Use: "codex"})},
+		"codex entry": {config: `{"agents":{"a":{"use":"codex","model":"m","env":["CODEX_HOME"]}}}`,
+			want: everyRole(Agent{Name: "a", Use: "codex", Model: "m", Env: []string{"CODEX_HOME"}})},
+		"personal codex that is not defined": {config: `{"agent":"claude"}`, personal: `{"agent":"codex"}`,
+			want: everyRole(mine(Agent{Name: "codex", Use: "codex"}))},
 		"personal agent of the repo": {config: `{` + two + `,"roles":{"build":"b"}}`, personal: `{"agent":"a"}`, want: everyRole(a)},
 		"personal agent nobody has": {config: `{"agent":"claude"}`, personal: `{"agent":"nope"}`,
-			errs: []string{"config.json", `"nope"`}},
+			errs: []string{"config.json", `"agent" must be claude, codex or an agent that .draoi/config.json defines, got "nope"`}},
 		"personal fake without a script": {config: `{"agent":"claude"}`, personal: `{"agent":"fake"}`, errs: []string{"fake_script"}},
 		"personal entry replaces a repo entry": {config: `{` + two + `,"roles":{"build":"a"}}`, personal: `{"agents":{"a":{"use":"claude"}}}`,
 			want: everyRole(Agent{Name: "a", Use: "claude", Personal: true})},
@@ -116,7 +123,9 @@ func TestConfig_AgentErrors(t *testing.T) {
 		"use with command":       {entry(`"use":"claude","command":["x"]`), `exactly one of "use" and "command"`},
 		"neither":                {entry(``), `exactly one of "use" and "command"`},
 		"null entry":             {`{"agents":{"x":null}}`, `exactly one of "use" and "command"`},
-		"unknown use":            {entry(`"use":"other"`), `"other"`},
+		"unknown use":            {entry(`"use":"other"`), `"use" must be claude, codex or fake, got "other"`},
+		"unknown agent":          {`{"agent":"other"}`, `"agent" must be claude, codex or fake, got "other"`},
+		"tools on codex":         {entry(`"use":"codex","allowed_tools":["Read"]`), `"allowed_tools" is only for "use": "claude"`},
 		"unknown key":            {entry(`"use":"claude","modle":"m"`), `unknown key "modle"`},
 		"name inside":            {entry(`"use":"claude","name":"y"`), `unknown key "name"`},
 		"key case":               {entry(`"Use":"claude"`), `unknown key "Use"`},
@@ -309,7 +318,7 @@ func TestConfig_WrongTypes(t *testing.T) {
 		`{"agent":5}`:                            `"agent" must be a name`,
 		`{"agents":[]}`:                          `"agents" must be an object such as {"mine": {"use": "claude"}}`,
 		`{"agents":{"b":"claude"}}`:              `agent "b": must be an object such as {"use": "claude"}`,
-		`{"agents":{"b":{"use":5}}}`:             `agent "b": "use" must be claude or fake`,
+		`{"agents":{"b":{"use":5}}}`:             `agent "b": "use" must be claude, codex or fake`,
 		`{"agents":{"b":{"command":"tool -x"}}}`: `agent "b": "command" must be a list such as ["tool", "--flag"]`,
 		entry(`"env":"KEY=secret"`):              `agent "b": "env" must be a list of names`,
 		entry(`"env":["HOME",{"KEY":"secret"}]`): `agent "b": "env" must be a list of names`,
@@ -334,5 +343,7 @@ func TestConfig_WrongTypes(t *testing.T) {
 func TestConfig_BuiltInNames(t *testing.T) {
 	inBothFiles(t, `{"agents":{"claude":{"command":["tool"]}}}`, `agent "claude": must have "use": "claude"`)
 	inBothFiles(t, `{"agents":{"claude":{"use":"fake","fake_script":["true"]}}}`, `agent "claude": must have "use": "claude"`)
+	inBothFiles(t, `{"agents":{"codex":{"use":"claude"}}}`, `agent "codex": must have "use": "codex"`)
+	inBothFiles(t, `{"agents":{"codex":{"command":["codex"]}}}`, `agent "codex": must have "use": "codex"`)
 	inBothFiles(t, `{"agents":{"fake":{"use":"claude"}}}`, `agent "fake": must have "use": "fake"`)
 }

@@ -19,7 +19,7 @@ import (
 // Agent is one named agent.
 type Agent struct {
 	Name         string   `json:"name"`
-	Use          string   `json:"use,omitempty"` // "claude" or "fake"; "" if Command is set
+	Use          string   `json:"use,omitempty"` // one of kinds; "" if Command is set
 	Command      []string `json:"command,omitempty"`
 	Model        string   `json:"model,omitempty"`
 	AllowedTools []string `json:"allowed_tools,omitempty"`
@@ -32,7 +32,9 @@ type Agent struct {
 type Setup struct{ Plan, Build, Review, Takeover Agent }
 
 // kinds are the agents that Draoi has built in.
-var kinds = []string{"claude", "fake"}
+var kinds = []string{"claude", "codex", "fake"}
+
+const kindNames = "claude, codex or fake"
 
 var roleNames = []string{"plan", "build", "review", "takeover"}
 
@@ -126,7 +128,7 @@ func (p Personal) Again() (Personal, error) {
 
 // shapes says what the value of a key has to be.
 var shapes = map[string]string{
-	"agent": "a name", "model": "a name", "use": "claude or fake", "setup": "a command",
+	"agent": "a name", "model": "a name", "use": kindNames, "setup": "a command",
 	"command": `a list such as ["tool", "--flag"]`, "env": "a list of names", "protected": "a list of paths",
 	"allowed_tools": "a list of permission rules", "fake_script": "a list of shell commands",
 	"agents": `an object such as {"mine": {"use": "claude"}}`, "roles": `an object such as {"build": "claude"}`,
@@ -224,7 +226,7 @@ func parseAgent(b json.RawMessage) (Agent, []error) {
 	case has("use") == has("command"):
 		errs = append(errs, errors.New(`give exactly one of "use" and "command"`))
 	case has("use") && !slices.Contains(kinds, a.Use):
-		errs = append(errs, fmt.Errorf(`"use" must be claude or fake, got %q`, a.Use))
+		errs = append(errs, fmt.Errorf(`"use" must be %s, got %q`, kindNames, a.Use))
 	case has("command") && len(a.Command) == 0:
 		errs = append(errs, errors.New(`"command" must not be empty`))
 	case has("command"):
@@ -286,9 +288,10 @@ func (c Config) Resolve(p Personal) (Setup, error) {
 	add(configFile, c.Agents, c.Roles)
 	if c.Agent != "" { // one agent for every role
 		a := Agent{Name: c.Agent, Use: c.Agent, Model: c.Model}
-		if a.Use == "claude" {
+		switch a.Use {
+		case "claude":
 			a.AllowedTools = c.AllowedTools
-		} else {
+		case "fake":
 			a.FakeScript = c.FakeScript
 		}
 		agents[a.Name] = a
@@ -300,12 +303,12 @@ func (c Config) Resolve(p Personal) (Setup, error) {
 		a, ok := agents[p.agent]
 		switch {
 		case ok:
-		case p.agent == "claude":
+		case p.agent == "claude", p.agent == "codex":
 			a = Agent{Name: p.agent, Use: p.agent, Personal: true}
 		case p.agent == "fake":
 			return Setup{}, fmt.Errorf(`%s: "agent" is fake, which needs a "fake_script": put both in an entry of "agents"`, p.path)
 		default:
-			return Setup{}, fmt.Errorf(`%s: "agent" must be claude, or an agent that %s defines, got %q`, p.path, configFile, p.agent)
+			return Setup{}, fmt.Errorf(`%s: "agent" must be claude, codex or an agent that %s defines, got %q`, p.path, configFile, p.agent)
 		}
 		agents, roles = map[string]Agent{a.Name: a}, map[string]string{"build": a.Name}
 	}
