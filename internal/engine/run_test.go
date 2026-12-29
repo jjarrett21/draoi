@@ -205,7 +205,7 @@ func TestRun_AcceptsWorkingFix(t *testing.T) {
 	}
 	r := report(t, root)
 	for _, s := range []string{"Outcome: accepted\nNext: ", "sh proof_test.sh", commit, "exit code: 0", attemptFile(root, 1, "check.log"),
-		"Cost: not reported by this agent", "Review: not run (not built yet)"} {
+		"Cost: not reported\n", "Review: not run (not built yet)"} {
 		if !strings.Contains(r, s) {
 			t.Errorf("report lacks %q:\n%s", s, r)
 		}

@@ -8,7 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -16,16 +17,16 @@ import (
 	"github.com/jjarrett21/draoi/internal/proc"
 )
 
-// claude runs Claude Code, without the person's own settings, hooks, plugins and
-// MCP servers. The repo's own settings still apply.
+// claude runs Claude Code, without the person's own settings, hooks, plugins, MCP
+// servers, instructions and memory. The repo's own settings still apply.
 type claude struct {
 	model string
 	tools []string
 }
 
-func (c claude) args(budget float64) []string {
+func (c claude) args(settings string, budget float64) []string {
 	args := []string{"claude", "-p", "--output-format", "stream-json", "--verbose",
-		"--setting-sources", "project", "--strict-mcp-config", "--permission-mode", "acceptEdits"}
+		"--setting-sources", "project", "--settings", settings, "--strict-mcp-config", "--permission-mode", "acceptEdits"}
 	if len(c.tools) > 0 {
 		args = append(append(args, "--allowedTools"), c.tools...)
 	}
@@ -44,9 +45,23 @@ func (c claude) Run(ctx context.Context, r Request) (Result, error) {
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: agent log: %w", ErrUnavailable, err)
 	}
-	code, err := proc.Run(ctx, proc.Cmd{Dir: r.Dir, Argv: c.args(r.BudgetUSD), Env: r.Env, Stdin: r.Prompt, Out: r.Log, OnStart: r.OnStart, OnEnd: r.OnEnd})
-	last, said, readErr := lastResult(io.NewSectionReader(r.Log, before.Size(), math.MaxInt64-before.Size()))
+	env := r.Env
+	if env == nil {
+		env = proc.Env(nil)
+	}
+	settings, err := json.Marshal(map[string][]string{"claudeMdExcludes": personal(r.Dir, env)})
+	if err != nil {
+		return Result{}, err
+	}
+	env = append(slices.Clip(env), "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1") // the last value counts
+	code, err := proc.Run(ctx, proc.Cmd{Dir: r.Dir, Argv: c.args(string(settings), r.BudgetUSD), Env: env, Stdin: r.Prompt, Out: r.Log, OnStart: r.OnStart, OnEnd: r.OnEnd})
 	var res Result
+	// Up to where it is now: something that got away can still be writing to it.
+	after, statErr := r.Log.Stat()
+	if statErr != nil {
+		return res, errors.Join(fmt.Errorf("%w: agent log: %w", ErrUnavailable, statErr), err)
+	}
+	last, said, readErr := lastResult(io.NewSectionReader(r.Log, before.Size(), after.Size()-before.Size()))
 	// A negative cost would give budget back.
 	if last != nil && last.Cost != nil && *last.Cost >= 0 {
 		res = Result{CostUSD: *last.Cost, CostKnown: true}
@@ -61,13 +76,60 @@ func (c claude) Run(ctx context.Context, r Request) (Result, error) {
 	case last == nil:
 		return res, fmt.Errorf("%w: claude gave no result (exit code %d) %s", ErrUnavailable, code, short(said))
 	case strings.HasPrefix(last.Subtype, "error_max_budget"):
-		return res, fmt.Errorf("%w: %s", ErrBudget, last.message())
+		return res, ErrBudget
 	case last.IsError || strings.HasPrefix(last.Subtype, "error"):
 		return res, fmt.Errorf("%w: claude: %s", ErrUnavailable, last.message())
 	case code != 0:
 		return res, fmt.Errorf("%w: claude: exit code %d", ErrUnavailable, code)
 	}
 	return res, nil
+}
+
+var glob = strings.NewReplacer(`\`, `\\`, "*", `\*`, "?", `\?`, "[", `\[`, "]", `\]`, "{", `\{`, "}", `\}`, "(", `\(`, ")", `\)`, "|", `\|`, "!", `\!`)
+
+// personal lists, as patterns, the instruction files that are the person's own and
+// not the repo's: those of their Claude config folder, and those in the folders
+// above the worktree dir, which Claude Code also reads.
+func personal(dir string, env []string) []string {
+	var patterns []string
+	exclude := func(folder string, names ...string) {
+		for _, name := range names {
+			path := filepath.Join(folder, name)
+			for _, p := range withTarget(path) {
+				if p = glob.Replace(p); name == "rules" {
+					p += "/**"
+				}
+				if !slices.Contains(patterns, p) {
+					patterns = append(patterns, p)
+				}
+			}
+		}
+	}
+	for _, v := range env {
+		switch key, value, _ := strings.Cut(v, "="); {
+		case !filepath.IsAbs(value):
+		case key == "HOME":
+			exclude(filepath.Join(value, ".claude"), "CLAUDE.md", "rules")
+		case key == "CLAUDE_CONFIG_DIR":
+			exclude(value, "CLAUDE.md", "rules")
+		}
+	}
+	for _, at := range withTarget(dir) {
+		for at != filepath.Dir(at) {
+			at = filepath.Dir(at)
+			exclude(at, "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md")
+			exclude(filepath.Join(at, ".claude"), "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "rules")
+		}
+	}
+	return patterns
+}
+
+// withTarget returns path, and also where it leads if a link is in the way.
+func withTarget(path string) []string {
+	if real, err := filepath.EvalSymlinks(path); err == nil && real != path {
+		return []string{path, real}
+	}
+	return []string{path}
 }
 
 // result is the line that Claude Code ends its output with.

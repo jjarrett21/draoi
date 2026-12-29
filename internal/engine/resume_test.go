@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -290,6 +291,81 @@ func TestLimit_Money(t *testing.T) {
 	}
 	wantAll(t, report(t, root), "raise budget_usd in GOAL.md", "Cost: $1.5000")
 	wantAll(t, status(t, root), "$1.5000 of $1.00")
+}
+
+// What is known of the cost is not shown as all of it once an attempt has ended
+// without reporting one.
+func TestCost_AnAttemptDidNotReport(t *testing.T) {
+	const partly = "; not every attempt has reported its cost"
+	priced := func(t *testing.T, root string) {
+		setState(t, root, func(st *store.TaskState) { st.CostUSD, st.CostKnown = 0.1, true })
+	}
+	t.Run("timeouts", func(t *testing.T) {
+		root := approved(t, goal{front: "budget_usd: 1\n"}, bad, "echo 2 > src/x; sleep 30", "echo 3 > src/x; sleep 30")
+		shortAttempts(t, 2*time.Second)
+		a := scripted(t, root)
+		run := a.fn
+		a.fn = func(ctx context.Context, r agent.Request) (agent.Result, error) {
+			res, err := run(ctx, r)
+			if r.Attempt == 1 {
+				res = agent.Result{CostUSD: 0.1, CostKnown: true}
+			}
+			return res, err
+		}
+		if outcome, err := Run(context.Background(), root, "g", use(a), io.Discard); err != nil || outcome != Blocked || a.calls != 3 {
+			t.Fatal(outcome, a.calls, err)
+		}
+		wantAll(t, report(t, root), "Cost: at least $0.1000"+partly+"\n")
+		wantAll(t, status(t, root), "Cost: at least $0.1000 of $1.00 (budget_usd)"+partly+"\n")
+	})
+	t.Run("interrupted", func(t *testing.T) {
+		root := approved(t, goal{}, "sleep 30")
+		priced(t, root)
+		a := scripted(t, root)
+		run := a.fn
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		a.fn = func(c context.Context, r agent.Request) (agent.Result, error) {
+			time.AfterFunc(500*time.Millisecond, cancel)
+			return run(c, r)
+		}
+		if _, err := Run(ctx, root, "g", use(a), io.Discard); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		wantAll(t, report(t, root), "Cost: at least $0.1000"+partly)
+		wantAll(t, status(t, root), "Cost: at least $0.1000 (no budget_usd limit)"+partly)
+	})
+	t.Run("killed", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "started")
+		root := approved(t, goal{}, "touch "+marker+"; sleep 30")
+		priced(t, root)
+		killedAt(t, root, marker, draoi(t, root, "run", "g"))
+		wantAll(t, status(t, root), "Cost: at least $0.1000")
+	})
+	t.Run("never started", func(t *testing.T) {
+		root := approved(t, goal{}, "true")
+		priced(t, root)
+		a := &spy{fn: func(context.Context, agent.Request) (agent.Result, error) {
+			return agent.Result{}, agent.ErrUnavailable
+		}}
+		if _, err := Run(context.Background(), root, "g", use(a), io.Discard); !errors.Is(err, agent.ErrUnavailable) {
+			t.Fatal(err)
+		}
+		wantAll(t, report(t, root), "Cost: $0.1000\n")
+	})
+	t.Run("reported with an error", func(t *testing.T) {
+		root := approved(t, goal{}, "exit 3")
+		a := scripted(t, root)
+		run := a.fn
+		a.fn = func(ctx context.Context, r agent.Request) (agent.Result, error) {
+			_, err := run(ctx, r)
+			return agent.Result{CostUSD: 0.1, CostKnown: true}, err
+		}
+		if _, err := Run(context.Background(), root, "g", use(a), io.Discard); !errors.Is(err, agent.ErrUnavailable) {
+			t.Fatal(err)
+		}
+		wantAll(t, report(t, root), "Cost: $0.1000\n")
+	})
 }
 
 func TestLimit_UnknownCost(t *testing.T) {

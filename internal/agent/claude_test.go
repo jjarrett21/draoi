@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -50,9 +51,10 @@ func runClaude(t *testing.T, ctx context.Context, cfg contract.Config, r Request
 }
 
 func TestClaude_Args(t *testing.T) {
-	stub(t, `printf '%s\n' "$@" > args; cat > prompt; echo "$SECRET$NAMED" > env; echo '{"type":"result","subtype":"success"}'`)
+	stub(t, `printf '%s\n' "$@" > args; cat > prompt; echo "$SECRET$NAMED$CLAUDE_CODE_DISABLE_AUTO_MEMORY" > env; echo '{"type":"result","subtype":"success"}'`)
 	t.Setenv("SECRET", "secret")
 	t.Setenv("NAMED", "named")
+	t.Setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0")
 	base := []string{"-p", "--output-format", "stream-json", "--verbose", "--setting-sources", "project", "--strict-mcp-config", "--permission-mode", "acceptEdits"}
 	push := []string{"--disallowedTools", "Bash(git push:*)"}
 	for name, c := range map[string]struct {
@@ -66,7 +68,7 @@ func TestClaude_Args(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := request(t)
-			r.BudgetUSD, r.Env = c.budget, proc.Env([]string{"NAMED"})
+			r.BudgetUSD, r.Env = c.budget, proc.Env([]string{"NAMED", "CLAUDE_CODE_DISABLE_AUTO_MEMORY"})
 			started, ended := 0, 0
 			r.OnStart, r.OnEnd = func(int) { started++ }, func() { ended++ }
 			if _, err := runClaude(t, context.Background(), c.cfg, r); err != nil {
@@ -80,6 +82,11 @@ func TestClaude_Args(t *testing.T) {
 				return string(b)
 			}
 			got := strings.Split(strings.TrimSuffix(read("args"), "\n"), "\n")
+			if i := slices.Index(got, "--settings"); i < 0 || i+1 == len(got) {
+				t.Error("no --settings")
+			} else {
+				got = slices.Delete(got, i, i+2)
+			}
 			if !slices.Equal(got, c.want) {
 				t.Errorf("args = %q\nwant   %q", got, c.want)
 			}
@@ -91,7 +98,7 @@ func TestClaude_Args(t *testing.T) {
 			if p := read("prompt"); p != r.Prompt {
 				t.Errorf("prompt = %q", p)
 			}
-			if env := read("env"); env != "named\n" {
+			if env := read("env"); env != "named1\n" {
 				t.Errorf("env = %q", env)
 			}
 			if started != 1 || ended != 1 {
@@ -156,6 +163,73 @@ func TestClaude_Errors(t *testing.T) {
 			t.Errorf("err = %v", err)
 		}
 	})
+}
+
+// The person's own instruction files are named by both their paths where a link
+// is in the way, and nothing in the worktree is.
+func TestClaude_Excludes(t *testing.T) {
+	stub(t, `until [ $# = 0 ] || [ "$1" = --settings ]; do shift; done; printf %s "$2" > settings; echo '{"type":"result"}'`)
+	real, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	home, config := filepath.Join(real, "me [x]*"), t.TempDir()
+	shared := filepath.Join(real, "shared.md")
+	dir := filepath.Join(home, "cache", "w")
+	for _, d := range []string{dir, filepath.Join(home, ".claude")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(os.Symlink(real, link), os.WriteFile(shared, nil, 0o644), os.Symlink(shared, filepath.Join(home, ".claude/CLAUDE.md"))); err != nil {
+		t.Fatal(err)
+	}
+	r := request(t)
+	r.Dir = filepath.Join(link, "me [x]*", "cache", "w")
+	r.Env = append(proc.Env(nil), "HOME="+home, "CLAUDE_CONFIG_DIR="+config)
+	if _, err := runClaude(t, context.Background(), contract.Config{}, r); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "settings"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string][]string
+	if err := json.Unmarshal(b, &got); err != nil || len(got) != 1 {
+		t.Fatalf("settings %s: %v", b, err)
+	}
+	patterns := got["claudeMdExcludes"]
+	me := `/me \[x\]\*`
+	for _, want := range []string{
+		real + me + "/.claude/CLAUDE.md", real + me + "/.claude/rules/**", shared,
+		config + "/CLAUDE.md", config + "/rules/**",
+		real + me + "/CLAUDE.md", real + me + "/CLAUDE.local.md", real + me + "/AGENTS.md",
+		real + me + "/cache/CLAUDE.md", real + me + "/cache/.claude/AGENTS.md", real + "/CLAUDE.md",
+		link + me + "/CLAUDE.md", link + me + "/cache/.claude/rules/**",
+	} {
+		if !slices.Contains(patterns, want) {
+			t.Errorf("no pattern %q", want)
+		}
+	}
+	for _, p := range patterns {
+		if strings.Contains(p, "/cache/w") || !strings.HasPrefix(p, "/") {
+			t.Errorf("pattern %q", p)
+		}
+	}
+}
+
+// Without a working ps, nothing shows that what claude started is gone.
+func TestClaude_Survivors(t *testing.T) {
+	stub(t, `echo '{"type":"result","total_cost_usd":0.3}'`)
+	dir, _, _ := strings.Cut(os.Getenv("PATH"), string(os.PathListSeparator))
+	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := runClaude(t, context.Background(), contract.Config{}, request(t))
+	if !errors.Is(err, proc.ErrSurvivors) || got != (Result{0.3, true}) {
+		t.Errorf("result = %+v, %v", got, err)
+	}
 }
 
 // The engine tells a timeout and a cancel apart from an agent that cannot run.

@@ -471,14 +471,19 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	}
 	timed, cancel := context.WithTimeout(watched, limit)
 	defer cancel()
+	uncosted := r.st.Uncosted
+	started := func(pid int) {
+		r.st.Uncosted = true // saved now, so that a kill leaves it
+		onStart(pid)
+	}
 	res, agentErr := r.agent.Run(timed, agent.Request{
 		Dir: dir, Prompt: text, Attempt: n, Env: proc.Env(r.cfg.Env),
-		BudgetUSD: budget, Log: log, OnStart: onStart, OnEnd: onEnd,
+		BudgetUSD: budget, Log: log, OnStart: started, OnEnd: onEnd,
 	})
 	timedOut := errors.Is(agentErr, context.DeadlineExceeded)
 	if res.CostKnown {
 		r.st.CostUSD += res.CostUSD
-		r.st.CostKnown = true
+		r.st.CostKnown, r.st.Uncosted = true, uncosted
 	} else if agentErr == nil { // one that did not finish says nothing of its cost
 		r.st.Unpriced = true
 	}

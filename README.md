@@ -68,10 +68,10 @@ Install Claude Code, log in once with `claude`, and use this as `.draoi/config.j
 Only `agent` is required. Without `model`, Claude Code picks one. Draoi was tried with Claude Code 2.1.358 on macOS.
 
 - It uses your normal login, and what it does counts as your usage. An API key in your environment is passed on only if you name it in `env`.
-- Your personal settings, hooks, plugins and MCP servers are not loaded. Your personal instructions are: Draoi's worktrees are in a cache folder under your home folder, so Claude Code finds `~/.claude/CLAUDE.md` and `~/.claude/rules/` on the way up. The target repo's own `.claude` settings and hooks and its `CLAUDE.md` are loaded too, and Claude Code does not ask first whether you trust the folder. The repo's MCP servers are not.
+- Your personal settings, hooks, plugins and MCP servers are not loaded. Neither are your personal instructions: Draoi excludes the `CLAUDE.md` and `rules/` of your Claude config folder, and any `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` or `.claude/rules/` in a folder above the worktree. Auto memory is off. Instructions that your organization manages still apply. The target repo's own `.claude` settings and hooks and its `CLAUDE.md` are loaded, and Claude Code does not ask first whether you trust the folder. The repo's MCP servers are not.
 - It runs with `--permission-mode acceptEdits`, so it can edit files without asking. Nobody is there to answer other questions, so what would need one is refused. Claude Code lets some shell commands through by itself, such as ones that only read. List any others it needs in `allowed_tools`, one permission rule per entry. The repo's own settings can allow more.
 - `git push` is refused, whatever `allowed_tools` says. That rule matches the command's text, so it is not a sandbox.
-- With `budget_usd`, each attempt is told what is left of it. Claude Code checks that during the attempt, and Draoi checks the total between attempts.
+- With `budget_usd`, each attempt is told what is left of it. Claude Code checks that during the attempt. Between attempts Draoi checks the total of the costs that were reported. See [Limits](#limits) for what that misses.
 
 ## Files
 
@@ -222,7 +222,9 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 
 **Cost and logs**
 
-- `budget_usd` works only if the agent reports its cost, and one attempt can go past it. The scripted agent reports none. Claude Code reports it at the end, so an attempt that is stopped before that, by a time limit or by you, adds nothing to the total. Claude Code keeps its own record of each session under `~/.claude`.
+- `budget_usd` works only if the agent reports its cost, and one attempt can go past it. The scripted agent reports none. Claude Code reports it at the end, so an attempt that is stopped before that, by a time limit or by you, adds nothing to the total. The report and `status` then say "at least", or "not reported" if no attempt reported a cost.
+- The cost comes from the agent's log. A process that the agent started and that writes there after Claude Code's last line can forge it.
+- Claude Code keeps its own record of each session under `~/.claude`.
 - If Draoi is killed during an attempt, the time in that attempt is not counted.
 - Logs may contain secrets. They stay in `.draoi/`, where Draoi tells git to ignore them.
 

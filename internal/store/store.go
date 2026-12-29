@@ -48,6 +48,9 @@ type TaskState struct {
 	Settings string `json:"settings"`
 	Baseline bool   `json:"baseline"` // the process waited on is the baseline's, not an attempt's
 	Unpriced bool   `json:"unpriced"` // an agent finished since approval without reporting a cost
+	// An agent that started since approval ended, or was left, without reporting a
+	// cost. A state saved before this field was added does not have it.
+	Uncosted bool `json:"uncosted,omitempty"`
 	// A process of an earlier run that could not be stopped.
 	LeftPID      int    `json:"left_pid"`
 	LeftPIDStart string `json:"left_pid_start"`

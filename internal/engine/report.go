@@ -108,10 +108,8 @@ func (r *run) report(outcome Outcome, failed error) error {
 		fmt.Fprintf(&b, "\n## Last failure\n%s", block([]byte(r.st.LastFailure)))
 	}
 
-	cost := "not reported by this agent"
-	if r.st.CostKnown {
-		cost = fmt.Sprintf("$%.4f", r.st.CostUSD)
-	}
+	cost, partly := cost(r.st)
+	cost += partly
 	if r.g.BudgetUSD > 0 && r.st.Unpriced {
 		cost += "\nBudget: budget_usd is set" + unenforced
 	}
@@ -119,6 +117,18 @@ func (r *run) report(outcome Outcome, failed error) error {
 		time.Duration(r.elapsed()*float64(time.Second)).Round(time.Second), cost)
 
 	return replace(r.s.ReportPath(), b.String())
+}
+
+// cost is what is known to have been spent since approval, and a note if that may
+// not be all of it.
+func cost(st store.TaskState) (amount, note string) {
+	switch {
+	case !st.CostKnown:
+		return "not reported", ""
+	case st.Uncosted:
+		return fmt.Sprintf("at least $%.4f", st.CostUSD), "; not every attempt has reported its cost"
+	}
+	return fmt.Sprintf("$%.4f", st.CostUSD), ""
 }
 
 // retry is what to do about a blocked goal.
@@ -169,10 +179,11 @@ func replace(path, content string) error {
 }
 
 // create opens a new file at path, in place of anything already there, never
-// writing through a link.
+// writing through a link. What an agent adds to it by its path is not written over,
+// and does not end up after what is written later.
 func create(path string) (*os.File, error) {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
-	return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
+	return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR|os.O_APPEND, 0o644)
 }

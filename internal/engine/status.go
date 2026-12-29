@@ -37,10 +37,7 @@ func Status(root, goalID string, out io.Writer) error {
 	fmt.Fprintf(out, "Attempts: %d of %d failed since approval (last attempt number %d)\n", st.Counted, g.Attempts, st.Attempt)
 	fmt.Fprintf(out, "Time: %s of %s (goal_minutes) spent running since approval\n",
 		time.Duration(st.ElapsedSec*float64(time.Second)).Round(time.Second), goalLimit(g))
-	cost := "not reported"
-	if st.CostKnown {
-		cost = fmt.Sprintf("$%.4f", st.CostUSD)
-	}
+	cost, partly := cost(st)
 	if g.BudgetUSD > 0 {
 		cost += fmt.Sprintf(" of $%.2f (budget_usd)", g.BudgetUSD)
 		if st.Unpriced {
@@ -49,7 +46,7 @@ func Status(root, goalID string, out io.Writer) error {
 	} else {
 		cost += " (no budget_usd limit)"
 	}
-	fmt.Fprintf(out, "Cost: %s\n", cost)
+	fmt.Fprintf(out, "Cost: %s%s\n", cost, partly)
 	if st.Reason != "" && st.Status != store.Accepted {
 		fmt.Fprintf(out, "Last failure:\n%s", block([]byte(st.Reason)))
 	}
