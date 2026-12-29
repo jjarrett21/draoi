@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,6 +38,7 @@ func Status(root, goalID string, personal contract.Personal, out io.Writer) erro
 			return err
 		}
 	}
+	settle(&r.st, r.reviews, g.Attempts) // as the next run would
 	status, next, err := r.standing()
 	if err != nil {
 		return err
@@ -61,10 +63,15 @@ func Status(root, goalID string, personal contract.Personal, out io.Writer) erro
 		fmt.Fprintf(out, "Last failure:\n%s", block([]byte(st.Reason)))
 	}
 	header := "Open findings:\n"
-	for i, rv := range r.reviews.List {
+	for _, f := range stillOpen(r.reviews) {
+		fmt.Fprintf(out, "%s  %s: %s in %s\n", header, name(f.ID), name(f.Kind), name(f.File))
+		header = ""
+	}
+	header = "Waived findings:\n"
+	for _, rv := range r.reviews.List {
 		for _, f := range rv.Findings {
-			if f.Blocking() && fate(r.reviews, i, f) == "open" {
-				fmt.Fprintf(out, "%s  %s: %s in %s\n", header, name(f.ID), name(f.Kind), name(f.File))
+			if w, waived := r.reviews.Waived[f.ID]; waived && f.Blocking() {
+				fmt.Fprintf(out, "%s  %s: %s in %s\n    the reason a person gave: %s\n", header, name(f.ID), name(f.Kind), name(f.File), strconv.Quote(w.Reason))
 				header = ""
 			}
 		}
@@ -141,6 +148,9 @@ func (r *run) standing() (status, next string, err error) {
 		if r.st.Status == store.Verifying && !r.g.ReviewOff && limit != "" && r.waits() {
 			return fmt.Sprintf("attempt %d waits for its review, out of budget: %s is reached", r.st.Attempt, limit), r.raise(limit, true), nil
 		}
+		if r.st.PID == 0 && !r.st.Baseline && cleared(r.reviews, r.st.Attempt) != "" {
+			return fmt.Sprintf("attempt %d has no open finding any more, and is to be judged again", r.st.Attempt), run, nil
+		}
 		return "possibly interrupted during " + during, run, nil
 	case store.Blocked:
 		return "blocked", r.retry(), nil
@@ -181,14 +191,15 @@ func (r *run) standing() (status, next string, err error) {
 	return "pending", run, nil
 }
 
-// waits reports whether the saved evidence shows the last attempt passing its check.
+// waits reports whether the saved evidence shows the last attempt passing its check,
+// and no saved review counts.
 func (r *run) waits() bool {
 	commit, err := r.repo.Resolve(r.attemptRef(r.st.Attempt))
 	if err != nil {
 		return false
 	}
 	ev, err := r.s.LoadEvidence(r.task.ID, r.st.Attempt)
-	return err == nil && ev.Kind == "task" && ev.Proves(commit, r.approval.Hash)
+	return err == nil && ev.Kind == "task" && ev.Proves(commit, r.approval.Hash) && !r.counts(commit)
 }
 
 // raise is what to do once a limit is reached. waiting is whether the last attempt

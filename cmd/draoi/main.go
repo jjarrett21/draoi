@@ -46,7 +46,7 @@ func code(ctx context.Context, err error) int {
 	// Before approval: approving again does not fix the environment.
 	case errors.Is(err, gate.ErrEnvironment):
 		return 3
-	case errors.Is(err, engine.ErrNeedsApproval), errors.Is(err, store.ErrNotApproved):
+	case errors.Is(err, engine.ErrNeedsApproval), errors.Is(err, store.ErrNotApproved), errors.Is(err, engine.ErrNotWaivable):
 		return 2
 	}
 	return 3
@@ -54,8 +54,13 @@ func code(ctx context.Context, err error) int {
 
 func run(args []string) int {
 	commands := map[string]func(context.Context, string) error{"approve": approve, "run": loop, "status": status, "verify": verify}
+	if len(args) == 3 && args[0] == "waive" {
+		finding := args[2]
+		commands["waive"] = func(ctx context.Context, goalID string) error { return waive(ctx, goalID, finding) }
+		args = args[:2]
+	}
 	if len(args) != 2 || commands[args[0]] == nil {
-		fmt.Fprintln(os.Stderr, "usage: draoi approve|run|status|verify <goal>")
+		fmt.Fprintln(os.Stderr, "usage: draoi approve|run|status|verify <goal>\n       draoi waive <goal> <finding>")
 		return 2
 	}
 	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
@@ -72,10 +77,28 @@ func run(args []string) int {
 	return code(ctx, err)
 }
 
-func approve(ctx context.Context, goalID string) error {
-	// Only a person may approve: anything that can pipe in "y" is refused.
+// person refuses command where anything could pipe in the answer.
+func person(command string) error {
 	if info, err := os.Stdin.Stat(); err != nil || info.Mode()&os.ModeCharDevice == 0 {
-		return exit{2, errors.New("approve needs a terminal on standard input, so that a person answers")}
+		return exit{2, fmt.Errorf("%s needs a terminal on standard input, so that a person answers", command)}
+	}
+	return nil
+}
+
+func waive(ctx context.Context, goalID, findingID string) error {
+	if err := person("waive"); err != nil {
+		return err
+	}
+	repo, err := gitx.Find(".")
+	if err != nil {
+		return err
+	}
+	return engine.Waive(ctx, repo.Root, goalID, findingID, os.Stdin, os.Stdout)
+}
+
+func approve(ctx context.Context, goalID string) error {
+	if err := person("approve"); err != nil {
+		return err
 	}
 	repo, err := gitx.Find(".")
 	if err != nil {

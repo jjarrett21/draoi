@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"path/filepath"
@@ -67,8 +68,17 @@ func (s *Store) LoadReviews(task string) (Reviews, error) {
 			err = errors.Join(plain(path, savedHash, rv.Commit), plain(path, savedName, rv.By), plain(path, findingID, ids...))
 		}
 	}
+	if err == nil {
+		for id := range r.Waived {
+			err = errors.Join(err, plain(path, findingID, id))
+		}
+	}
 	if err != nil {
 		r = Reviews{} // a report is written after the error, too
+		var access *fs.PathError
+		if !errors.As(err, &access) {
+			err = fmt.Errorf("%w: deleting it also drops the reviews and waivers", err)
+		}
 	}
 	return r, err
 }

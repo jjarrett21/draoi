@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/jjarrett21/draoi/internal/gate"
@@ -61,14 +62,17 @@ func pick(found []store.Finding, ids []string) []store.Finding {
 }
 
 // settled is the index of the review that lets commit be accepted, or -1. The caller
-// looks at the contract it was made under.
+// looks at the contract it was made under. An entry that says only what kept the commit
+// from a review means nothing once all of that is waived.
 func settled(rs store.Reviews, commit string) int {
 	for i := len(rs.List) - 1; i >= 0; i-- {
 		if rv := rs.List[i]; rv.Commit == commit {
-			if rv.Done && len(rv.Still) == 0 && len(standing(rs, rv)) == 0 {
+			if len(standing(rs, rv)) > 0 || slices.ContainsFunc(rv.Still, func(id string) bool { _, ok := rs.Waived[id]; return !ok }) {
+				break
+			}
+			if rv.Done {
 				return i
 			}
-			break
 		}
 	}
 	return -1
@@ -79,8 +83,12 @@ func fate(rs store.Reviews, i int, f store.Finding) string {
 	if _, waived := rs.Waived[f.ID]; waived {
 		return "waived"
 	}
+	became := "open"
 	for _, later := range rs.List[i+1:] {
 		if !later.Done {
+			if slices.Contains(later.Still, f.ID) {
+				became = "open" // its script fails again
+			}
 			continue
 		}
 		for _, again := range later.Findings {
@@ -88,9 +96,22 @@ func fate(rs store.Reviews, i int, f store.Finding) string {
 				return "found again as " + name(again.ID)
 			}
 		}
-		return "fixed"
+		became = "fixed"
 	}
-	return "open"
+	return became
+}
+
+// stillOpen is every blocking finding that nothing has settled yet.
+func stillOpen(rs store.Reviews) []store.Finding {
+	var found []store.Finding
+	for i, rv := range rs.List {
+		for _, f := range rv.Findings {
+			if f.Blocking() && fate(rs, i, f) == "open" {
+				found = append(found, f)
+			}
+		}
+	}
+	return found
 }
 
 // lets reports whether commit may be on the goal branch as far as reviews go.
@@ -100,6 +121,27 @@ func (r *run) lets(commit string) bool {
 	}
 	i := settled(r.reviews, commit)
 	return i >= 0 && r.reviews.List[i].ContractHash == r.approval.Hash
+}
+
+// counts reports whether a person's waivers have made a saved review of commit one that
+// lets it be accepted.
+func (r *run) counts(commit string) bool {
+	return r.lets(commit) && slices.ContainsFunc(r.reviews.List[settled(r.reviews, commit)].Findings, store.Finding.Blocking)
+}
+
+// disbelieve takes the contract off every saved review but those of work that the goal
+// branch holds, so that none lets work be accepted: a killed run did not write them back
+// from memory. Saved at once, as only this run knows of the kill. Findings still block.
+func (r *run) disbelieve() error {
+	if r.g.ReviewOff {
+		return nil
+	}
+	for i := range r.reviews.List {
+		if rv := &r.reviews.List[i]; rv.Commit != r.tip {
+			rv.ContractHash = ""
+		}
+	}
+	return r.s.SaveReviews(r.task.ID, r.reviews)
 }
 
 func (r *run) noReview() string {
@@ -160,11 +202,7 @@ func (r *run) refused(n int, commit, tree string) (verdict, bool, error) {
 		if r.tip == commit {
 			return v, true, nil
 		}
-		var ids []string
-		for _, f := range found {
-			ids = append(ids, f.ID)
-		}
-		return v, true, r.record(store.Review{Attempt: n, Commit: commit, ContractHash: r.approval.Hash, Takeover: r.st.Takeover, Still: ids})
+		return v, true, r.record(store.Review{Attempt: n, Commit: commit, ContractHash: r.approval.Hash, Takeover: r.st.Takeover, Still: idsOf(found)})
 	}
 	return verdict{}, false, nil
 }
@@ -375,10 +413,16 @@ func (r *run) reportReviews(b *strings.Builder) {
 				fmt.Fprintf(b, ", %s", fate(r.reviews, i, f))
 			}
 			fmt.Fprintf(b, "\n  file: %s\n%s", name(f.File), block([]byte(f.Situation)))
+			w, waived := r.reviews.Waived[f.ID]
+			if waived && f.Blocking() {
+				fmt.Fprintf(b, "  the reason a person gave: %s\n", strconv.Quote(w.Reason))
+			}
 			switch {
 			case !f.Blocking():
 			case f.Script == "":
 				b.WriteString("  It came without a script.\n")
+			case waived:
+				fmt.Fprintf(b, "  Its script, which Draoi does not use any more:\n%s", block([]byte(f.Script)))
 			case f.Shown:
 				fmt.Fprintf(b, "  Its script showed the problem. You can keep it as a test:\n%s", block([]byte(f.Script)))
 			default:

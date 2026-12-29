@@ -247,6 +247,11 @@ func (r *run) keepRefs() {
 	}
 }
 
+// unreadable is the error for the saved work of attempt n that git could not give.
+func (r *run) unreadable(n int, err error) error {
+	return fmt.Errorf("%w: %s, the work of attempt %d, cannot be read: %w: run \"draoi run %s\" again; if this stays, \"draoi approve %s\" starts again from the approved work", gate.ErrEnvironment, r.attemptRef(n), n, err, r.g.ID, r.g.ID)
+}
+
 // remember reads, before anything runs, the commits of the at most two attempts that
 // this run can go on from, and the tree of each commit that a review refused.
 func (r *run) remember() error {
@@ -266,13 +271,17 @@ func (r *run) remember() error {
 		commit, err := r.repo.CommitAt(r.attemptRef(n))
 		if errors.Is(err, gitx.ErrNoRef) {
 			ev, everr := r.s.LoadEvidence(r.task.ID, n)
-			if i > 0 || !resumed || everr != nil || ev.Kind != "task" || !ev.Proves(ev.Commit, r.approval.Hash) {
+			was, said, how := ev.Commit, "the saved evidence", "passed its check"
+			if everr != nil || ev.Kind != "task" || !ev.Proves(ev.Commit, r.approval.Hash) {
+				was, said, how = cleared(r.reviews, n), "review.json", "is to be judged again"
+			}
+			if i > 0 || !resumed || was == "" {
 				continue
 			}
-			// An agent can write the evidence: nothing of it is printed but a commit that git knows.
-			err = fmt.Errorf("it is gone, but the saved evidence says that attempt %d passed its check", n)
-			if at, rerr := r.repo.Resolve(ev.Commit); rerr == nil && at == ev.Commit {
-				err = fmt.Errorf("it is gone, but attempt %d passed its check with commit %s, and \"git update-ref %s %s\" puts it back", n, at, r.attemptRef(n), at)
+			// An agent can write both files: nothing of them is printed but a commit that git knows.
+			err = fmt.Errorf("it is gone, but %s says that attempt %d %s", said, n, how)
+			if at, rerr := r.repo.Resolve(was); rerr == nil && at == was {
+				err = fmt.Errorf("it is gone, but attempt %d %s with commit %s, and \"git update-ref %s %s\" puts it back", n, how, at, r.attemptRef(n), at)
 			}
 		}
 		if gitx.Interrupted(err) {
@@ -282,15 +291,18 @@ func (r *run) remember() error {
 			return fmt.Errorf("%w: %s, the work of attempt %d, cannot be read: %w; then run \"draoi run %s\" again", gate.ErrEnvironment, r.attemptRef(n), n, err, r.g.ID)
 		}
 		if err != nil {
-			return fmt.Errorf("%w: %s, the work of attempt %d, cannot be read: %w: run \"draoi run %s\" again; if this stays, \"draoi approve %s\" starts again from the approved work", gate.ErrEnvironment, r.attemptRef(n), n, err, r.g.ID, r.g.ID)
+			return r.unreadable(n, err)
 		}
 		r.commits[n] = commit
 	}
 	for _, rv := range r.reviews.List {
 		if rv.Done && len(standing(r.reviews, rv)) > 0 {
 			tree, err := r.repo.Tree(rv.Commit)
+			if gitx.Interrupted(err) {
+				return err
+			}
 			if err != nil {
-				return needsApproval{fmt.Errorf("the reviewed commit of attempt %d cannot be read: %w: run \"draoi approve %s\"", rv.Attempt, err, r.g.ID)}
+				return r.unreadable(rv.Attempt, err)
 			}
 			r.trees[rv.Commit] = tree
 		}
@@ -378,6 +390,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 			return "", err
 		}
 	}
+	settle(&r.st, r.reviews, r.g.Attempts)
 	fmt.Fprint(r.out, unset(r.cfg, used...))
 	again := fmt.Sprintf("run \"draoi approve %s\"", r.g.ID)
 	if r.tip, err = r.repo.Resolve(r.ref); err != nil {
@@ -386,6 +399,11 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	// Before anything is saved: if this stops the run, the next one finds all as it was.
 	if err := r.remember(); err != nil {
 		return "", err
+	}
+	if unfinished {
+		if err := r.disbelieve(); err != nil {
+			return "", err
+		}
 	}
 	if r.settings, err = r.repo.SettingsFingerprint(); err != nil {
 		return "", err
@@ -656,8 +674,9 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		}
 		return "", err
 	}
-	// Once one of its own attempts has failed, that is the last failure.
-	fresh := r.st.Takeover && r.st.Counted == 0
+	// Once one of its own attempts has failed, that is the last failure. One whose failure
+	// was waived still leaves the work that the next starts from.
+	fresh := r.st.Takeover && r.st.Counted == 0 && r.st.LastCounted == 0
 	text := work{dogma: r.dogma, task: r.task, failure: r.st.LastFailure, findings: r.findings(fresh), takeover: fresh}.prompt()
 	if err := replace(filepath.Join(files, "prompt.md"), text); err != nil {
 		return "", err
@@ -858,6 +877,10 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 		return v, err
 	}
 	v.log.Close()
+	if r.counts(commit) {
+		// Again, as a check can have written over it, and before the branch moves.
+		return verdict{}, r.s.SaveReviews(r.task.ID, r.reviews)
+	}
 	rv, err := r.review(ctx, n, commit)
 	if err != nil {
 		return verdict{}, err
@@ -999,9 +1022,15 @@ func (r *run) finish(ctx context.Context) (Outcome, error) {
 	return Accepted, nil
 }
 
-// worker is the agent that has the task now.
+// early reports whether the last attempt is still the builder's although the takeover
+// agent has the task: work that was refused, and is judged again after a waiver.
+func (r *run) early() bool {
+	return r.st.Takeover && slices.ContainsFunc(r.reviews.List, func(rv store.Review) bool { return rv.Attempt == r.st.Attempt && !rv.Takeover })
+}
+
+// worker is the agent that made the last attempt.
 func (r *run) worker() contract.Agent {
-	if r.st.Takeover {
+	if r.st.Takeover && !r.early() {
 		return r.agents.Takeover
 	}
 	return r.agents.Build
@@ -1054,8 +1083,10 @@ func (r *run) fail(v verdict, tree string, timedOut bool) (Outcome, error) {
 		r.st.LastCounted = 0
 	}
 	fmt.Fprintf(r.out, "Attempt %d failed\n", r.st.Attempt)
-	stuck := ""
+	stuck, early := "", r.early()
 	switch {
+	case early:
+		stuck = "the work that a waiver brought back does not pass"
 	case same:
 		stuck = "two attempts in a row got nowhere"
 	case r.st.Counted >= r.g.Attempts:
@@ -1064,7 +1095,7 @@ func (r *run) fail(v verdict, tree string, timedOut bool) (Outcome, error) {
 		return "", r.save()
 	}
 	first, second := name(r.agents.Build.Name), name(r.agents.Takeover.Name)
-	if r.st.Takeover {
+	if r.st.Takeover && !early {
 		r.st.Status = store.Blocked
 		r.st.Reason = fmt.Sprintf("%s got stuck, and so did %s after a fresh start: %s: %s", first, second, stuck, reason)
 		r.why = r.st.Reason

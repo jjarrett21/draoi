@@ -31,7 +31,7 @@ import (
 )
 
 // ErrDeclined means the person did not say yes.
-var ErrDeclined = errors.New("not approved")
+var ErrDeclined = errors.New("declined: nothing was changed")
 
 // open returns what is saved about a goal in repo.
 func open(repo gitx.Repo, goalID string) (*store.Store, error) {
@@ -740,31 +740,40 @@ func kind(a contract.Agent) string {
 	return a.Use
 }
 
-// ask writes shown and the question, and returns nil only for y or yes. It does
-// not wait for input once ctx ends.
+// ask writes shown and the question, and returns nil only for y or yes.
 func ask(ctx context.Context, in io.Reader, out io.Writer, shown []byte) error {
-	// In one write, so that no answer counts if any of it was not shown.
-	if _, err := out.Write(append(shown, "\nApprove and run these commands? [y/N] "...)); err != nil {
-		return fmt.Errorf("show what would be approved: %w", err)
+	line, err := answer(ctx, in, out, append(shown, "\nApprove and run these commands? [y/N] "...))
+	if err == nil && !strings.EqualFold(line, "y") && !strings.EqualFold(line, "yes") {
+		err = ErrDeclined
 	}
-	answer := make(chan bool, 1)
+	return err
+}
+
+// answer writes shown, which ends in a question, and returns the line that answers it.
+// It does not wait for input once ctx ends.
+func answer(ctx context.Context, in io.Reader, out io.Writer, shown []byte) (string, error) {
+	// In one write, so that no answer counts if any of it was not shown.
+	if _, err := out.Write(shown); err != nil {
+		return "", fmt.Errorf("show what the question is about: %w", err)
+	}
+	var line string
+	read := make(chan error, 1)
 	go func() {
-		line, err := bufio.NewReader(in).ReadString('\n')
-		line = strings.TrimSpace(line)
-		// An answer cut off by end of input is not a yes.
-		answer <- err == nil && (strings.EqualFold(line, "y") || strings.EqualFold(line, "yes"))
+		text, err := bufio.NewReader(in).ReadString('\n')
+		line = strings.TrimSpace(text)
+		read <- err
 	}()
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
-	case yes := <-answer:
-		if err := ctx.Err(); err != nil {
-			return err
+		return "", ctx.Err()
+	case err := <-read:
+		if cerr := ctx.Err(); cerr != nil {
+			return "", cerr
 		}
-		if !yes {
-			return ErrDeclined
+		if err != nil { // an answer cut off by end of input is none
+			return "", ErrDeclined
 		}
-		return nil
+		return line, nil
 	}
 }
 

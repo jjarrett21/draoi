@@ -102,6 +102,9 @@ func TestRefusals(t *testing.T) {
 		{[]string{"status", "g"}, 3, "not in a git"},
 		{[]string{"verify", "g"}, 3, "not in a git"},
 		{nil, 2, "usage"},
+		{[]string{"waive", "g"}, 2, "draoi waive <goal> <finding>"},
+		{[]string{"waive", "g", "1-1", "x"}, 2, "usage"},
+		{[]string{"run", "g", "1-1"}, 2, "usage"},
 	} {
 		cmd := exec.Command(bin, c.args...)
 		cmd.Dir = dir
@@ -881,4 +884,79 @@ func TestRun_PersonalConfigAppears(t *testing.T) {
 	if code := cmd.ProcessState.ExitCode(); code != 0 || !strings.Contains(string(out), "warning: your personal config, "+path+", changed") {
 		t.Errorf("exit %d:\n%s", code, out)
 	}
+}
+
+// refusedRepo has an attempt that finding 1-1 keeps out, and goal "g" blocked.
+func refusedRepo(t *testing.T) string {
+	t.Helper()
+	root := approvedRepo(t, good)
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agents": {"a": {"use": "fake", "fake_script": ["`+good+`", "`+good+` && echo 2 > src/done"]}, `+
+		`"rev": {"use": "fake", "fake_script": ["echo '{\"findings\": [{\"severity\": \"blocking\", \"kind\": \"crash\", \"file\": \"src/done\", \"situation\": \"it is empty\"}]}' > .draoi-review/findings.json"]}}, `+
+		`"roles": {"build": "a", "review": "rev"}}`)
+	write(t, filepath.Join(root, ".draoi/goals/g/GOAL.md"), "---\ncheck: true\nattempts: 1\n---\nThe goal.\n")
+	approveNow(t, root)
+	wantExit(t, root, 1, run1, "blocked")
+	return root
+}
+
+func TestWaive_NeedsATerminal(t *testing.T) {
+	t.Parallel()
+	root := refusedRepo(t)
+	cmd := exec.Command(bin, "waive", "g", "2-1")
+	cmd.Dir, cmd.Stdin = root, strings.NewReader("no\n")
+	out, _ := cmd.CombinedOutput()
+	if cmd.ProcessState.ExitCode() != 2 || !strings.Contains(string(out), "waive needs a terminal") {
+		t.Errorf("%s:\n%s", cmd.ProcessState, out)
+	}
+	for _, c := range []struct {
+		id, typed string
+		code      int
+		want      string
+	}{
+		{"9-9", "", 2, "open findings: 2-1"},
+		{"2-1", "\n", 1, "declined"},
+		{"2-1", "\x03", 130, ""},
+		{"2-1", "it may be empty\n", 0, `"it may be empty"`},
+		{"2-1", "", 2, "already waived"},
+	} {
+		master, tty := terminal(t)
+		go io.Copy(io.Discard, master) // the echo, which a process waits on when it ends
+		if c.typed != "\x03" {
+			if _, err := master.WriteString(c.typed); err != nil {
+				t.Fatal(err)
+			}
+		}
+		printed := filepath.Join(t.TempDir(), "out")
+		file, err := os.Create(printed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(bin, "waive", "g", c.id)
+		cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = root, tty, file, file
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if c.typed == "\x03" {
+			for began := time.Now(); !strings.Contains(string(readFile(t, printed)), "Why is") && time.Since(began) < 20*time.Second; {
+				time.Sleep(10 * time.Millisecond)
+			}
+			cmd.Process.Signal(syscall.SIGINT)
+		}
+		cmd.Wait()
+		file.Close()
+		if out := string(readFile(t, printed)); cmd.ProcessState.ExitCode() != c.code || !strings.Contains(out, c.want) {
+			t.Errorf("%s %q: %s, want exit %d saying %q:\n%s", c.id, c.typed, cmd.ProcessState, c.code, c.want, out)
+		}
+	}
+	wantExit(t, root, 0, run1, "Outcome: accepted")
+}
+
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

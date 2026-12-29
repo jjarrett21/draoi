@@ -62,6 +62,8 @@ type TaskState struct {
 	Takeover bool `json:"takeover"`
 	// The last failed attempt's blocking findings, one "kind\x00file" a line.
 	LastFindings string `json:"last_findings"`
+	// The ids of the waived findings that this state takes into account.
+	Waived string `json:"waived"`
 }
 
 type Approval struct {
@@ -227,8 +229,8 @@ func (s *Store) goalEvidenceFile() string { return filepath.Join(s.dir, "evidenc
 func (s *Store) LoadTask(task string) (TaskState, error) {
 	path := s.stateFile(task)
 	// The first three were kept here before there was a Record, and an older
-	// version saved neither of the others.
-	st, err := load[TaskState](path, "tip", "head", "head_branch", "takeover", "last_findings")
+	// version saved none of the others.
+	st, err := load[TaskState](path, "tip", "head", "head_branch", "takeover", "last_findings", "waived")
 	if errors.Is(err, fs.ErrNotExist) {
 		return TaskState{Status: Pending}, nil
 	}

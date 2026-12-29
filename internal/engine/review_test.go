@@ -474,7 +474,7 @@ func TestReview_AgainNeverReusesAnID(t *testing.T) {
 	if got := ids(reviews(t, root)); got != "1-1" {
 		t.Fatalf("ids %q", got)
 	}
-	setState(t, root, func(st *store.TaskState) { *st = store.TaskState{Status: store.Verifying, Attempt: 1} })
+	killedInReview(t, root, 1)
 	rs := reviews(t, root)
 	rs.Waived["1-1"] = store.Waiver{Reason: "no"}
 	saveReviews(t, root, rs)
@@ -502,12 +502,13 @@ func TestReview_SameFindingTwiceTakesOver(t *testing.T) {
 	wantAll(t, read(t, attemptFile(root, 3, "prompt.md")), "- 1-1, ", "- 2-1, ", "it is empty", "it is still wrong", "\n## Fresh start\n")
 	r := report(t, root)
 	wantAll(t, r, "Outcome: blocked\nNext: read the findings in REPORT.md, change the task", `run "draoi approve g"`)
-	lacks(t, r, "waive", "change the task or the checks")
+	wantAll(t, r, `; or, if a finding is wrong, run "draoi waive g 4-1"`)
+	lacks(t, r, "change the task or the checks")
 	wantAll(t, r, "- finding 1-1: blocking, wrong-result, found again as 2-1\n", "- finding 2-1: blocking, wrong-result, found again as 3-1\n", "- finding 4-1: blocking, wrong-result, open\n")
 	s := status(t, root)
 	t.Log(r)
 	wantAll(t, s, "Open findings:\n  4-1: wrong-result in src/done\n", "change the task")
-	lacks(t, s, "waive", "3-1")
+	lacks(t, s, "3-1")
 	notTaken(t, root, base)
 
 	// A new approval starts with no findings.

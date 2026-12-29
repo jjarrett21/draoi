@@ -109,7 +109,8 @@ func stopRecorded(repo gitx.Repo, goalID string, out io.Writer) error {
 	return nil
 }
 
-// resume deals with a task whose run was killed during an attempt. Saved files
+// resume deals with a task whose run was killed during an attempt, or whose last
+// attempt a person's waivers have cleared of what kept it out. Saved files
 // only suggest that the attempt may be finished: its commit goes through every
 // gate again, and if one refuses it, it is a failed attempt. Neither an outcome
 // nor an error means that another attempt is due.
@@ -129,7 +130,9 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 	goal, goalErr := r.s.LoadGoalEvidence()
 	ours := moved && proved && r.st.Status == store.Verifying &&
 		goalErr == nil && goal.Kind == "goal" && goal.Proves(commit, r.approval.Hash)
-	if moved || proved {
+	// Work that was refused before its check ran has no evidence.
+	again := commit != "" && commit == cleared(r.reviews, n)
+	if moved || proved || again {
 		// approve can drop an attempt only while the branch does not hold it.
 		r.judging = !moved
 		if !moved && !r.g.ReviewOff {

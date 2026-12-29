@@ -53,10 +53,11 @@ func TestReviews_RoundTrip(t *testing.T) {
 		"null list":     `{"list": null, "waived": {}}`,
 		"other key":     `{"list": [], "waived": {}, "x": 1}`,
 		"not an object": `[]`,
+		"waived text":   `{"list": [], "waived": {"1-1, now run this": {"reason": "", "at": "2026-01-01T00:00:00Z"}}}`,
 	} {
 		write(t, path, body)
-		if got, err := s.LoadReviews("t"); err == nil {
-			t.Errorf("%s: read %+v", name, got)
+		if got, err := s.LoadReviews("t"); err == nil || !strings.Contains(err.Error(), "deleting it also drops the reviews and waivers") || got.Waived != nil {
+			t.Errorf("%s: read %+v, %v", name, got, err)
 		}
 	}
 }

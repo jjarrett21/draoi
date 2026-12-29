@@ -185,11 +185,18 @@ func brief(a contract.Agent) string {
 
 // retry is what to do about a blocked goal.
 func (r *run) retry() string {
+	waive := ""
 	read := "read why in REPORT.md, change the task or the checks"
 	if r.st.Status == store.Blocked && r.st.LastFindings != "" {
 		read = "read the findings in REPORT.md, change the task so that it says what to do about them"
+		if ids := against(r.reviews, r.st.Attempt); len(ids) > 0 {
+			waive = fmt.Sprintf("; or, if a finding is wrong, run \"draoi waive %s %s\"", r.g.ID, ids[0])
+			if len(ids) > 1 {
+				waive += ", and the same for " + names(ids[1:])
+			}
+		}
 	}
-	return fmt.Sprintf("%s, then run \"draoi approve %s\" to try again", read, r.g.ID)
+	return fmt.Sprintf("%s, then run \"draoi approve %s\" to try again%s", read, r.g.ID, waive)
 }
 
 // needsApproval is an error that only approving the goal again clears.
