@@ -269,10 +269,10 @@ func (r *run) remember() error {
 			if i > 0 || !resumed || everr != nil || ev.Kind != "task" || !ev.Proves(ev.Commit, r.approval.Hash) {
 				continue
 			}
-			err = fmt.Errorf("it is gone, but attempt %d passed its check with commit %s", n, name(ev.Commit))
-			// Only a hash that git knows as a commit is fit for a command to copy.
+			// An agent can write the evidence: nothing of it is printed but a commit that git knows.
+			err = fmt.Errorf("it is gone, but the saved evidence says that attempt %d passed its check", n)
 			if at, rerr := r.repo.Resolve(ev.Commit); rerr == nil && at == ev.Commit {
-				err = fmt.Errorf("%w, and \"git update-ref %s %s\" puts it back", err, r.attemptRef(n), at)
+				err = fmt.Errorf("it is gone, but attempt %d passed its check with commit %s, and \"git update-ref %s %s\" puts it back", n, at, r.attemptRef(n), at)
 			}
 		}
 		if gitx.Interrupted(err) {

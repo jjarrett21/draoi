@@ -13,6 +13,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -271,7 +272,25 @@ func (s *Store) LoadApproval() (Approval, error) {
 	if errors.Is(err, fs.ErrNotExist) {
 		return Approval{}, ErrNotApproved
 	}
-	return a, err
+	return a, errors.Join(err, plain(s.approvalFile(), savedHash, a.BaseCommit))
+}
+
+var (
+	savedHash = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})?$`)
+	savedName = regexp.MustCompile(`^([a-z0-9-]*|the person who approved)$`) // an agent of the config
+	savedRef  = regexp.MustCompile(`^\S*$`)                                  // as in every ref of git
+)
+
+// plain refuses a file in which a field that Draoi saves as a hash, an id or a name
+// holds anything else. An agent can write the file, and Draoi prints such a field in its
+// own words, where free text would read as Draoi's advice. Nothing of it is repeated.
+func plain(path string, form *regexp.Regexp, fields ...string) error {
+	for _, field := range fields {
+		if !form.MatchString(field) {
+			return fmt.Errorf("%s: it holds text where Draoi saves a hash, an id or a name: delete this file and approve the goal again, which starts it over", path)
+		}
+	}
+	return nil
 }
 
 func (s *Store) SaveApproval(a Approval) error {
@@ -369,14 +388,25 @@ func (s *Store) VoidApproval() error {
 }
 
 func (s *Store) LoadEvidence(task string, n int) (Evidence, error) {
-	return load[Evidence](s.evidenceFile(task, n))
+	return loadEvidence(s.evidenceFile(task, n))
+}
+
+func loadEvidence(path string) (Evidence, error) {
+	e, err := load[Evidence](path)
+	if err == nil {
+		err = plain(path, savedHash, e.Commit)
+	}
+	if err != nil {
+		e = Evidence{}
+	}
+	return e, err
 }
 
 func (s *Store) SaveEvidence(task string, n int, e Evidence) error {
 	return s.saveEvidence(s.evidenceFile(task, n), e)
 }
 
-func (s *Store) LoadGoalEvidence() (Evidence, error) { return load[Evidence](s.goalEvidenceFile()) }
+func (s *Store) LoadGoalEvidence() (Evidence, error) { return loadEvidence(s.goalEvidenceFile()) }
 
 func (s *Store) SaveGoalEvidence(e Evidence) error {
 	return s.saveEvidence(s.goalEvidenceFile(), e)

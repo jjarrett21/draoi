@@ -34,14 +34,14 @@ func TestRecord_RoundTrip(t *testing.T) {
 	if r, err := s.LoadRecord(); err != nil || r.Tip != "" || len(r.Heads) != 0 {
 		t.Fatalf("with no record: %+v, %v", r, err)
 	}
-	if err := s.SaveRecord(Record{Tip: "c1"}); err != nil {
+	if err := s.SaveRecord(Record{Tip: c1}); err != nil {
 		t.Fatal(err)
 	}
 	r, err := s.LoadRecord()
-	if err != nil || r.Tip != "c1" {
+	if err != nil || r.Tip != c1 {
 		t.Fatalf("without heads: %+v, %v", r, err)
 	}
-	r.Heads[root] = Head{Commit: "c2", Branch: "refs/heads/main"}
+	r.Heads[root] = Head{Commit: c2, Branch: "refs/heads/main"}
 	if err := s.SaveRecord(r); err != nil {
 		t.Fatal(err)
 	}
@@ -89,19 +89,19 @@ func TestRecord_SharedByWorktrees(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, b := opened(t, "/a", common), opened(t, "/b", link)
-	if err := a.SaveRecord(Record{Tip: "c1", Heads: map[string]Head{"/a": {Commit: "ha"}}}); err != nil {
+	if err := a.SaveRecord(Record{Tip: c1, Heads: map[string]Head{"/a": {Commit: ha}}}); err != nil {
 		t.Fatal(err)
 	}
 	r, err := b.LoadRecord()
-	if err != nil || r.Tip != "c1" || r.Heads["/b"] != (Head{}) {
+	if err != nil || r.Tip != c1 || r.Heads["/b"] != (Head{}) {
 		t.Fatalf("%+v, %v", r, err)
 	}
-	r.Heads["/b"] = Head{Commit: "hb"}
+	r.Heads["/b"] = Head{Commit: hb}
 	if err := b.SaveRecord(r); err != nil {
 		t.Fatal(err)
 	}
 	r, err = a.LoadRecord()
-	if err != nil || r.Tip != "c1" || r.Heads["/a"].Commit != "ha" || r.Heads["/b"].Commit != "hb" {
+	if err != nil || r.Tip != c1 || r.Heads["/a"].Commit != ha || r.Heads["/b"].Commit != hb {
 		t.Errorf("%+v, %v", r, err)
 	}
 	if other, err := opened(t, "/a", t.TempDir()).LoadRecord(); err != nil || other.Tip != "" {
@@ -115,7 +115,7 @@ func TestRecord_SharedByWorktrees(t *testing.T) {
 func TestRecord_WrongRepoRefused(t *testing.T) {
 	root := t.TempDir()
 	s := opened(t, root, root)
-	if err := s.SaveRecord(Record{Tip: "c1"}); err != nil {
+	if err := s.SaveRecord(Record{Tip: c1}); err != nil {
 		t.Fatal(err)
 	}
 	good := read(t, s.recordFile())
@@ -234,14 +234,14 @@ func TestRecord_PathsNotUTF8(t *testing.T) {
 	const a, b = "/a\xff", "/a\xfe"
 	s := open(t.TempDir())
 	s.repo = a
-	want := map[string]Head{PathKey(a): {Commit: "ha"}, PathKey(b): {Commit: "hb"}, PathKey("/a\ufffd"): {Commit: "hc"}}
+	want := map[string]Head{PathKey(a): {Commit: ha}, PathKey(b): {Commit: hb}, PathKey("/a\ufffd"): {Commit: hc}}
 	if len(want) != 3 {
 		t.Fatalf("keys collide: %v", want)
 	}
-	if err := s.SaveRecord(Record{Tip: "c1", Heads: want}); err != nil {
+	if err := s.SaveRecord(Record{Tip: c1, Heads: want}); err != nil {
 		t.Fatal(err)
 	}
-	if r, err := s.LoadRecord(); err != nil || r.Tip != "c1" || !reflect.DeepEqual(r.Heads, want) {
+	if r, err := s.LoadRecord(); err != nil || r.Tip != c1 || !reflect.DeepEqual(r.Heads, want) {
 		t.Errorf("%+v, %v; want heads %v", r, err, want)
 	}
 	for _, other := range []string{b, "/a\ufffd", `/a\xff`} {

@@ -2,7 +2,6 @@ package store
 
 import (
 	"errors"
-	"fmt"
 	"io/fs"
 	"maps"
 	"path/filepath"
@@ -58,12 +57,18 @@ func (s *Store) LoadReviews(task string) (Reviews, error) {
 	if errors.Is(err, fs.ErrNotExist) {
 		return Reviews{List: []Review{}, Waived: map[string]Waiver{}}, nil
 	}
+	path := s.reviewsFile(task)
 	for _, rv := range r.List {
+		ids := append([]string{}, rv.Still...)
 		for _, f := range rv.Findings {
-			if err == nil && !findingID.MatchString(f.ID) {
-				err = fmt.Errorf("%s: %.40q is not a finding's id", s.reviewsFile(task), f.ID)
-			}
+			ids = append(ids, f.ID)
 		}
+		if err == nil {
+			err = errors.Join(plain(path, savedHash, rv.Commit), plain(path, savedName, rv.By), plain(path, findingID, ids...))
+		}
+	}
+	if err != nil {
+		r = Reviews{} // a report is written after the error, too
 	}
 	return r, err
 }

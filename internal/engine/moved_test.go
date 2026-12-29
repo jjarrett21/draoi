@@ -487,7 +487,7 @@ func TestNote_PathsNotUTF8(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, b := headAt{"ha", "refs/heads/a"}, headAt{"hb", ""}
+	a, b := headAt{strings.Repeat("a", 40), "refs/heads/a"}, headAt{strings.Repeat("b", 40), ""}
 	note(rec, "/a\xff", a)
 	note(rec, "/a\xfe", b)
 	if err := s.SaveRecord(rec); err != nil {

@@ -57,6 +57,14 @@ func (s *Store) LoadRecord() (Record, error) {
 	if r.Repo != PathKey(s.repo) || r.Goal != s.goal {
 		return Record{}, fmt.Errorf("%s is the record of another repo or goal", path)
 	}
+	hashes := []string{r.Tip}
+	for _, h := range r.Heads {
+		hashes = append(hashes, h.Commit)
+		err = errors.Join(err, plain(path, savedRef, h.Branch))
+	}
+	if err := errors.Join(err, plain(path, savedHash, hashes...)); err != nil {
+		return Record{}, err
+	}
 	return r, nil
 }
 

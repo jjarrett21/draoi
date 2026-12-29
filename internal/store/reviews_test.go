@@ -24,7 +24,7 @@ func TestReviews_RoundTrip(t *testing.T) {
 
 	r := Reviews{
 		List: []Review{
-			{Attempt: 1, Commit: "c1", ContractHash: "h", By: "claude", Takeover: true, Done: true,
+			{Attempt: 1, Commit: c1, ContractHash: "h", By: "claude", Takeover: true, Done: true,
 				Findings: []Finding{{ID: "1-1", Severity: "blocking", Kind: "crash", File: "a", Situation: "s", Script: "x && y", Shown: true}},
 				Still:    []string{"0-1"}},
 			{Attempt: 2}, // no findings and nothing still failing
