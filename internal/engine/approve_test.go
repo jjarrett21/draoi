@@ -893,6 +893,31 @@ func TestApprove_RemovingTheOldApprovalFails(t *testing.T) {
 	intact(t, root, approval, head)
 }
 
+// A repo from the version before reviews gets the newer lines in the commit.
+func TestApprove_CompletesAnOldGitignore(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	old := ".draoi-tmp-*\n"
+	for _, name := range []string{"approval.json", "evidence.json", "lock", "REPORT.md", "goal.log",
+		"tasks/*/state.json", "tasks/*/baseline.log", "tasks/*/attempts/*/prompt.md",
+		"tasks/*/attempts/*/agent.log", "tasks/*/attempts/*/evidence.json", "tasks/*/attempts/*/check.log"} {
+		old += "/goals/*/" + name + "\n"
+	}
+	write(t, filepath.Join(root, ".draoi/.gitignore"), old)
+	git(t, root, "add", ".draoi/.gitignore")
+	git(t, root, "commit", "-qm", "old list")
+
+	mustApprove(t, root)
+	want := old
+	for _, name := range []string{"review.json", "attempts/*/review.md", "attempts/*/review.log",
+		"attempts/*/goal.log", "attempts/*/finding-*.log"} {
+		want += "/goals/*/tasks/*/" + name + "\n"
+	}
+	if got := git(t, root, "show", branch+":.draoi/.gitignore"); got != strings.TrimSpace(want) {
+		t.Errorf("gitignore on the branch = %q", got)
+	}
+}
+
 // The check of an approval can run an agent's code too.
 func TestApprove_ForgedApprovalIsRemoved(t *testing.T) {
 	t.Parallel()

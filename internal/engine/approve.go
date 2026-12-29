@@ -64,6 +64,10 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		return err
 	}
 	defer unlock()
+	// Before the files are read, and before anything has run.
+	if err := s.UpdateIgnore(); err != nil {
+		return err
+	}
 	// Before any git call: a checkout can run a filter that an agent wrote. The old
 	// approval stays in force until the branch moves.
 	ctx, seal := newGuard(ctx, s, goalID)

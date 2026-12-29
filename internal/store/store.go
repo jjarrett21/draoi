@@ -410,15 +410,28 @@ func load[T any](path string, loose ...string) (T, error) {
 	return v, nil
 }
 
-// ignore writes .draoi/.gitignore, or adds to it the lines it lacks: one written
-// by an older version would let newer files into a commit.
+// ignore creates .draoi/.gitignore. It reads nothing: it runs after agents and checks have.
 func (s *Store) ignore() error {
+	path := filepath.Join(s.root, ".draoi", ".gitignore")
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return writeAtomic(path, []byte(gitignore), 0o644)
+}
+
+// maxIgnore is far more than a .gitignore needs.
+const maxIgnore = 1 << 20
+
+// UpdateIgnore adds the lines that .draoi/.gitignore lacks: one written by an
+// older version would let newer files into a commit. It reads the file, so call
+// it only before anything has run.
+func (s *Store) UpdateIgnore() error {
 	path := filepath.Join(s.root, ".draoi", ".gitignore")
 	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return writeAtomic(path, []byte(gitignore), 0o644)
+		return s.ignore()
 	}
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxIgnore {
 		return err
 	}
 	old, err := safefile.ReadFile(path, syscall.O_NOFOLLOW)

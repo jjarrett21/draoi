@@ -548,11 +548,9 @@ func TestGitignore_AddsMissingLines(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := open(root)
-			unlock, err := s.Lock()
-			if err != nil {
+			if err := s.UpdateIgnore(); err != nil {
 				t.Fatal(err)
 			}
-			unlock()
 			if got := read(t, path); got != tc.want {
 				t.Errorf("gitignore = %q\nwant        %q", got, tc.want)
 			}
@@ -563,7 +561,7 @@ func TestGitignore_AddsMissingLines(t *testing.T) {
 			if err := os.Chtimes(path, past, past); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.SaveTask("t", TaskState{Status: Running}); err != nil {
+			if err := s.UpdateIgnore(); err != nil {
 				t.Fatal(err)
 			}
 			if info, err := os.Stat(path); err != nil || !info.ModTime().Equal(past) {
@@ -593,7 +591,7 @@ func TestGitignore_LeavesWhatIsNotAFile(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := open(root).SaveTask("t", TaskState{Status: Running}); err != nil {
+		if err := open(root).UpdateIgnore(); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 		if after, err := os.Lstat(path); err != nil || !os.SameFile(before, after) || after.Mode() != before.Mode() {
@@ -602,6 +600,59 @@ func TestGitignore_LeavesWhatIsNotAFile(t *testing.T) {
 		if got := read(t, target); got != "mine\n" {
 			t.Errorf("%s: target = %q", name, got)
 		}
+	}
+}
+
+// Lock and save run after agents and checks, so they read nothing back.
+func TestGitignore_SaveReadsNothing(t *testing.T) {
+	for name, mode := range map[string]os.FileMode{"old list": 0o644, "unreadable": 0} {
+		t.Run(name, func(t *testing.T) {
+			if mode == 0 && os.Geteuid() == 0 {
+				t.Skip("root reads everything")
+			}
+			root := t.TempDir()
+			path := filepath.Join(root, ".draoi/.gitignore")
+			write(t, path, oldGitignore)
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+			s := open(root)
+			unlock, err := s.Lock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock()
+			if err := s.SaveTask("t", TaskState{Status: Running}); err != nil {
+				t.Fatal(err)
+			}
+			if mode == 0 {
+				if err := s.UpdateIgnore(); err == nil {
+					t.Error("UpdateIgnore of an unreadable file: no error")
+				}
+				if err := os.Chmod(path, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := read(t, path); got != oldGitignore {
+				t.Errorf("gitignore = %q", got)
+			}
+		})
+	}
+}
+
+func TestGitignore_LeavesAHugeFile(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, ".draoi/.gitignore")
+	write(t, path, "mine\n")
+	const size = 1<<20 + 1
+	if err := os.Truncate(path, size); err != nil {
+		t.Fatal(err)
+	}
+	if err := open(root).UpdateIgnore(); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Size() != size {
+		t.Errorf("changed: %v", err)
 	}
 }
 
