@@ -165,6 +165,15 @@ func TestClaude_Errors(t *testing.T) {
 	})
 }
 
+// An agent can cut its log short, to less than was there before it.
+func TestClaude_LogCutShort(t *testing.T) {
+	r := request(t)
+	stub(t, `echo '{"type":"result","total_cost_usd":0.3}'; : > '`+r.Log.Name()+`'`)
+	if got, err := runClaude(t, context.Background(), contract.Config{}, r); !errors.Is(err, ErrUnavailable) || got != (Result{}) {
+		t.Errorf("result = %+v, %v", got, err)
+	}
+}
+
 // The person's own instruction files are named by both their paths where a link
 // is in the way, and nothing in the worktree is.
 func TestClaude_Excludes(t *testing.T) {
@@ -195,11 +204,14 @@ func TestClaude_Excludes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got map[string][]string
-	if err := json.Unmarshal(b, &got); err != nil || len(got) != 1 {
+	var got struct {
+		Patterns []string `json:"claudeMdExcludes"`
+		Env      map[string]string
+	}
+	if err := json.Unmarshal(b, &got); err != nil || len(got.Env) != 1 || got.Env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != "1" {
 		t.Fatalf("settings %s: %v", b, err)
 	}
-	patterns := got["claudeMdExcludes"]
+	patterns := got.Patterns
 	me := `/me \[x\]\*`
 	for _, want := range []string{
 		real + me + "/.claude/CLAUDE.md", real + me + "/.claude/rules/**", shared,

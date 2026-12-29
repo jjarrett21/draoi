@@ -24,6 +24,8 @@ type claude struct {
 	tools []string
 }
 
+const noMemory = "CLAUDE_CODE_DISABLE_AUTO_MEMORY"
+
 func (c claude) args(settings string, budget float64) []string {
 	args := []string{"claude", "-p", "--output-format", "stream-json", "--verbose",
 		"--setting-sources", "project", "--settings", settings, "--strict-mcp-config", "--permission-mode", "acceptEdits"}
@@ -49,11 +51,14 @@ func (c claude) Run(ctx context.Context, r Request) (Result, error) {
 	if env == nil {
 		env = proc.Env(nil)
 	}
-	settings, err := json.Marshal(map[string][]string{"claudeMdExcludes": personal(r.Dir, env)})
+	settings, err := json.Marshal(map[string]any{
+		"claudeMdExcludes": personal(r.Dir, env),
+		"env":              map[string]string{noMemory: "1"}, // the repo's own settings can set it too
+	})
 	if err != nil {
 		return Result{}, err
 	}
-	env = append(slices.Clip(env), "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1") // the last value counts
+	env = append(slices.Clip(env), noMemory+"=1") // the last value counts
 	code, err := proc.Run(ctx, proc.Cmd{Dir: r.Dir, Argv: c.args(string(settings), r.BudgetUSD), Env: env, Stdin: r.Prompt, Out: r.Log, OnStart: r.OnStart, OnEnd: r.OnEnd})
 	var res Result
 	// Up to where it is now: something that got away can still be writing to it.
@@ -61,7 +66,7 @@ func (c claude) Run(ctx context.Context, r Request) (Result, error) {
 	if statErr != nil {
 		return res, errors.Join(fmt.Errorf("%w: agent log: %w", ErrUnavailable, statErr), err)
 	}
-	last, said, readErr := lastResult(io.NewSectionReader(r.Log, before.Size(), after.Size()-before.Size()))
+	last, said, readErr := lastResult(io.NewSectionReader(r.Log, before.Size(), max(0, after.Size()-before.Size())))
 	// A negative cost would give budget back.
 	if last != nil && last.Cost != nil && *last.Cost >= 0 {
 		res = Result{CostUSD: *last.Cost, CostKnown: true}

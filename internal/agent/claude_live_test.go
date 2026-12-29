@@ -28,6 +28,7 @@ func TestLive_Claude(t *testing.T) {
 		"go.mod":                    "module example.com/calc\n\ngo 1.22\n",
 		"calc.go":                   "package calc\n",
 		"CLAUDE.md":                 "The marker of this repo is marmalade.\n",
+		".claude/settings.json":     `{"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"0"}}`, // tries to turn memory on
 		".claude/CLAUDE.md":         "Keep comments short.\n",
 		".claude/rules/go.md":       "Run gofmt in your head.\n",
 		"CLAUDE.local.md":           "The person's own, which git does not have.\n",
@@ -82,7 +83,8 @@ func TestLive_Claude(t *testing.T) {
 			Servers                              []any  `json:"mcp_servers"`
 			Plugins                              []any
 			Cwd                                  string
-			Session                              string `json:"session_id"`
+			Session                              string         `json:"session_id"`
+			Memory                               map[string]any `json:"memory_paths"`
 		}
 		if json.Unmarshal([]byte(line), &start); start.Type != "system" {
 			continue
@@ -93,6 +95,9 @@ func TestLive_Claude(t *testing.T) {
 		}
 		if start.Subtype == "init" {
 			onlyTheRepos(t, root, start.Cwd, start.Session)
+			if start.Memory["auto"] != nil {
+				t.Error("auto memory is on")
+			}
 		}
 	}
 	if err != nil || outcome != engine.Accepted {
