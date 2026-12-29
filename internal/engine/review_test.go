@@ -1139,14 +1139,30 @@ func TestReview_ForgedCommitIsNotPrinted(t *testing.T) {
 	wantRun(t, root, Accepted, 0, 0, 0)
 }
 
+// Not parallel, as it sets maxSkipped for all.
+func TestRun_AllAttemptNumbersTaken(t *testing.T) {
+	was := maxSkipped
+	maxSkipped = 5
+	t.Cleanup(func() { maxSkipped = was })
+	root := approved(t, goal{}, good)
+	taken := func(n int) string { return filepath.Join(root, ".git/refs/draoi/g/t", strconv.Itoa(n)) }
+	for n := 1; n <= maxSkipped; n++ {
+		write(t, taken(n), "junk")
+	}
+	_, calls, err := runGoal(t, root)
+	wantError(t, err, "none of the 5 attempt numbers from 1 on is free", "refs/draoi/g/t")
+	if !errors.Is(err, gate.ErrEnvironment) || calls != 0 {
+		t.Errorf("%v, %d agent calls", err, calls)
+	}
+	if err := os.Remove(taken(maxSkipped)); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, root, Accepted, 1)
+}
+
 func TestRun_NoFreeAttemptNumber(t *testing.T) {
 	t.Parallel()
 	for name, plant := range map[string]func(t *testing.T, folder string){
-		"1000 refs": func(t *testing.T, folder string) {
-			for n := 1; n <= 1000; n++ {
-				write(t, filepath.Join(folder, strconv.Itoa(n)), "junk")
-			}
-		},
 		"the folder is a file": func(t *testing.T, folder string) { write(t, folder, "junk") },
 		"the folder is a link": func(t *testing.T, folder string) {
 			if err := errors.Join(os.MkdirAll(filepath.Dir(folder), 0o755), os.Symlink(t.TempDir(), folder)); err != nil {

@@ -611,8 +611,9 @@ func (r *run) baseline(ctx context.Context) error {
 	return nil
 }
 
-// maxSkipped is how many attempt numbers in a row may have a ref already.
-const maxSkipped = 1000
+// maxSkipped is how many attempt numbers in a row may have a ref already. It is a variable
+// so that a test need not make them all.
+var maxSkipped = 1000
 
 func (r *run) attemptRefs() string { return "refs/draoi/" + r.g.ID + "/" + r.task.ID }
 

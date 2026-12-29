@@ -20,25 +20,25 @@ func TestRun_KeepsArtifacts(t *testing.T) {
 	t.Parallel()
 	secret := filepath.Join(t.TempDir(), "secret")
 	write(t, secret, "secret")
-	const missing = "not kept: the check left no such file"
 	for name, c := range map[string]struct {
-		makes string // what the check does before it passes
-		kept  bool
-		says  string
+		makes string            // what the check does before it passes
+		says  map[string]string // why each artifact is not kept, or "" if it is
 	}{
-		"kept":            {"mkdir -p shots && echo picture > shots/a.png", true, ""},
-		"missing":         {"true", false, missing},
-		"link outside":    {"mkdir -p shots && ln -s " + secret + " shots/a.png", false, "shots/a.png is a symlink"},
-		"linked folder":   {"ln -s " + filepath.Dir(secret) + " shots && echo x > shots/a.png", false, "shots is a symlink"},
-		"pipe":            {"mkdir -p shots && mkfifo shots/a.png", false, "shots/a.png is not a regular file"},
-		"folder":          {"mkdir -p shots/a.png", false, "shots/a.png is not a regular file"},
-		"too large":       {"mkdir -p shots && dd if=/dev/zero of=shots/a.png bs=1 count=0 seek=10485761 2>/dev/null", false, "larger than 10 MiB"},
-		"worktree a link": {"echo x > shots; d=$PWD; mv \"$d\" \"$d.old\"; mkdir -p " + secret + ".d/shots; echo x > " + secret + ".d/shots/a.png; ln -s " + secret + ".d \"$d\"", false, "worktree"},
+		"files": {"mkdir shots && echo picture > shots/a.png && mkfifo shots/pipe && dd if=/dev/zero of=shots/large bs=1 count=0 seek=10485761 2>/dev/null", map[string]string{
+			"shots/a.png": "", "shots/none": "the check left no such file", "shots/pipe": "shots/pipe is not a regular file", "shots/large": "it is larger than 10 MiB"}},
+		"link outside":    {"mkdir -p shots && ln -s " + secret + " shots/a.png", map[string]string{"shots/a.png": "shots/a.png is a symlink"}},
+		"linked folder":   {"ln -s " + filepath.Dir(secret) + " shots && echo x > shots/a.png", map[string]string{"shots/a.png": "shots is a symlink"}},
+		"folder":          {"mkdir -p shots/a.png", map[string]string{"shots/a.png": "shots/a.png is not a regular file"}},
+		"worktree a link": {"echo x > shots; d=$PWD; mv \"$d\" \"$d.old\"; mkdir -p " + secret + ".d/shots; echo x > " + secret + ".d/shots/a.png; ln -s " + secret + ".d \"$d\"", map[string]string{"shots/a.png": "the check replaced its worktree"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			root, _ := newRepo(t)
-			withFront(t, filepath.Join(root, taskPath), "artifacts:\n  - shots/a.png\n")
+			front := "artifacts:\n"
+			for path := range c.says {
+				front += "  - " + path + "\n"
+			}
+			withFront(t, filepath.Join(root, taskPath), front)
 			write(t, filepath.Join(root, "proof_test.sh"), proof+c.makes+"\n")
 			write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":["`+good+`"]}`)
 			mustApprove(t, root)
@@ -48,25 +48,28 @@ func TestRun_KeepsArtifacts(t *testing.T) {
 				t.Errorf("took %s", d)
 			}
 
-			r, at := report(t, root), attemptFile(root, 1, "artifacts/shots/a.png")
+			r := report(t, root)
 			_, section, ok := strings.Cut(r, "\n## Artifacts\n")
 			section, _, _ = strings.Cut(section, "\n## ")
 			if !ok || !strings.Contains(section, "for you to look at; not proof") {
 				t.Fatalf("report:\n%s", r)
 			}
-			if c.kept {
-				wantAll(t, section, at)
-				if got := read(t, at); got != "picture\n" {
-					t.Errorf("kept %q", got)
+			for path, why := range c.says {
+				at := attemptFile(root, 1, "artifacts/"+path)
+				if why == "" {
+					wantAll(t, section, "- attempt 1: "+at+"\n")
+					if got := read(t, at); got != "picture\n" {
+						t.Errorf("kept %q", got)
+					}
+					continue
 				}
-				if s := git(t, root, "status", "--porcelain", "--untracked-files=all"); strings.Contains(s, "artifacts") {
-					t.Errorf("git status:\n%s", s)
+				wantAll(t, section, "- attempt 1: "+path+" was not kept: "+why+"\n")
+				if _, err := os.Lstat(at); err == nil {
+					t.Errorf("%s is kept", path)
 				}
-				return
 			}
-			wantAll(t, section, "shots/a.png", "not kept: ", c.says)
-			if _, err := os.Lstat(at); err == nil {
-				t.Error("kept")
+			if s := git(t, root, "status", "--porcelain", "--untracked-files=all"); strings.Contains(s, "artifacts") {
+				t.Errorf("git status:\n%s", s)
 			}
 		})
 	}

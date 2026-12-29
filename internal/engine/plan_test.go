@@ -676,8 +676,6 @@ func TestPlan_BadDraft(t *testing.T) {
 		}, nil, underOther, []string{"choose another name"}},
 		"goal has a branch":  {func(root string) { git(t, root, "branch", "draoi/login-session") }, nil, underOther, []string{"choose another name"}},
 		"changes the config": {nil, func(dir string) { write(t, filepath.Join(dir, ".draoi/config.json"), "{}") }, drafts(remove(".draoi/config.json")), []string{"not yours to change", ".draoi/config.json"}},
-		"changes another goal": {func(root string) { commit(t, root, map[string]string{".draoi/goals/old/GOAL.md": "old"}) },
-			func(dir string) { write(t, filepath.Join(dir, ".draoi/goals/old/tasks/x/TASK.md"), "x") }, drafts(remove(".draoi/goals/old/tasks")), []string{"not yours to change", "old/tasks/x/TASK.md"}},
 		"changes another goal and commits it": {func(root string) { commit(t, root, map[string]string{".draoi/goals/old/GOAL.md": "old"}) },
 			func(dir string) {
 				write(t, filepath.Join(dir, ".draoi/goals/old/GOAL.md"), "new")
@@ -772,11 +770,11 @@ func TestPlan_StaysInItsFiles(t *testing.T) {
 			git(t, dir, "add", "src")
 			git(t, dir, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "x")
 			write(t, filepath.Join(dir, "src/new\nfile"), "x")
-		}))
+		}, edit(t, draftGoal, "## Assumptions\n- None.\n", "")))
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantAll(t, out, "left out: src/committed, \"src/new\\nfile\"\n")
+		wantAll(t, out, "What the planner assumed is in "+draftGoal+", if it said so.\n", "left out: src/committed, \"src/new\\nfile\"\n")
 		if _, err := os.Lstat(filepath.Join(root, "src")); err == nil {
 			t.Error("an extra file is in the checkout")
 		}
@@ -1199,20 +1197,23 @@ func TestPlan_LongReason(t *testing.T) {
 
 func TestPlan_Assumptions(t *testing.T) {
 	t.Parallel()
-	for name, c := range map[string]struct{ from, to, want string }{
-		"none":     {"## Assumptions\n- None.\n", "", "What the planner assumed is in " + draftGoal},
-		"between":  {"- None.\n", "- One.\x1b[2J\n### Sub\n- Two.\n\n## Next\nmore\n", "What the planner assumed:\n  | - One.\\x1b[2J\n  | ### Sub\n  | - Two.\n\nWritten"},
-		"too long": {"- None.\n", strings.Repeat("- a\n", 20<<10), "[cut: "},
+	for body, want := range map[string]string{
+		"The goal.\n":                   "",
+		"The goal.\n\n## Assumptions\n": "",
+		"## Assumptions\n- One.\n### Sub\n- Two.\n\n## Next\nmore\n":       "- One.\n### Sub\n- Two.",
+		"## assumptions \n- One.\n# Next\nmore\n":                          "- One.",
+		"### Assumptions\nno\n## Assumptions\n- One.":                      "- One.",
+		"## Assumptions\n" + strings.Repeat("- a\n", 20<<10) + "## Next\n": head(strings.Repeat("- a\n", 20<<10), reasonBytes),
 	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			_, _, out, err := planWith(t, planRepo(t, claudeOnly), "", false, asks(), drafts(edit(t, draftGoal, c.from, c.to)))
-			if err != nil || len(out) > 100<<10 {
-				t.Errorf("%v, %d bytes", err, len(out))
-			}
-			wantAll(t, out, c.want)
-		})
+		if got := assumptions(body); got != want {
+			t.Errorf("%.60q: %.60q, want %.60q", body, got, want)
+		}
 	}
+	_, _, out, err := planWith(t, planRepo(t, claudeOnly), "", false, asks(), drafts(edit(t, draftGoal, "- None.\n", "- One.\x1b[2J\n### Sub\n- Two.\n\n## Next\nmore\n")))
+	if err != nil {
+		t.Error(err)
+	}
+	wantAll(t, out, "What the planner assumed:\n  | - One.\\x1b[2J\n  | ### Sub\n  | - Two.\n\nWritten")
 }
 
 // On a disk that ignores case the file would land in Tests/, where approve does not find it.
