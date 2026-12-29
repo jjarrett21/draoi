@@ -416,6 +416,7 @@ func TestGitignore(t *testing.T) {
 	for _, err := range []error{
 		s.SaveTask("t", TaskState{Status: Running}), s.SaveApproval(Approval{}),
 		s.SaveEvidence("t", 1, goodEvidence()), s.SaveGoalEvidence(goodEvidence()),
+		s.SaveReviews("t", Reviews{}),
 	} {
 		if err != nil {
 			t.Fatal(err)
@@ -424,12 +425,12 @@ func TestGitignore(t *testing.T) {
 	write(t, s.ReportPath(), "r")
 	write(t, filepath.Join(filepath.Dir(s.ReportPath()), "goal.log"), "g")
 	write(t, s.BaselineLog("t"), "b")
-	for _, name := range []string{"prompt.md", "agent.log", "check.log"} {
+	for _, name := range []string{"prompt.md", "agent.log", "check.log", "review.md", "review.log", "goal.log", "finding-3-1.log"} {
 		write(t, filepath.Join(attempt, name), name)
 	}
 	generated := files(t, filepath.Join(root, ".draoi"))
 	generated = slices.DeleteFunc(generated, func(p string) bool { return p == ".gitignore" })
-	if len(generated) != 11 {
+	if len(generated) != 16 {
 		t.Fatalf("generated = %v", generated)
 	}
 	for _, p := range generated {

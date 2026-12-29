@@ -32,6 +32,7 @@ type Goal struct {
 	CheckTimeout    time.Duration
 	GoalTimeout     time.Duration
 	BudgetUSD       float64
+	ReviewOff       bool
 	Tasks           []Task
 }
 
@@ -172,6 +173,15 @@ func loadGoal(root, id string) (Goal, error) {
 				f.errorf("%q is out of range", key)
 			}
 			*d = time.Duration(v) * time.Minute
+		}
+	}
+	if f.has("review") {
+		switch v := f.scalar("review"); v {
+		case "on":
+		case "off":
+			g.ReviewOff = true
+		default:
+			f.errorf(`"review" must be on or off, got %q`, v)
 		}
 	}
 	if f.has("budget_usd") {

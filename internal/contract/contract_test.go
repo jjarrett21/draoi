@@ -223,6 +223,28 @@ func TestLoad_Rejects(t *testing.T) {
 	}
 }
 
+func TestLoad_ReviewOff(t *testing.T) {
+	for line, off := range map[string]bool{"": false, "review: on\n": false, "review: off\n": true} {
+		root := repo(t)
+		write(t, root, goalPath, "---\n"+line+"check: go test ./...\n---\nShip login.\n")
+		if g, _, err := Load(root, "g"); err != nil || g.ReviewOff != off {
+			t.Errorf("%q: ReviewOff = %v, %v", line, g.ReviewOff, err)
+		}
+	}
+	for name, tc := range map[string]struct{ file, body, want string }{
+		"other value":   {goalPath, "---\nreview: maybe\ncheck: true\n---\n", `"review"`},
+		"no value":      {goalPath, "---\nreview:\ncheck: true\n---\n", `"review"`},
+		"in the task":   {taskPath, strings.Replace(goodTask, "owns:", "review: off\nowns:", 1), `unknown key "review"`},
+		"in the config": {configPath, `{"agent":"claude","review":"off"}`, `unknown key "review"`},
+	} {
+		root := repo(t)
+		write(t, root, tc.file, tc.body)
+		if _, _, err := Load(root, "g"); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error = %v, want it to contain %q", name, err, tc.want)
+		}
+	}
+}
+
 func TestLoad_DoesNotPrintBadEnvEntry(t *testing.T) {
 	root := repo(t)
 	write(t, root, configPath, `{"agent":"claude","env":["API_KEY=sk-secret"]}`)

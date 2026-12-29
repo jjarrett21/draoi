@@ -95,10 +95,15 @@ const gitignore = tmpPrefix + `*
 /goals/*/goal.log
 /goals/*/tasks/*/state.json
 /goals/*/tasks/*/baseline.log
+/goals/*/tasks/*/review.json
 /goals/*/tasks/*/attempts/*/prompt.md
 /goals/*/tasks/*/attempts/*/agent.log
 /goals/*/tasks/*/attempts/*/evidence.json
 /goals/*/tasks/*/attempts/*/check.log
+/goals/*/tasks/*/attempts/*/review.md
+/goals/*/tasks/*/attempts/*/review.log
+/goals/*/tasks/*/attempts/*/goal.log
+/goals/*/tasks/*/attempts/*/finding-*.log
 `
 
 // Store is the files of one goal. goalID and task names must already be validated by contract.Load.
