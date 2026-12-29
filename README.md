@@ -2,7 +2,7 @@
 
 Draoi runs a coding agent on a task you approved, again and again, until the task's check passes. The agent saying "done" counts for nothing. Draoi commits what the agent left, runs your check on a fresh checkout of that exact commit, and moves the goal branch only if it passes.
 
-This is early work. It handles one task per goal. The agent is [Claude Code](#claude-code), or a scripted one that the demo and the tests use.
+This is early work. It handles one task per goal. The agent is [Claude Code](#claude-code), a command of your own, or a scripted one that the demo and the tests use.
 
 ## Demo
 

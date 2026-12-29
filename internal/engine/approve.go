@@ -21,6 +21,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/jjarrett21/draoi/internal/agent"
 	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gate"
 	"github.com/jjarrett21/draoi/internal/gitx"
@@ -90,6 +91,10 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	setup, setupHash, err := resolve(cfg, personal)
 	if err != nil {
 		return needsApproval{err}
+	}
+	// Before the question: a yes would be of no use.
+	if err := agent.Installed(setup.Build); err != nil {
+		return err
 	}
 	task := g.Tasks[0]
 	state, err := s.LoadTask(task.ID)

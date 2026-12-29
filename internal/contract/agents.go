@@ -228,7 +228,7 @@ func parseAgent(b json.RawMessage) (Agent, []error) {
 	case has("command") && len(a.Command) == 0:
 		errs = append(errs, errors.New(`"command" must not be empty`))
 	case has("command"):
-		errs = append(errs, validateArgument(`"command" entry 1`, a.Command[0])...)
+		errs = append(errs, validateCommand(a.Command)...)
 	}
 	if has("model") {
 		if has("command") {
@@ -247,6 +247,28 @@ func parseAgent(b json.RawMessage) (Agent, []error) {
 	}
 	errs = append(errs, validateTools(a.AllowedTools)...)
 	return a, append(errs, validateEnv(a.Env)...)
+}
+
+func validateCommand(command []string) []error {
+	errs := validateArgument(`"command" entry 1`, command[0])
+	// It would be found in the worktree, where a worker can rewrite it.
+	if program := command[0]; strings.Contains(program, "/") && !filepath.IsAbs(program) {
+		errs = append(errs, fmt.Errorf(`"command" entry 1 is a relative path, %q: use a name on your PATH or an absolute path`, program))
+	}
+	for i, word := range command[1:] {
+		if word == "" {
+			errs = append(errs, fmt.Errorf(`"command" entry %d must not be empty`, i+2))
+		}
+	}
+	return errs
+}
+
+// File is the config file that defines a.
+func (a Agent) File() string {
+	if a.Personal {
+		return Personal{}.file()
+	}
+	return configFile
 }
 
 // Resolve merges p into the repo's agents and roles, and says which agent has
@@ -313,8 +335,8 @@ func (c Config) Resolve(p Personal) (Setup, error) {
 				}
 				defined[i] = name + " from " + file
 			}
-			return Setup{}, fmt.Errorf(`there is more than one agent (%s): say which one builds, for example add "roles": {"build": %q} to %s or to %s`,
-				strings.Join(defined, ", "), names[0], configFile, p.file())
+			return Setup{}, fmt.Errorf(`there is more than one agent (%s): say which one builds: set "build" under "roles" in %s or in %s`,
+				strings.Join(defined, ", "), configFile, p.file())
 		}
 		build = agents[names[0]]
 	}

@@ -70,6 +70,18 @@ func TestMain(m *testing.M) {
 		} {
 			os.Setenv(name, value)
 		}
+		// approve and run look for the agent's program. No test starts a real one,
+		// and none needs one installed.
+		stub := filepath.Join(home, "bin")
+		if err := os.Mkdir(stub, 0o755); err != nil {
+			panic(err)
+		}
+		for _, program := range []string{"claude", "tool"} {
+			if err := os.Symlink("/usr/bin/false", filepath.Join(stub, program)); err != nil {
+				panic(err)
+			}
+		}
+		os.Setenv("PATH", stub+string(os.PathListSeparator)+os.Getenv("PATH"))
 		return m.Run()
 	}())
 }

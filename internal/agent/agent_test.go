@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -15,9 +14,6 @@ import (
 func TestNew(t *testing.T) {
 	if _, err := New(contract.Agent{Use: "other"}); err == nil {
 		t.Error("an unknown agent was built")
-	}
-	if _, err := New(contract.Agent{Name: "x", Command: []string{"true"}}); err == nil || !strings.Contains(err.Error(), "command") {
-		t.Errorf("err = %v", err)
 	}
 }
 

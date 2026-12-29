@@ -62,7 +62,7 @@ func TestResolve(t *testing.T) {
 		"one agent, no roles":              {config: `{"agents":{"a":{"use":"claude","model":"m"}}}`, want: everyRole(a)},
 		"two agents, no build":             {config: `{` + two + `}`, errs: []string{`"build"`, "a from .draoi/config.json, b from .draoi/config.json", "/conf/draoi/config.json"}},
 		"one agent in each file": {config: `{"agents":{"a":{"use":"claude"}}}`, personal: `{"agents":{"b":{"use":"claude"}}}`,
-			errs: []string{"a from .draoi/config.json, b from /", `"roles": {"build": "a"} to .draoi/config.json or to /`}},
+			errs: []string{"a from .draoi/config.json, b from /", `set "build" under "roles" in .draoi/config.json or in /`}},
 		"unset roles use build": {config: `{` + two + `,"roles":{"build":"b","review":"a"}}`, want: Setup{b, b, a, b}},
 		"personal agent replaces all": {config: `{` + two + `,"roles":{"build":"b","review":"a"}}`, personal: `{"agent":"claude"}`,
 			want: everyRole(mine(claude))},
@@ -149,6 +149,27 @@ func TestConfig_AgentErrors(t *testing.T) {
 				t.Errorf("error does not name the agent: %v", err)
 			}
 		})
+	}
+}
+
+// A relative path would run a file in the worktree, which a worker can rewrite.
+func TestCommand_RelativePathRefused(t *testing.T) {
+	command := func(words string) string { return `{"agents":{"x":{"command":[` + words + `]}}}` }
+	relative := func(path string) string {
+		return `agent "x": "command" entry 1 is a relative path, "` + path + `": use a name on your PATH or an absolute path`
+	}
+	for words, want := range map[string]string{
+		`"./agent.sh"`: relative("./agent.sh"), `"tools/agent"`: relative("tools/agent"), `"../agent"`: relative("../agent"),
+		`""`:              `agent "x": "command" entry 1 must not be empty`,
+		`"tool",""`:       `agent "x": "command" entry 2 must not be empty`,
+		`"tool","a",null`: `agent "x": "command" entry 3 must not be empty`,
+	} {
+		inBothFiles(t, command(words), want)
+	}
+	for _, words := range []string{`"tool"`, `"/usr/local/bin/tool","./file"," "`} {
+		if _, err := configOf(t, command(words)); err != nil {
+			t.Errorf("%s: %v", words, err)
+		}
 	}
 }
 

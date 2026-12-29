@@ -332,6 +332,9 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		}
 		return "", why
 	}
+	if err := agent.Installed(r.entry); err != nil {
+		return "", err
+	}
 	if r.agent, err = r.build(r.entry); err != nil {
 		return "", err
 	}

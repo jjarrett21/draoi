@@ -39,7 +39,7 @@ var (
 
 func New(a contract.Agent) (Agent, error) {
 	if len(a.Command) > 0 {
-		return nil, fmt.Errorf("agent %q: running a command as an agent is not supported yet", a.Name)
+		return command(a), nil
 	}
 	switch a.Use {
 	case "fake":

@@ -1087,6 +1087,62 @@ func TestFailure13_AgentBroken(t *testing.T) {
 	}
 }
 
+// approve asks nothing, and run starts nothing, for a program that is not there.
+func TestFailure13_CustomCommandMissing(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	tool := filepath.Join(bin, "my-agent")
+	root, marker := newRepo(t)
+	write(t, filepath.Join(root, ".draoi/config.json"),
+		`{"agents":{"mine":{"command":["my-agent","-c",`+quote(good)+`]}},"setup":"touch `+marker+`"}`)
+	const missing = `agent mine: "my-agent" was not found on your PATH: install it, or change the agent in .draoi/config.json`
+
+	out, err := approve(root, "y\n")
+	wantError(t, err, missing)
+	if !errors.Is(err, agent.ErrUnavailable) || strings.Contains(out, "[y/N]") {
+		t.Errorf("%v\n%s", err, out)
+	}
+	notRun(t, marker)
+
+	if err := os.Symlink("/bin/sh", tool); err != nil {
+		t.Fatal(err)
+	}
+	mustApprove(t, root)
+	if err := errors.Join(os.Remove(tool), os.Remove(marker)); err != nil {
+		t.Fatal(err)
+	}
+	base := tip(t, root)
+	wantExit(t, draoi(t, root, "run", "g"), 3, "draoi: "+missing, "Report: ")
+	notRun(t, marker) // not even the baseline check
+	if st := state(t, root); st.Attempt != 0 || st.Counted != 0 || st.Status != store.Pending {
+		t.Errorf("state = %+v", st)
+	}
+	wantAll(t, report(t, root), "Outcome: error\n", missing)
+	notTaken(t, root, base)
+}
+
+// A command of one's own is judged by the check like any other agent.
+func TestCustomCommand_FalseDoneRejected(t *testing.T) {
+	t.Parallel()
+	script := `case "$(cat)" in *"not yet"*) ` + good + `;; *) ` + bad + `;; esac; echo done`
+	root, _ := newRepo(t)
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agents":{"mine":{"command":["/bin/sh","-c",`+quote(script)+`]}}}`)
+	mustApprove(t, root)
+	var out strings.Builder
+	outcome, err := Run(context.Background(), root, "g", noPersonal, agent.New, &out)
+	if err != nil || outcome != Accepted {
+		t.Fatalf("outcome %q, %v\n%s", outcome, err, out.String())
+	}
+	wantAll(t, read(t, attemptFile(root, 1, "agent.log")), "done")
+	wantAll(t, read(t, attemptFile(root, 2, "prompt.md")), "  | not yet")
+	if first := read(t, attemptFile(root, 1, "prompt.md")); strings.Contains(first, "not yet") {
+		t.Errorf("first prompt already has the check's output:\n%s", first)
+	}
+	if st := state(t, root); st.Attempt != 2 || st.Counted != 1 {
+		t.Errorf("state = %+v", st)
+	}
+}
+
 // A pipe where Draoi reads a settings file must not leave it waiting with a
 // forged approval in place.
 func TestFailurePipeAtSettings(t *testing.T) {
