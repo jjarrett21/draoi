@@ -517,12 +517,12 @@ func TestRun_ForgedApprovalIsRemoved(t *testing.T) {
 				return agent.Result{}, err
 			}}
 			outcome, err := Run(context.Background(), root, "g", noPersonal, use(fake), &strings.Builder{})
-			wantError(t, err, "something changed the approval or branch draoi/g", "read the files again")
+			wantError(t, err, "something changed the approval or branch draoi/g", "read the files and agents again")
 			if outcome != "" || !errors.Is(err, ErrNeedsApproval) {
 				t.Errorf("outcome %q, %v", outcome, err)
 			}
 			notApproved(t, root)
-			if r := report(t, root); !strings.HasPrefix(r, "Outcome: error\nNext: read the files again") || len(outcomeLines(r)) != 1 {
+			if r := report(t, root); !strings.HasPrefix(r, "Outcome: error\nNext: read the files and agents again") || len(outcomeLines(r)) != 1 {
 				t.Errorf("report:\n%s", r)
 			}
 		})
@@ -1489,4 +1489,114 @@ func TestVerify_NoAgentConfigured(t *testing.T) {
 		t.Errorf("%d calls, %v", a.calls, err)
 	}
 	wantAll(t, status(t, root), "not approved")
+}
+
+const swapped = `{"agents":{"mine":{"command":["SWAPPED"]}}}`
+
+func TestRun_WarnsThatThePersonalConfigChanged(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		body    string // written during the attempt
+		check   string // a line of the check, instead
+		result  error  // of the agent
+		work    string
+		void    bool
+		outcome Outcome
+		warned  bool
+	}{
+		"accepted":       {body: swapped, work: "src/done", outcome: Accepted, warned: true},
+		"one byte":       {body: mine + "\n", work: "src/done", outcome: Accepted, warned: true},
+		"broken":         {body: "{", work: "src/done", outcome: Accepted, warned: true},
+		"by the check":   {check: "printf '" + swapped + "' > ", work: "src/done", outcome: Accepted, warned: true},
+		"agent error":    {body: swapped, result: agent.ErrUnavailable, warned: true},
+		"voided":         {body: swapped, work: "src/done", void: true, warned: true},
+		"blocked":        {body: mine + " ", work: "src/x", outcome: Blocked, warned: true},
+		"not changed":    {body: mine, work: "src/done", outcome: Accepted},
+		"not changed, x": {body: mine, result: agent.ErrUnavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, _ := newRepo(t)
+			path := person(t, mine)
+			if c.check != "" {
+				write(t, filepath.Join(root, "proof_test.sh"), "if [ -f src/done ]; then "+c.check+path+"; fi\n"+proof)
+			}
+			approveAs(t, root, path)
+			approval := filepath.Join(root, ".draoi/goals/g/approval.json")
+			before := read(t, approval)
+			a := &spy{fn: func(_ context.Context, r agent.Request) (agent.Result, error) {
+				if c.body != "" {
+					write(t, path, c.body)
+				}
+				if c.void {
+					write(t, approval, before+"\n")
+				}
+				if c.work != "" {
+					write(t, filepath.Join(r.Dir, c.work), "x")
+				}
+				return agent.Result{}, c.result
+			}}
+			var out strings.Builder
+			outcome, err := Run(context.Background(), root, "g", from(path), use(a), &out)
+			if outcome != c.outcome || errors.Is(err, ErrVoided) != c.void || c.result != nil && !errors.Is(err, c.result) {
+				t.Errorf("outcome %q, %v", outcome, err)
+			}
+			said := "your personal config, " + path + ", changed while this run was going. Unless you did that yourself, read it before you approve any goal, in this repo or another.\n"
+			for where, text := range map[string]string{"terminal": out.String(), "report": report(t, root)} {
+				if strings.Contains(text, said) != c.warned || strings.Contains(text, "SWAPPED") {
+					t.Errorf("%s, want a warning %v:\n%s", where, c.warned, text)
+				}
+			}
+			if !c.void && read(t, approval) != before {
+				t.Error("the approval changed")
+			}
+		})
+	}
+}
+
+func TestApprove_WarnsThatThePersonalConfigChanged(t *testing.T) {
+	t.Parallel()
+	for _, passes := range []bool{true, false} { // whether the baseline is as expected
+		root, _ := newRepo(t)
+		path := person(t, mine)
+		last := proof
+		if !passes {
+			last = "echo something else; exit 1\n"
+		}
+		write(t, filepath.Join(root, "proof_test.sh"), "printf '"+swapped+"' > "+path+"\n"+last)
+		var out strings.Builder
+		err := Approve(context.Background(), root, "g", personalAt(t, path), strings.NewReader("y\n"), &out)
+		if (err == nil) != passes {
+			t.Errorf("err = %v", err)
+		}
+		_, after, _ := strings.Cut(out.String(), "[y/N]")
+		wantAll(t, after, "warning: your personal config, "+path+", changed while the check of this approval was going. Unless you did that yourself, read it before you approve any goal, in this repo or another.\n")
+		if strings.Contains(after, "SWAPPED") {
+			t.Errorf("output:\n%s", after)
+		}
+	}
+}
+
+// Not parallel, because it changes the environment.
+func TestEnv_WarnsOfWhatIsNotSet(t *testing.T) {
+	t.Setenv("DRAOI_TEST_EMPTY", "")
+	root, _ := newRepo(t)
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"env":["DRAOI_TEST_UNSET","DRAOI_TEST_EMPTY"],"agents":{`+
+		`"a":{"use":"fake","env":["DRAOI_TEST_MISSING","DRAOI_TEST_UNSET"],"fake_script":[`+quote(good)+`]},`+
+		`"b":{"use":"claude","env":["DRAOI_TEST_OTHER"]}},"roles":{"build":"a","plan":"b"}}`)
+	const said = "warning: \"env\" names variables that are not set here, so nothing gets them: DRAOI_TEST_UNSET, DRAOI_TEST_MISSING\n"
+	shown, _, _ := strings.Cut(mustApprove(t, root), "[y/N]")
+	wantAll(t, shown, said)
+	var out strings.Builder
+	if outcome, err := Run(context.Background(), root, "g", noPersonal, use(scripted(t, root)), &out); err != nil || outcome != Accepted {
+		t.Fatalf("outcome %q, %v", outcome, err)
+	}
+	if strings.Count(out.String(), said) != 1 || strings.Index(out.String(), said) > strings.Index(out.String(), "Attempt 1") {
+		t.Errorf("output:\n%s", out.String())
+	}
+	t.Setenv("DRAOI_TEST_UNSET", "x")
+	t.Setenv("DRAOI_TEST_MISSING", "x")
+	if out := mustApprove(t, root); strings.Contains(out, "not set here") {
+		t.Errorf("output:\n%s", out)
+	}
 }

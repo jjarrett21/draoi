@@ -137,7 +137,7 @@ That file can hold `agent`, `agents` and `roles`, and nothing else. So it cannot
 - Exit code 0 means that it finished, and then Draoi checks the work. Any other code stops the run with exit code 3, and no failed attempt is counted.
 - What it may do is up to its own flags. Draoi does not limit it.
 
-There is no built-in support for Cursor. The only documented way for its CLI to work unattended here is `--force`, which allows every command that is not denied. You can add it as a command and choose its flags yourself.
+There is no built-in support for Cursor. For working unattended, the help of the version that was tried lists only `--force`, which allows every command that is not denied. You can add it as a command and choose its flags yourself.
 
 ### Claude Code
 
@@ -155,6 +155,7 @@ Log in once with `claude`. Draoi was tried with Claude Code 2.1.358 on macOS.
 Log in once with `codex login`. No goal has been run from start to finish with the real Codex through Draoi yet.
 
 - It uses your normal login, and what it does counts as your usage.
+- What this section says about what is loaded and what the sandbox stops was seen in a trial with codex-cli 0.177.4 on macOS.
 - Your Codex config, rules, apps, plugins, hooks and memories are off, and so are the skills that come with Codex. The `AGENTS.md` in your Codex folder and the skills in `~/.agents/skills` are still loaded.
 - To leave out that `AGENTS.md`, use a separate Codex folder. Log in there once with `CODEX_HOME=<folder> codex login`. Then export `CODEX_HOME` where you run Draoi, and name it in the agent's `env`:
 
@@ -227,7 +228,7 @@ Make add.sh print the sum of its two arguments.
 | `agents` | Named agents. The next table lists the keys of each. |
 | `roles` | Which agent has each role: `plan`, `build`, `review`, `takeover`. Only `build` is used so far. |
 | `setup` | Command run in a new worktree before each check and attempt. It must leave no changed or unignored files. |
-| `env` | Names of extra environment variables for setup, checks and agents. Otherwise they get only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG` and `TERM`. |
+| `env` | Names of extra environment variables for setup, checks and agents. Otherwise they get only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG` and `TERM`. `approve` and `run` warn about a named variable that is not set, here or in the build agent's `env`. An empty one counts as set. |
 | `protected` | Paths that owning a folder around them does not open up. A protected path may change only if an `owns` entry that covers it is itself inside a protected pattern. |
 
 | Key of an entry in `agents` | Meaning |
@@ -247,7 +248,7 @@ Build with `go build ./cmd/draoi`. Run it inside your repo.
 | `draoi approve <goal>` | Shows the goal and asks. Needs a terminal. |
 | `draoi run <goal>` | Works on the approved goal until it is accepted, blocked, out of budget or stopped. |
 | `draoi status <goal>` | Says where the goal stands and what to do next. Changes nothing. |
-| `draoi verify <goal>` | Runs the task check and goal check on `HEAD`. No agent, no approval, no question. The contract files and proof must be committed. If the saved approval changes meanwhile, it is removed and the exit code is 2, so do not approve the goal at the same time. |
+| `draoi verify <goal>` | Runs the task check and goal check on `HEAD`. No agent, no approval, no question. The contract files and proof must be committed. If the saved approval changes meanwhile, it is removed and the exit code is 2, so do not approve the goal at the same time. On macOS it still needs `HOME`, for the cache folder. |
 
 `run` writes `.draoi/goals/<goal>/REPORT.md`. It says what happened, which checks ran on which commit, where the logs are, and what to do next.
 
@@ -303,6 +304,7 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 - Draoi detects changes to the repo's settings that can alter what git checks out or commits, to the goal branch and saved approval during a run, and to the proof files. It does not detect every write elsewhere.
 - It does not check remotes, credentials, aliases, or hooks in `.git/hooks`. A hook that an agent leaves there runs the next time you use git yourself.
 - An agent that kills Draoi during its attempt can still forge the local approval, because it runs as you. After any run that did not end by itself or with one Ctrl-C, including `kill -9`, run `draoi approve <goal>` again before the next `run`, and read the files and agents it shows. Reading the files on `draoi/<goal>` is not enough: the agent can also have changed your personal config, `~/.config/draoi/config.json` or `$XDG_CONFIG_HOME/draoi/config.json`, which says what runs as the agent, and forged an approval to match.
+- An agent or a check can change your personal config, which every goal in every repo uses. Draoi warns if the file changed during a run or during the check at approval, and each `approve` shows the agents before it asks. `verify` does not look at that file.
 - Where Draoi last left the goal branch, and where your `HEAD` was, are saved outside the repo, in one record per goal. It is `<goal>.json` in a folder for the repo under `~/.local/state/draoi`, or under `$XDG_STATE_HOME/draoi` if that variable is an absolute path. All worktrees of the repo share it, so a replaced task folder or another worktree does not lose it, and two worktrees cannot work on one goal at once. `approve` and `run` need that folder. `verify` needs it only if there is a saved approval, and `status` never does.
 - An agent runs as you, so it can still change or delete that record. A run puts its own record back once its processes have ended, if it can write there. An agent that makes the record's folder read-only can stop that, and the run then ends with an error; if the agent changed the record first, `approve` may miss a moved branch. A process that outlives the run, an agent that kills Draoi, or an agent working on another goal can still change it, and then `approve` may miss a moved branch. Code that a check runs in `verify` can too, unless `verify` notices that the approval changed. `verify` then puts the record back as it read it, so a note that another worktree's `HEAD` moved meanwhile can be lost. `verify` does not watch your `HEAD`.
 - If the record is gone and the goal branch exists, Draoi does not guess: every `approve` warns until one succeeds. A repo that you moved or cloned has no record either. If the goal branch was dropped too, nothing says any more that your own branch moved.

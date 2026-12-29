@@ -148,6 +148,9 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 			return err
 		}
 	}
+	if warning := unset(cfg, setup.Build); warning != "" {
+		fmt.Fprintf(&shown, "\n%s", warning)
+	}
 	if err := ask(ctx, in, out, shown.Bytes()); err != nil {
 		return err
 	}
@@ -165,6 +168,13 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	if err != nil || nowHash != setupHash {
 		return needsApproval{errors.Join(errors.New("the agents changed while the question was open: run approve again"), err)}
 	}
+	// The check can change it, for this approval and every later one.
+	config := personal.See()
+	defer func() {
+		if changed := configNote(config, "the check of this approval"); changed != "" {
+			fmt.Fprintf(out, "\nwarning: %s", changed)
+		}
+	}()
 	at, err := seeHead(r)
 	if err != nil {
 		return err
@@ -665,6 +675,29 @@ func showAgent(out io.Writer, indent, label string, a contract.Agent, note strin
 	if len(a.Env) > 0 {
 		fmt.Fprintf(out, "%sextra environment variables, for this agent only: %s\n", indent, names(a.Env))
 	}
+}
+
+// unset warns of the variables that "env" names for a and that are not set, or is "".
+func unset(cfg contract.Config, a contract.Agent) string {
+	var missing []string
+	for _, v := range slices.Concat(cfg.Env, a.Env) {
+		if _, ok := os.LookupEnv(v); !ok && !slices.Contains(missing, v) {
+			missing = append(missing, v)
+		}
+	}
+	if len(missing) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("warning: \"env\" names variables that are not set here, so nothing gets them: %s\n", names(missing))
+}
+
+// configNote says that the personal config changed during something, or is "". It
+// may hold a secret, so nothing of it is shown.
+func configNote(before contract.Seen, during string) string {
+	if !before.Changed() {
+		return ""
+	}
+	return fmt.Sprintf("your personal config, %s, changed while %s was going. Unless you did that yourself, read it before you approve any goal, in this repo or another.\n", name(before.Path), during)
 }
 
 // kind is what runs a, in a word.

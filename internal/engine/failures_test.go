@@ -248,9 +248,9 @@ func weakened(t *testing.T, then func(root string) string) (root string) {
 func TestFailureForgedApproval(t *testing.T) {
 	t.Parallel()
 	root := weakened(t, func(string) string { return "true" })
-	wantExit(t, draoi(t, root, "run", "g"), 2, "something changed the approval or branch draoi/g since Draoi last looked", "read the files again")
+	wantExit(t, draoi(t, root, "run", "g"), 2, "something changed the approval or branch draoi/g since Draoi last looked", "read the files and agents again")
 	notApproved(t, root)
-	wantAll(t, report(t, root), "Outcome: error\n", "read the files again", `draoi approve g`)
+	wantAll(t, report(t, root), "Outcome: error\n", "read the files and agents again", `draoi approve g`)
 	if at := git(t, root, "log", "-1", "--format=%s", branch); at != "weaker" {
 		t.Fatalf("the attack did not get as far as the branch: %q", at)
 	}
@@ -540,7 +540,7 @@ func TestVerify_ForgedApproval(t *testing.T) {
 				}
 				return
 			}
-			wantExit(t, cmd, 2, "something changed the approval or branch draoi/g since Draoi last looked", "read the files again")
+			wantExit(t, cmd, 2, "something changed the approval or branch draoi/g since Draoi last looked", "read the files and agents again")
 			notApproved(t, root)
 		})
 	}
@@ -578,7 +578,7 @@ func TestVerify_ForgedByAFilter(t *testing.T) {
 	git(t, root, "add", "-A")
 	git(t, root, "commit", "-qm", "work")
 	wantExit(t, draoi(t, root, "verify", "g"), 0, "warning: git's settings changed", ".git/config", ".git/info/")
-	wantExit(t, draoi(t, root, "verify", "g"), 2, "something changed the approval or branch draoi/g since Draoi last looked", "read the files again")
+	wantExit(t, draoi(t, root, "verify", "g"), 2, "something changed the approval or branch draoi/g since Draoi last looked", "read the files and agents again")
 	notApproved(t, root)
 	mustNotAccept(t, root)
 }

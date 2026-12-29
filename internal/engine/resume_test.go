@@ -181,7 +181,7 @@ func TestResume_BranchElsewhereVoidsTheApproval(t *testing.T) {
 			})
 			commitOnBranch(t, root, func(dir string) { write(t, filepath.Join(dir, "other"), "x") })
 			outcome, calls, err := runGoal(t, root)
-			wantError(t, err, "something changed the approval or branch draoi/g", "read the files again")
+			wantError(t, err, "something changed the approval or branch draoi/g", "read the files and agents again")
 			if outcome != "" || calls != 0 || !errors.Is(err, ErrNeedsApproval) {
 				t.Errorf("outcome %q, %d calls, %v", outcome, calls, err)
 			}

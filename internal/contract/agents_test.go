@@ -348,3 +348,65 @@ func TestConfig_BuiltInNames(t *testing.T) {
 	inBothFiles(t, `{"agents":{"codex":{"command":["codex"]}}}`, `agent "codex": must have "use": "codex"`)
 	inBothFiles(t, `{"agents":{"fake":{"use":"claude"}}}`, `agent "fake": must have "use": "fake"`)
 }
+
+func TestSeen(t *testing.T) {
+	const body = `{"agent":"claude"}`
+	for name, c := range map[string]struct {
+		change func(path string) error
+		want   bool
+	}{
+		"nothing":    {func(string) error { return nil }, false},
+		"same bytes": {func(path string) error { return os.WriteFile(path, []byte(body), 0o644) }, false},
+		"one byte":   {func(path string) error { return os.WriteFile(path, []byte(body+"\n"), 0o644) }, true},
+		"gone":       {os.Remove, true},
+		"unreadable": {func(path string) error { return os.Chmod(path, 0) }, true},
+		"pipe":       {func(path string) error { os.Remove(path); return syscall.Mkfifo(path, 0o600) }, true},
+		"endless":    {func(path string) error { os.Remove(path); return os.Symlink("/dev/zero", path) }, true},
+		"huge":       {func(path string) error { return os.Truncate(path, 1<<40) }, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.json")
+			write(t, dir, "config.json", body)
+			p, err := LoadPersonal(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen := p.See()
+			if err := c.change(path); err != nil {
+				t.Fatal(err)
+			}
+			got := make(chan bool, 1)
+			go func() { got <- seen.Changed() }()
+			select {
+			case changed := <-got:
+				if changed != c.want || seen.Path != path {
+					t.Errorf("changed = %v, path %s", changed, seen.Path)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Changed is blocked")
+			}
+			if name == "huge" {
+				if _, err := LoadPersonal(path); err == nil || !strings.Contains(err.Error(), "too large") {
+					t.Errorf("err = %v", err)
+				}
+			}
+		})
+	}
+	// No file, and then one.
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	seen := Personal{}.See()
+	if seen.Changed() {
+		t.Error("changed while there is none")
+	}
+	write(t, dir, "draoi/config.json", body)
+	if !seen.Changed() {
+		t.Error("a new file is not a change")
+	}
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", "")
+	if (Personal{}).See().Changed() {
+		t.Error("changed without a home folder")
+	}
+}

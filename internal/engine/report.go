@@ -36,7 +36,7 @@ func (r *run) report(outcome Outcome, failed error) error {
 		outcome, next = "error", fmt.Sprintf("fix the problem below, then run \"draoi run %s\"", r.g.ID)
 		switch {
 		case errors.Is(failed, ErrVoided):
-			next = fmt.Sprintf("read the files again, then run \"draoi approve %s\"", r.g.ID)
+			next = fmt.Sprintf("read the files and agents again, then run \"draoi approve %s\"", r.g.ID)
 		case r.proven && !r.held:
 			next = fmt.Sprintf("attempt %d passed its check. Fix the problem below, then run \"draoi run %s\" to finish it", r.st.Attempt, r.g.ID)
 		case errors.Is(failed, context.Canceled):
@@ -75,6 +75,10 @@ func (r *run) report(outcome Outcome, failed error) error {
 
 	if r.headNote != "" {
 		fmt.Fprintf(&b, "\n## Your HEAD\n%s", r.headNote)
+	}
+
+	if r.confNote != "" {
+		fmt.Fprintf(&b, "\n## Your personal config\n%s", r.confNote)
 	}
 
 	b.WriteString("\n## Checks\n")

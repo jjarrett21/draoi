@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -65,11 +66,8 @@ func ReadPersonal() (Personal, error) {
 
 // LoadPersonal reads a personal config file. One that is not there is no error.
 func LoadPersonal(path string) (Personal, error) {
-	b, err := safefile.ReadFile(path, 0)
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-		return Personal{}, nil
-	}
-	if err != nil {
+	b, there, err := readPersonal(path)
+	if err != nil || !there {
 		return Personal{}, err
 	}
 	var raw map[string]json.RawMessage
@@ -104,6 +102,61 @@ func LoadPersonal(path string) (Personal, error) {
 		return Personal{}, err
 	}
 	return p, nil
+}
+
+// maxPersonal is far more than a personal config needs.
+const maxPersonal = 1 << 20
+
+// readPersonal never waits, and never reads more than maxPersonal.
+func readPersonal(path string) (b []byte, there bool, err error) {
+	f, err := safefile.Open(path, os.O_RDONLY, 0)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	b, err = io.ReadAll(io.LimitReader(f, maxPersonal+1))
+	if err == nil && len(b) > maxPersonal {
+		err = fmt.Errorf("%s is too large", path)
+	}
+	return b, true, err
+}
+
+// Seen is the personal file at one moment.
+type Seen struct {
+	Path  string // "" without a home folder
+	there bool
+	data  string
+	err   error
+}
+
+// See looks at the file that p came from, or where one would be.
+func (p Personal) See() Seen {
+	path := p.path
+	if path == "" {
+		var err error
+		if path, err = PersonalPath(); err != nil {
+			return Seen{}
+		}
+	}
+	return see(path)
+}
+
+func see(path string) Seen {
+	b, there, err := readPersonal(path)
+	return Seen{path, there, string(b), err}
+}
+
+// Changed reports whether the file is no longer as it was in any byte. One that
+// cannot be read counts as changed.
+func (s Seen) Changed() bool {
+	if s.Path == "" {
+		return false
+	}
+	now := see(s.Path)
+	return s.err != nil || now.err != nil || now.there != s.there || now.data != s.data
 }
 
 // file is where p came from, or where a personal file would be.

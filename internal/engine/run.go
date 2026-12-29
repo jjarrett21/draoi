@@ -64,6 +64,7 @@ type run struct {
 	approval store.Approval
 	saved    store.Seen       // the approval file as this run loaded it
 	atStart  map[string]other // the other goals, before anything ran
+	config   contract.Seen    // the personal config, before anything ran
 	warnings []string
 	ran      bool   // setup, an agent or a check may have run
 	ref      string // the goal branch
@@ -84,6 +85,7 @@ type run struct {
 	limit    string // the GOAL.md limit that ended the run
 	recorded bool   // where HEAD was is in rec
 	headNote string // that HEAD moved, or ""
+	confNote string // that the personal config changed, or ""
 	note     string // what an earlier run left that the report should mention
 
 	checks []checked
@@ -173,6 +175,9 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 				err = errors.Join(err, stray)
 			}
 		}
+		if r.confNote = configNote(r.config, "this run"); r.confNote != "" {
+			fmt.Fprintf(r.out, "warning: %s", r.confNote)
+		}
 		r.warnOthers(ctx) // after the approval is safe: looking at other goals can be slow
 	}
 	if r.recorded {
@@ -206,7 +211,7 @@ func (r *run) void(cause error) error { return void(r.s, r.g.ID, cause) }
 
 func void(s *store.Store, goalID string, cause error) error {
 	what := fmt.Sprintf("something changed the approval or branch draoi/%s since Draoi last looked", goalID)
-	again := fmt.Sprintf("read the files again before you run \"draoi approve %s\"", goalID)
+	again := fmt.Sprintf("read the files and agents again before you run \"draoi approve %s\"", goalID)
 	said := fmt.Errorf("%s, so the approval was removed: %s", what, again)
 	if err := s.VoidApproval(); err != nil {
 		said = fmt.Errorf("%s, and the approval could not be removed (%w): delete it, then %s", what, err, again)
@@ -238,6 +243,8 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	if r.atStart = r.others(ctx, nil); r.atStart == nil {
 		return "", ctx.Err()
 	}
+	p, _ := r.personal() // what is wrong with it is said below
+	r.config = p.See()
 	if r.approval, err = r.s.LoadApproval(); err != nil {
 		if errors.Is(err, store.ErrNotApproved) { // say now what approving would find
 			if _, _, rerr := r.resolved(r.cfg); rerr != nil {
@@ -259,6 +266,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	r.entry = setup.Build
+	fmt.Fprint(r.out, unset(r.cfg, r.entry))
 	again := fmt.Sprintf("run \"draoi approve %s\"", r.g.ID)
 	if r.tip, err = r.repo.Resolve(r.ref); err != nil {
 		return "", needsApproval{fmt.Errorf("branch draoi/%s: %w: %s", r.g.ID, err, again)}

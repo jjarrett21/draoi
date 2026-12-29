@@ -80,7 +80,11 @@ func find(a contract.Agent, program string, env []string) (string, error) {
 			}
 		}
 	}
-	return "", explained(fmt.Sprintf("agent %s: %q %s: install it, or change the agent in %s", a.Name, program, why, a.File()))
+	other := ""
+	if !a.Personal {
+		other = ", or choose another one for yourself in " + contract.Agent{Personal: true}.File()
+	}
+	return "", explained(fmt.Sprintf("agent %s: %q %s: install it, or change the agent in %s%s", a.Name, program, why, a.File(), other))
 }
 
 // explained is an ErrUnavailable that says only what is wrong and what to do.

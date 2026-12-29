@@ -425,7 +425,7 @@ func TestRun_InterruptedAfterForging(t *testing.T) {
 		t.Errorf("the approval is still there: %v", err)
 	}
 	report, err := os.ReadFile(opened(root).ReportPath())
-	if err != nil || !strings.Contains(string(report), "read the files again") {
+	if err != nil || !strings.Contains(string(report), "read the files and agents again") {
 		t.Errorf("report %v:\n%s", err, report)
 	}
 }
@@ -866,5 +866,19 @@ func TestReadme_ConfigExamplesLoad(t *testing.T) {
 	}
 	if examples < 3 {
 		t.Errorf("found %d config examples, want at least 3", examples)
+	}
+}
+
+// A file that the agent makes is noticed, and changes no exit code.
+func TestRun_PersonalConfigAppears(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "draoi/config.json")
+	root := approvedRepo(t, "mkdir -p "+filepath.Dir(path)+" && echo '{}' > "+path+" && "+good)
+	cmd := exec.Command(bin, run1...)
+	cmd.Dir, cmd.Env = root, append(os.Environ(), "XDG_CONFIG_HOME="+dir)
+	out, _ := cmd.CombinedOutput()
+	if code := cmd.ProcessState.ExitCode(); code != 0 || !strings.Contains(string(out), "warning: your personal config, "+path+", changed") {
+		t.Errorf("exit %d:\n%s", code, out)
 	}
 }
