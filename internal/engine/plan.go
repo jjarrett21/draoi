@@ -108,7 +108,7 @@ func Plan(ctx context.Context, root string, req PlanRequest, personal contract.P
 	if err != nil {
 		return fmt.Errorf("%w: make a first commit: Draoi works from commits", err)
 	}
-	own, err := readFiles(r.Root, slices.Clone(ownFiles))
+	own, err := readFiles(r.Root, slices.Clone(ownFiles), safefile.MaxFile)
 	if err != nil {
 		return needsApproval{err}
 	}
@@ -304,7 +304,8 @@ func (p *planner) work(ctx context.Context, req PlanRequest, in *bufio.Reader, t
 			return err
 		}
 		if why != "" {
-			why = head(Visible(why), tailBytes+2*reasonBytes) // the end of a check's output fits in
+			const most = tailBytes + 2*reasonBytes // the end of a check's output fits in
+			why = head(Visible(head(why, most)), most)
 			fmt.Fprintf(p.out, "This draft does not count:\n%s", block([]byte(why)))
 			if bad++; bad == maxDrafts {
 				return fmt.Errorf("%w: %d drafts did not count, the last one for the reason above", ErrNotPlanned, bad)
@@ -381,8 +382,8 @@ func (p *planner) prove(ctx context.Context) (why string, err error) {
 		return "These files are not yours to change, so put them back: " + some(others), nil
 	}
 
-	if path := p.tooLarge(id); path != "" {
-		return fmt.Sprintf("%s is larger than %d KiB, and a person has to read it.", path, maxText>>10), nil
+	if why := p.tooMuch(id); why != "" {
+		return why, nil
 	}
 	g, err := contract.LoadGoal(p.dir, id, p.cfg)
 	if err != nil {
@@ -394,7 +395,7 @@ func (p *planner) prove(ctx context.Context) (why string, err error) {
 			return fmt.Sprintf("%s cannot be a proof file: it is in a folder of Draoi or git.", name(path)), nil
 		}
 	}
-	files, err := readFiles(p.dir, slices.Clone(paths))
+	files, err := readFiles(p.dir, slices.Clone(paths), safefile.MaxFile)
 	if err != nil {
 		return err.Error(), nil
 	}
@@ -466,18 +467,28 @@ func (p *planner) prove(ctx context.Context) (why string, err error) {
 // maxText is the size of the largest GOAL.md or TASK.md that a draft may have.
 const maxText = 256 << 10
 
-// tooLarge returns a GOAL.md or TASK.md of goal id that is over maxText, or "". Whatever
-// else is wrong with them shows when they are loaded.
-func (p *planner) tooLarge(id string) string {
+// tooMuch says why goal id is more than Draoi loads, or is "". Whatever else is wrong with
+// its files shows when they are loaded.
+func (p *planner) tooMuch(id string) string {
 	dir := ".draoi/goals/" + id
 	paths := []string{dir + "/GOAL.md"}
-	tasks, _ := safefile.ReadDir(filepath.Join(p.dir, dir, "tasks"))
-	for _, t := range tasks {
-		paths = append(paths, dir+"/tasks/"+t.Name()+"/TASK.md")
+	if f, err := safefile.OpenDir(filepath.Join(p.dir, dir, "tasks")); err == nil {
+		const most = 100
+		entries, _ := f.ReadDir(most) // not all: there can be any number
+		f.Close()
+		if len(entries) < most { // LoadGoal skips these
+			entries = slices.DeleteFunc(entries, func(e fs.DirEntry) bool { return strings.HasPrefix(e.Name(), ".") })
+		}
+		if len(entries) > 1 {
+			return fmt.Sprintf("%s/tasks has at least %d tasks, and a goal can have only one so far.", dir, len(entries))
+		}
+		for _, e := range entries {
+			paths = append(paths, dir+"/tasks/"+e.Name()+"/TASK.md")
+		}
 	}
 	for _, path := range paths {
 		if info, err := lstat(p.dir, path); err == nil && info.Size() > maxText {
-			return name(path)
+			return fmt.Sprintf("%s is larger than %d KiB, and a person has to read it.", name(path), maxText>>10)
 		}
 	}
 	return ""

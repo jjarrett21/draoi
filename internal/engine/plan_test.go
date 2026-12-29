@@ -627,6 +627,24 @@ func TestPlan_BadDraft(t *testing.T) {
 		"task file too large":   {nil, edit(t, draftTask, "End the session.", strings.Repeat("a", 256<<10)), drafts(), []string{"tasks/login/TASK.md is larger than 256 KiB"}},
 		"two tasks": {nil, func(dir string) { write(t, filepath.Join(dir, draftDir, "tasks/b/TASK.md"), aDraftTask) },
 			drafts(remove(draftDir + "/tasks/b")), []string{"2 tasks"}},
+		"many large tasks": {nil, func(dir string) {
+			for i := 0; i < 20; i++ {
+				write(t, filepath.Join(dir, draftDir, fmt.Sprintf("tasks/b%d/TASK.md", i)), strings.Repeat("x\n", 20<<10))
+			}
+		}, drafts(func(dir string) {
+			for i := 0; i < 20; i++ {
+				os.RemoveAll(filepath.Join(dir, draftDir, fmt.Sprintf("tasks/b%d", i)))
+			}
+		}), []string{"  | " + draftDir + "/tasks has at least 21 tasks"}},
+		"tests too large together": {nil, func(dir string) {
+			write(t, filepath.Join(dir, "tests/b"), "")
+			for _, path := range []string{draftTest, "tests/b"} {
+				if err := os.Truncate(filepath.Join(dir, path), 60<<20); err != nil {
+					t.Error(err)
+				}
+			}
+			edit(t, draftTask, "proof:\n", "proof:\n  - tests/b\n")(dir)
+		}, drafts(), []string{"together", "larger than 100 MiB"}},
 		"goal exists, not committed": {func(root string) { write(t, filepath.Join(root, draftGoal), "mine") }, nil, underOther, []string{"choose another name"}},
 		"goal exists, committed": {func(root string) {
 			commit(t, root, map[string]string{draftGoal: "mine"})

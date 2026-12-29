@@ -459,7 +459,7 @@ func head(reason string, most int) string {
 		return reason
 	}
 	at := most
-	for !utf8.RuneStart(reason[at]) {
+	for at > 0 && !utf8.RuneStart(reason[at]) {
 		at--
 	}
 	return reason[:at] + "\n[cut: the rest of the reason is left out]"

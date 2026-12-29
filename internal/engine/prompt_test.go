@@ -273,3 +273,12 @@ func TestPrompts_NeverMentionWaive(t *testing.T) {
 		}
 	}
 }
+
+func TestDraftReasonCut(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]string{"abcd": "abcd", "abcde": "abcd\n[cut", "abc\u00e9": "abc\n[cut", strings.Repeat("\x80", 9): "\n[cut"} {
+		if got := head(in, 4); !strings.HasPrefix(got, want) || in == want && got != want {
+			t.Errorf("%q: %q", in, got)
+		}
+	}
+}

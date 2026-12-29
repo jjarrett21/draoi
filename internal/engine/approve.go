@@ -422,11 +422,12 @@ func goalFiles(g contract.Goal) []string {
 
 // readContract reads every file an approval of g commits, sorted by path.
 func readContract(root string, g contract.Goal) ([]file, error) {
-	return readFiles(root, append(goalFiles(g), ownFiles...))
+	return readFiles(root, append(goalFiles(g), ownFiles...), math.MaxInt)
 }
 
-// readFiles reads paths, sorted. A missing one is an error, unless every repo may lack it.
-func readFiles(root string, paths []string) ([]file, error) {
+// readFiles reads paths, sorted, of at most most bytes together. A missing one is an error,
+// unless every repo may lack it.
+func readFiles(root string, paths []string, most int) ([]file, error) {
 	slices.Sort(paths)
 	var files []file
 	for _, p := range slices.Compact(paths) {
@@ -438,6 +439,9 @@ func readFiles(root string, paths []string) ([]file, error) {
 		}
 		if err != nil {
 			return nil, err
+		}
+		if most -= len(f.data); most < 0 {
+			return nil, fmt.Errorf("the files of the goal are together larger than %d MiB", safefile.MaxFile>>20)
 		}
 		files = append(files, f)
 	}
