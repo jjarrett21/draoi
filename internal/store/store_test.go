@@ -428,12 +428,13 @@ func TestGitignore(t *testing.T) {
 	write(t, s.ReportPath(), "r")
 	write(t, filepath.Join(filepath.Dir(s.ReportPath()), "goal.log"), "g")
 	write(t, s.BaselineLog("t"), "b")
+	write(t, filepath.Join(filepath.Dir(s.BaselineLog("t")), "misses.json"), "m")
 	for _, name := range []string{"prompt.md", "agent.log", "check.log", "review.md", "review.log", "goal.log", "finding-3-1.log"} {
 		write(t, filepath.Join(attempt, name), name)
 	}
 	generated := files(t, filepath.Join(root, ".draoi"))
 	generated = slices.DeleteFunc(generated, func(p string) bool { return p == ".gitignore" })
-	if len(generated) != 16 {
+	if len(generated) != 17 {
 		t.Fatalf("generated = %v", generated)
 	}
 	for _, p := range generated {
@@ -526,6 +527,7 @@ const oldGitignore = `.draoi-tmp-*
 `
 
 const newLines = `/goals/*/tasks/*/review.json
+/goals/*/tasks/*/misses.json
 /goals/*/tasks/*/attempts/*/review.md
 /goals/*/tasks/*/attempts/*/review.log
 /goals/*/tasks/*/attempts/*/goal.log

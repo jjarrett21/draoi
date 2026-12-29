@@ -109,6 +109,7 @@ const gitignore = tmpPrefix + `*
 /goals/*/tasks/*/state.json
 /goals/*/tasks/*/baseline.log
 /goals/*/tasks/*/review.json
+/goals/*/tasks/*/misses.json
 /goals/*/tasks/*/attempts/*/prompt.md
 /goals/*/tasks/*/attempts/*/agent.log
 /goals/*/tasks/*/attempts/*/evidence.json
@@ -504,7 +505,7 @@ const maxIgnore = 1 << 20
 
 // UpdateIgnore adds the lines that .draoi/.gitignore lacks: one written by an
 // older version would let newer files into a commit. It reads the file, so call
-// it only before anything has run.
+// it only before anything has run, or where nothing depends on what it says.
 func (s *Store) UpdateIgnore() error {
 	path := filepath.Join(s.root, ".draoi", ".gitignore")
 	info, err := os.Lstat(path)

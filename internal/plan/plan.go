@@ -14,16 +14,16 @@ const (
 	Dir           = ".draoi-plan"
 	QuestionsFile = Dir + "/questions.json"
 	DraftFile     = Dir + "/draft.json"
+	MissesFile    = Dir + "/misses.json"
 )
 
 const (
 	maxFile      = 64 << 10
 	MaxQuestions = 5
 	MaxQuestion  = 1 << 10
+	MaxMisses    = 10
+	MaxMiss      = 1 << 10
 )
-
-// Questions is what the planner needs a person to decide.
-type Questions struct{ Questions []string }
 
 // Draft is what the planner says of the goal it wrote. Split is the tasks that a large
 // one needs, and is empty for a small one.
@@ -32,22 +32,35 @@ type Draft struct {
 	Split           []string
 }
 
-// ReadQuestions returns the questions in the file under root. Anything that is not
-// exactly the format is an error, here and in ReadDraft.
+// ReadQuestions returns what the planner needs a person to decide, from the file under
+// root. Anything that is not exactly the format is an error, here and in what follows.
 func ReadQuestions(root string) ([]string, error) {
-	var q Questions
-	if err := read(root, QuestionsFile, map[string]any{"questions": &q.Questions}); err != nil {
+	return readList(root, QuestionsFile, "questions", MaxQuestions, MaxQuestion)
+}
+
+// ReadMisses returns the bugs that a reviewer says the drafted tests would miss.
+func ReadMisses(root string) ([]string, error) { return ReadMissesAt(root, MissesFile) }
+
+// ReadMissesAt is ReadMisses for a copy at file, in a folder right under root.
+func ReadMissesAt(root, file string) ([]string, error) {
+	return readList(root, file, "misses", MaxMisses, MaxMiss)
+}
+
+// readList returns the at most most texts under key, each of at most size bytes.
+func readList(root, file, key string, most, size int) ([]string, error) {
+	var list []string
+	if err := read(root, file, map[string]any{key: &list}); err != nil {
 		return nil, err
 	}
-	if len(q.Questions) > MaxQuestions {
-		return nil, fmt.Errorf("%s: %d questions, at most %d are asked", QuestionsFile, len(q.Questions), MaxQuestions)
+	if len(list) > most {
+		return nil, fmt.Errorf("%s: %d %s, at most %d are allowed", file, len(list), key, most)
 	}
-	for i, text := range q.Questions {
-		if len(text) > MaxQuestion {
-			return nil, fmt.Errorf("%s: question %d is longer than %d bytes", QuestionsFile, i+1, MaxQuestion)
+	for i, text := range list {
+		if len(text) > size {
+			return nil, fmt.Errorf("%s: number %d is longer than %d bytes", file, i+1, size)
 		}
 	}
-	return q.Questions, nil
+	return list, nil
 }
 
 // ReadDraft returns the draft in the file under root. Its Goal can be used in a path.

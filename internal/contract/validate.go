@@ -248,6 +248,9 @@ func validateProof(root string, g Goal) error {
 	return errors.Join(errs...)
 }
 
+// CheckPaths checks the paths that c names against what is under root, as Load does.
+func (c Config) CheckPaths(root string) error { return validateOnDisk(root, c, Goal{}) }
+
 // validateOnDisk rejects owns, reads, protected and risky paths that would not match what
 // git reports: a different case, or a trailing / that disagrees with what is there.
 // Missing paths are fine.

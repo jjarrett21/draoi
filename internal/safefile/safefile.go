@@ -31,14 +31,22 @@ func Open(path string, flag int, perm fs.FileMode) (*os.File, error) {
 	return f, nil
 }
 
-// ReadFile is os.ReadFile through Open, with flag added.
+// MaxFile is more than any file that is read whole needs. An agent can leave one that
+// memory cannot hold.
+const MaxFile = 100 << 20
+
+// ReadFile is os.ReadFile through Open, with flag added, for at most MaxFile bytes.
 func ReadFile(path string, flag int) ([]byte, error) {
 	f, err := Open(path, os.O_RDONLY|flag, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return io.ReadAll(f)
+	b, err := io.ReadAll(io.LimitReader(f, MaxFile+1))
+	if err == nil && len(b) > MaxFile {
+		return nil, fmt.Errorf("%s is larger than %d MiB", path, MaxFile>>20)
+	}
+	return b, err
 }
 
 // WriteNew creates path, and fails if anything is there. A failed write leaves no file.

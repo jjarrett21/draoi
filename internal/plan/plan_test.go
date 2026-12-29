@@ -141,3 +141,15 @@ func TestReadDraft(t *testing.T) {
 	}
 	refused(t, roots, func(root string) error { _, err := ReadDraft(root); return err })
 }
+
+func TestReadMisses(t *testing.T) {
+	ten := `{"misses": ["1","2","3","4","5","6","7","8","9","` + strings.Repeat("a", MaxMiss) + `"]}`
+	if got, err := ReadMisses(written(t, MissesFile, ten)); err != nil || len(got) != MaxMisses {
+		t.Errorf("%q, %v", got, err)
+	}
+	roots := oddFiles(t, MissesFile, `{"misses": []}`)
+	roots["eleven"] = written(t, MissesFile, strings.Replace(ten, `"1"`, `"0","1"`, 1))
+	roots["too long"] = written(t, MissesFile, strings.Replace(ten, `aaa"`, `aaaa"`, 1))
+	roots["other key"] = written(t, MissesFile, `{"questions": []}`)
+	refused(t, roots, func(root string) error { _, err := ReadMisses(root); return err })
+}

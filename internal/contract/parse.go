@@ -71,13 +71,21 @@ func taskFile(goal, task string) string {
 
 // Load parses and validates one goal. root holds .draoi/. The error joins every problem found.
 func Load(root, goalID string) (Goal, Config, error) {
+	cfg, err := LoadConfig(root)
+	g, gerr := LoadGoal(root, goalID, cfg)
+	if err := errors.Join(err, gerr); err != nil {
+		return Goal{}, Config{}, err
+	}
+	return g, cfg, nil
+}
+
+// LoadGoal is Load for a root whose own config does not count: cfg does.
+func LoadGoal(root, goalID string, cfg Config) (Goal, error) {
 	// Checked before goalID is used in a path.
 	if !validName(goalID) {
-		return Goal{}, Config{}, fmt.Errorf("goal name %q: use only a-z, 0-9 and -", goalID)
+		return Goal{}, fmt.Errorf("goal name %q: use only a-z, 0-9 and -", goalID)
 	}
 	var errs []error
-	cfg, err := LoadConfig(root)
-	errs = append(errs, err)
 	g, err := loadGoal(root, goalID, cfg.Check)
 	errs = append(errs, err)
 
@@ -108,9 +116,9 @@ func Load(root, goalID string) (Goal, Config, error) {
 	errs = append(errs, validateCovers(g), validateRisky(cfg, g), validateProof(root, g), validateOnDisk(root, cfg, g))
 
 	if err := errors.Join(errs...); err != nil {
-		return Goal{}, Config{}, err
+		return Goal{}, err
 	}
-	return g, cfg, nil
+	return g, nil
 }
 
 // LoadConfig parses and validates the repo's config. root holds .draoi/.

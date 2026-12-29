@@ -26,6 +26,7 @@ import (
 	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gate"
 	"github.com/jjarrett21/draoi/internal/gitx"
+	"github.com/jjarrett21/draoi/internal/plan"
 	"github.com/jjarrett21/draoi/internal/safefile"
 	"github.com/jjarrett21/draoi/internal/store"
 )
@@ -154,6 +155,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 
 	var shown bytes.Buffer
 	show(&shown, g, cfg, setup, files, removed, dirty, base, from, modes)
+	shown.WriteString(missesNote(root, goalID, task.ID))
 	moved := headNote(r, g, cfg, noted(rec, root))
 	if moved != "" {
 		fmt.Fprintf(&shown, "\nwarning: %s", moved)
@@ -405,21 +407,33 @@ func holds(dir string, f file, modes bool) bool {
 	return err == nil && bytes.Equal(contract.LF(got.data), contract.LF(f.data)) && (!modes || got.exec == f.exec)
 }
 
-// readContract reads every file an approval of g commits, sorted by path.
-func readContract(root string, g contract.Goal) ([]file, error) {
-	const dogma = ".draoi/DOGMA.md"
+// ownFiles are what every goal of a repo shares.
+var ownFiles = []string{".draoi/.gitignore", ".draoi/config.json", ".draoi/DOGMA.md"}
+
+// goalFiles lists the files that only g consists of.
+func goalFiles(g contract.Goal) []string {
 	dir := ".draoi/goals/" + g.ID
-	paths := append(g.ProofFiles(), ".draoi/.gitignore", ".draoi/config.json", dogma, dir+"/GOAL.md")
+	paths := append(g.ProofFiles(), dir+"/GOAL.md")
 	for _, t := range g.Tasks {
 		paths = append(paths, dir+"/tasks/"+t.ID+"/TASK.md")
 	}
+	return paths
+}
+
+// readContract reads every file an approval of g commits, sorted by path.
+func readContract(root string, g contract.Goal) ([]file, error) {
+	return readFiles(root, append(goalFiles(g), ownFiles...))
+}
+
+// readFiles reads paths, sorted. A missing one is an error, unless every repo may lack it.
+func readFiles(root string, paths []string) ([]file, error) {
 	slices.Sort(paths)
 	var files []file
 	for _, p := range slices.Compact(paths) {
 		f, err := readFile(root, p)
 		// Draoi's .gitignore appears with its first lock or save, which a clone
 		// that only verifies has not had. The hash leaves it out.
-		if (p == dogma || p == ".draoi/.gitignore") && errors.Is(err, fs.ErrNotExist) {
+		if (p == ".draoi/DOGMA.md" || p == ".draoi/.gitignore") && errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
@@ -544,7 +558,7 @@ func build(r gitx.Repo, files []file, removed []string, base, goalID string) (co
 		if err != nil {
 			return "", err
 		}
-		return "", fmt.Errorf("the repo is not normalized: git would change %s on the next commit; run \"git add --renormalize .\", commit, and approve again", names(changed))
+		return "", fmt.Errorf("the repo is not normalized: git would change %s on the next commit; run \"git add --renormalize .\", commit, and run this again", names(changed))
 	}
 
 	for _, p := range removed {
@@ -609,6 +623,38 @@ func verify(r gitx.Repo, g contract.Goal, commit, hash string, files []file, mod
 
 func mismatch(err error) error {
 	return needsApproval{fmt.Errorf("the new commit does not hold the files you were shown (%w); a likely cause is .gitignore keeping a contract or proof file out of the commit", err)}
+}
+
+func missesPath(goal, task string) string {
+	return ".draoi/goals/" + goal + "/tasks/" + task + "/misses.json"
+}
+
+// missesNote says which bugs the tests of a drafted goal were said to miss, or is "". An
+// agent said so, and nothing depends on it.
+func missesNote(root, goal, task string) string {
+	_, err := lstat(root, missesPath(goal, task))
+	if errors.Is(err, fs.ErrNotExist) {
+		return ""
+	}
+	var misses []string
+	if err == nil {
+		misses, err = plan.ReadMissesAt(filepath.Join(root, ".draoi/goals", goal, "tasks"), task+"/misses.json")
+	}
+	if err != nil {
+		return fmt.Sprintf("\nnote: what the reviewer of the draft said cannot be shown: %s\n", name(err.Error()))
+	}
+	if len(misses) == 0 {
+		return ""
+	}
+	return "\nWhen this goal was planned, the review agent said that its tests would miss these bugs:\n" + blocks(misses)
+}
+
+func blocks(texts []string) string {
+	var b strings.Builder
+	for _, text := range texts {
+		b.WriteString("-\n" + block([]byte(text)))
+	}
+	return b.String()
 }
 
 func show(out io.Writer, g contract.Goal, cfg contract.Config, setup contract.Setup, files []file, removed, dirty []string, base, from string, modes bool) {

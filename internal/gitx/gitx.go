@@ -744,6 +744,15 @@ func (r Repo) Dirty(dir string) ([]string, error) {
 	return files, nil
 }
 
+// WorktreeHead returns the commit that HEAD of dir, a worktree from AddWorktree, is at.
+func (r Repo) WorktreeHead(dir string) (string, error) {
+	dir, _, at, env, err := r.at(dir)
+	if err != nil {
+		return "", err
+	}
+	return run(dir, env, append(at, "rev-parse", "--verify", "HEAD^{commit}")...)
+}
+
 // CheckoutConflicts lists the paths of commit that dir, a fresh checkout of it,
 // does not hold as recorded: missing, of another type, or one file or symlink
 // under two names because the disk does not tell them apart. Contents, permissions and

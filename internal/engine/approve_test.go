@@ -909,7 +909,7 @@ func TestApprove_CompletesAnOldGitignore(t *testing.T) {
 
 	mustApprove(t, root)
 	want := old
-	for _, name := range []string{"review.json", "attempts/*/review.md", "attempts/*/review.log",
+	for _, name := range []string{"review.json", "misses.json", "attempts/*/review.md", "attempts/*/review.log",
 		"attempts/*/goal.log", "attempts/*/finding-*.log", "attempts/*/artifacts"} {
 		want += "/goals/*/tasks/*/" + name + "\n"
 	}

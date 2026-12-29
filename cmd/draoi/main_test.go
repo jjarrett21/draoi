@@ -982,6 +982,11 @@ func TestPlan(t *testing.T) {
 cat > "`+told+`/next"
 if grep -q '"goal": ' "`+told+`/next"; then
 	mv "`+told+`/next" "`+told+`/draft"
+	goal=.draoi/goals/login-session
+	mkdir -p $goal/tasks/login tests
+	printf -- '---\ncheck: sh tests/login.sh\n---\nThe goal.\n' > $goal/GOAL.md
+	printf -- '---\ncheck: sh tests/login.sh\nexpect_failure: not yet\nproof:\n  - tests/login.sh\nowns:\n  - src/\n---\nDo it.\n' > $goal/tasks/login/TASK.md
+	echo 'test -f src/done || { echo not yet; exit 1; }' > tests/login.sh
 	echo '{"goal":"login-session","size":"'$(cat "`+told+`/size")'","why":"One file.","split":'$(cat "`+told+`/split")'}' > .draoi-plan/draft.json
 else
 	mv "`+told+`/next" "`+told+`/questions"
@@ -1018,6 +1023,14 @@ fi
 		if code != 0 || !strings.Contains(out, "Goal: login-session") || !strings.Contains(screen, "Keep the old cookie?") || strings.Contains(out, "cookie") {
 			t.Errorf("%q: exit %d:\n%s\n%s", c.args, code, screen, out)
 		}
+		if !strings.Contains(string(readFile(t, filepath.Join(root, "tests/login.sh"))), "not yet") {
+			t.Errorf("%q: the test is not in the checkout", c.args)
+		}
+		for _, made := range []string{".draoi/goals", "tests"} {
+			if err := os.RemoveAll(filepath.Join(root, made)); err != nil {
+				t.Fatal(err)
+			}
+		}
 		draft := string(readFile(t, filepath.Join(told, "draft")))
 		for _, prompt := range []string{draft, string(readFile(t, filepath.Join(told, "questions")))} {
 			if !strings.Contains(prompt, c.want) {
@@ -1027,6 +1040,12 @@ fi
 		if !strings.Contains(draft, "  | only for a week\n") || strings.Contains(draft, "asked for one task") != (c.args[0] == "--small") {
 			t.Errorf("%q: the prompt for the draft:\n%s", c.args, draft)
 		}
+	}
+
+	// The test that the draft would write is there already.
+	write(t, filepath.Join(root, "tests/login.sh"), "mine")
+	if code, _, out := planned(t, root, "", "\n", "x"); code != 1 || !strings.Contains(out, "not committed: tests/login.sh") {
+		t.Errorf("exit %d:\n%s", code, out)
 	}
 
 	write(t, filepath.Join(told, "size"), "large")

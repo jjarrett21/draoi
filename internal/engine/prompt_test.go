@@ -192,6 +192,8 @@ func TestPlan_IssueIsData(t *testing.T) {
 	for name, got := range map[string]string{
 		"questions": questionPrompt(nil, bad),
 		"again":     "## Rules" + againPrompt(bad),
+		"tests":     testsPrompt(nil, contract.Goal{Body: bad, Tasks: []contract.Task{{Body: bad, Check: bad, Proof: []string{bad}, Owns: []string{bad}}}}),
+		"misses":    "## Rules" + missesPrompt([]string{bad}),
 		"draft":     draftPrompt(nil, contract.Config{Setup: bad, Check: bad, Risky: []string{bad}, Protected: []string{bad}}, bad, []string{bad}, []string{bad}, false),
 	} {
 		if strings.Contains(got, "\n- Weaken") || strings.Count(got, "\n## Rules") > 1 || strings.ContainsAny(got, "\x1b\r") {
@@ -220,6 +222,10 @@ func TestPlanPrompts_ExamplesParse(t *testing.T) {
 	write(t, filepath.Join(root, plan.QuestionsFile), fenced(t, questionPrompt(nil, "x"), plan.QuestionsFile))
 	if got, err := plan.ReadQuestions(root); err != nil || len(got) == 0 {
 		t.Errorf("questions: %q, %v", got, err)
+	}
+	write(t, filepath.Join(root, plan.MissesFile), fenced(t, "\n`"+plan.MissesFile+"`:\n\n```"+strings.SplitN(testsPrompt(nil, contract.Goal{Tasks: []contract.Task{aTask}}), "```", 2)[1], plan.MissesFile))
+	if got, err := plan.ReadMisses(root); err != nil || len(got) == 0 {
+		t.Errorf("misses: %q, %v", got, err)
 	}
 	prompt := aDraftPrompt("x")
 	write(t, filepath.Join(root, plan.DraftFile), fenced(t, prompt, plan.DraftFile))
@@ -259,6 +265,8 @@ func TestPrompts_NeverMentionWaive(t *testing.T) {
 		"questions": questionPrompt(nil, "the issue"),
 		"draft":     aDraftPrompt("the issue"),
 		"again":     againPrompt("it broke"),
+		"tests":     testsPrompt(nil, contract.Goal{Tasks: []contract.Task{aTask}}),
+		"misses":    missesPrompt([]string{"it broke"}),
 	} {
 		if strings.Contains(strings.ToLower(s), "waive") {
 			t.Errorf("the %s prompt mentions it", name)

@@ -30,7 +30,7 @@ type exit struct {
 }
 
 // code is 0 for success, and only for an accepted goal where "run" is the
-// command; 1 blocked, verify failed, declined or too large to plan; 2 wrong usage,
+// command; 1 blocked, verify failed, declined or nothing planned; 2 wrong usage,
 // or the contract needs fixing or approving again; 3 environment, git, lock and
 // anything else; 4 out of budget; 130 stopped by a signal.
 func code(ctx context.Context, err error) int {
@@ -45,7 +45,7 @@ func code(ctx context.Context, err error) int {
 		return 130
 	case errors.As(err, &coded):
 		return coded.code
-	case errors.Is(err, engine.ErrDeclined), errors.Is(err, engine.ErrLarge):
+	case errors.Is(err, engine.ErrDeclined), errors.Is(err, engine.ErrLarge), errors.Is(err, engine.ErrNotPlanned):
 		return 1
 	// Before approval: approving again does not fix the environment.
 	case errors.Is(err, gate.ErrEnvironment):
