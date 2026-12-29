@@ -23,6 +23,7 @@ func TestLive_Claude(t *testing.T) {
 	if os.Getenv("DRAOI_LIVE") != "1" {
 		t.Skip("spends money: set DRAOI_LIVE=1 to run it")
 	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	root := t.TempDir()
 	for path, content := range map[string]string{
 		"go.mod":                    "module example.com/calc\n\ngo 1.22\n",
@@ -104,7 +105,10 @@ func TestLive_Claude(t *testing.T) {
 		t.Fatal("not accepted")
 	}
 
-	s := store.Open(root, "calc")
+	s, err := store.Open(root, filepath.Join(root, ".git"), "calc")
+	if err != nil {
+		t.Fatal(err)
+	}
 	st, err := s.LoadTask("add")
 	if err != nil {
 		t.Fatal(err)

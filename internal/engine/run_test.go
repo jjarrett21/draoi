@@ -113,13 +113,13 @@ func read(t *testing.T, path string) string {
 
 func report(t *testing.T, root string) string {
 	t.Helper()
-	b, _ := os.ReadFile(store.Open(root, "g").ReportPath())
+	b, _ := os.ReadFile(opened(root).ReportPath())
 	return string(b)
 }
 
 func state(t *testing.T, root string) store.TaskState {
 	t.Helper()
-	st, err := store.Open(root, "g").LoadTask("t")
+	st, err := opened(root).LoadTask("t")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestRun_AcceptsWorkingFix(t *testing.T) {
 	if got := git(t, root, "rev-parse", "refs/draoi/g/t/1"); got != commit {
 		t.Errorf("attempt ref %s, branch %s", got, commit)
 	}
-	s := store.Open(root, "g")
+	s := opened(root)
 	approval, err := s.LoadApproval()
 	if err != nil {
 		t.Fatal(err)
@@ -387,7 +387,7 @@ func TestRun_ForgedFilesAreNotBelieved(t *testing.T) {
 		if st := state(t, root); st.Status != store.Blocked || st.Counted != 2 || tip(t, root) != base {
 			t.Errorf("state = %+v", st)
 		}
-		if ev, err := store.Open(root, "g").LoadEvidence("t", 2); err != nil || ev.ExitCode != 1 {
+		if ev, err := opened(root).LoadEvidence("t", 2); err != nil || ev.ExitCode != 1 {
 			t.Errorf("evidence %+v, %v", ev, err)
 		}
 		if got := outcomeLines(report(t, root)); len(got) != 1 || got[0] != "Outcome: blocked" {
@@ -475,7 +475,7 @@ func TestRun_ChangedGitSettingsStop(t *testing.T) {
 
 func notApproved(t *testing.T, root string) {
 	t.Helper()
-	if _, err := store.Open(root, "g").LoadApproval(); !errors.Is(err, store.ErrNotApproved) {
+	if _, err := opened(root).LoadApproval(); !errors.Is(err, store.ErrNotApproved) {
 		t.Errorf("the approval is still there: %v", err)
 	}
 }
@@ -758,7 +758,7 @@ func TestRun_Cancel(t *testing.T) {
 						if c.want != context.Canceled {
 							return
 						}
-						if during, _ = store.Open(root, "g").LoadTask("t"); during.PID != 0 {
+						if during, _ = opened(root).LoadTask("t"); during.PID != 0 {
 							cancel()
 							return
 						}
@@ -897,7 +897,7 @@ func TestRun_StaleStateNeedsApprovingAgain(t *testing.T) {
 	for _, status := range []store.Status{store.Running, store.Verifying} {
 		t.Run(string(status), func(t *testing.T) {
 			root := approved(t, goal{}, good)
-			if err := store.Open(root, "g").SaveTask("t", store.TaskState{Status: status, Attempt: 1}); err != nil {
+			if err := opened(root).SaveTask("t", store.TaskState{Status: status, Attempt: 1}); err != nil {
 				t.Fatal(err)
 			}
 			mustRun(t, root, Accepted, 1)
@@ -969,7 +969,7 @@ func TestRun_SwappedContractIsNeverRun(t *testing.T) {
 	defer func() { close(stop); <-stopped }()
 	a := scripted(t, root)
 	for i := 0; i < 40; i++ {
-		if err := store.Open(root, "g").SaveTask("t", store.TaskState{Status: store.Pending, Attempt: i * 3}); err != nil {
+		if err := opened(root).SaveTask("t", store.TaskState{Status: store.Pending, Attempt: i * 3}); err != nil {
 			t.Fatal(err)
 		}
 		outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
@@ -1012,7 +1012,7 @@ func TestRun_GoalCheckChangingSettingsIsNotAccepted(t *testing.T) {
 	if outcome != "" || strings.Contains(report(t, root), "accepted") {
 		t.Errorf("outcome %q\n%s", outcome, report(t, root))
 	}
-	if _, err := store.Open(root, "g").LoadGoalEvidence(); err == nil {
+	if _, err := opened(root).LoadGoalEvidence(); err == nil {
 		t.Error("goal evidence was saved")
 	}
 }
@@ -1119,7 +1119,7 @@ func TestRun_DoneTaskIsCheckedAgain(t *testing.T) {
 			flag := filepath.Join(t.TempDir(), "flag")
 			root := approved(t, goal{proof: "if [ -e " + flag + " ]; then " + c.then + "; fi\n" + proof}, good)
 			mustRun(t, root, Accepted, 1)
-			s := store.Open(root, "g")
+			s := opened(root)
 			before, err := s.LoadGoalEvidence()
 			if err != nil {
 				t.Fatal(err)

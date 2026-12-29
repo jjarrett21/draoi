@@ -191,7 +191,8 @@ func (r Repo) verify(rev string) (string, error) {
 	return out, err
 }
 
-func (r Repo) commonDir() (string, error) {
+// CommonDir returns the git folder that all worktrees of the repo share.
+func (r Repo) CommonDir() (string, error) {
 	return r.git("rev-parse", "--path-format=absolute", "--git-common-dir")
 }
 
@@ -231,7 +232,7 @@ func (r Repo) at(dir string) (abs, admin string, args, env []string, err error) 
 	if err != nil || filepath.Dir(abs) != cache {
 		return
 	}
-	common, err := r.commonDir()
+	common, err := r.CommonDir()
 	if err != nil {
 		return
 	}
@@ -686,7 +687,7 @@ func (r Repo) SettingsFingerprint() (string, error) {
 		}
 	}
 
-	common, err := r.commonDir()
+	common, err := r.CommonDir()
 	if err != nil {
 		return "", err
 	}

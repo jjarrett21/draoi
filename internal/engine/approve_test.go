@@ -66,11 +66,21 @@ func TestMain(m *testing.M) {
 		for name, value := range map[string]string{
 			"HOME": home, "XDG_CACHE_HOME": filepath.Join(home, "cache"),
 			"XDG_CONFIG_HOME": filepath.Join(home, "config"), "GIT_CONFIG_NOSYSTEM": "1",
+			"XDG_STATE_HOME": filepath.Join(home, "state"),
 		} {
 			os.Setenv(name, value)
 		}
 		return m.Run()
 	}())
+}
+
+// opened is what Draoi has saved about goal "g" of the repo at root.
+func opened(root string) *store.Store {
+	s, err := store.Open(root, filepath.Join(root, ".git"), "g")
+	if err != nil {
+		panic(err)
+	}
+	return s
 }
 
 // newRepo makes a repo with an uncommitted goal "g". marker is a file outside
@@ -266,7 +276,7 @@ func TestApprove_CommitsProofBeforeWork(t *testing.T) {
 		t.Errorf("base.txt = %q", b)
 	}
 
-	s := store.Open(root, "g")
+	s := opened(root)
 	a, err := s.LoadApproval()
 	if err != nil {
 		t.Fatal(err)
@@ -324,7 +334,7 @@ func TestApprove_AgainAfterEdit(t *testing.T) {
 	t.Parallel()
 	root, _ := newRepo(t)
 	mustApprove(t, root)
-	s := store.Open(root, "g")
+	s := opened(root)
 	first, err := s.LoadApproval()
 	if err != nil {
 		t.Fatal(err)
@@ -348,8 +358,11 @@ func TestApprove_AgainAfterEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (store.TaskState{Status: store.Pending, Attempt: 4, Tip: tip(t, root)}); st != want {
+	if want := (store.TaskState{Status: store.Pending, Attempt: 4}); st != want {
 		t.Errorf("state = %+v, want %+v", st, want)
+	}
+	if got := recordedTip(t, root); got != tip(t, root) {
+		t.Errorf("recorded the branch at %q", got)
 	}
 }
 
@@ -524,7 +537,7 @@ func accepted(t *testing.T) (root string, s *store.Store, st store.TaskState) {
 	root, _ = newRepo(t)
 	mustApprove(t, root)
 	commitOnBranch(t, root, func(dir string) { write(t, filepath.Join(dir, "src/done"), "") })
-	s = store.Open(root, "g")
+	s = opened(root)
 	st = store.TaskState{Status: store.Accepted, Attempt: 2, Counted: 1, ElapsedSec: 9, CostUSD: 1, CostKnown: true}
 	if err := s.SaveTask("t", st); err != nil {
 		t.Fatal(err)
@@ -541,7 +554,6 @@ func TestApprove_AcceptedStillPasses(t *testing.T) {
 	root, s, want := accepted(t)
 	write(t, filepath.Join(root, goalPath), "---\ncheck: true\nattempts: 5\n---\nThe goal.\n")
 	mustApprove(t, root)
-	want.Tip = tip(t, root)
 	if st, err := s.LoadTask("t"); err != nil || st != want {
 		t.Errorf("state = %+v, %v; want %+v", st, err, want)
 	}
@@ -678,7 +690,7 @@ func TestApprove_AcceptedNoLongerPasses(t *testing.T) {
 			change(t, root)
 			mustApprove(t, root)
 			st, err := s.LoadTask("t")
-			if want := (store.TaskState{Status: store.Pending, Attempt: 2, Tip: tip(t, root)}); err != nil || st != want {
+			if want := (store.TaskState{Status: store.Pending, Attempt: 2}); err != nil || st != want {
 				t.Errorf("state = %+v, %v; want %+v", st, err, want)
 			}
 			if now, err := s.LoadEvidence("t", 2); err != nil || now != evidence {
@@ -708,7 +720,7 @@ func TestApprove_PartWayFailureLeavesUnapproved(t *testing.T) {
 	write(t, filepath.Join(root, "proof_test.sh"), "rm '"+state+"' && mkdir '"+state+"'\n"+proof)
 	_, err := approve(root, "y\n")
 	wantError(t, err, "state.json")
-	if _, err := store.Open(root, "g").LoadApproval(); !errors.Is(err, store.ErrNotApproved) {
+	if _, err := opened(root).LoadApproval(); !errors.Is(err, store.ErrNotApproved) {
 		t.Errorf("approval err = %v, want ErrNotApproved", err)
 	}
 }
@@ -741,7 +753,7 @@ func TestApprove_AcceptedAfterAStop(t *testing.T) {
 	write(t, filepath.Join(root, taskPath), passTask)
 	write(t, filepath.Join(root, "proof_test.sh"), "true\n")
 	mustApprove(t, root)
-	s := store.Open(root, "g")
+	s := opened(root)
 	st := store.TaskState{Status: store.Accepted, Attempt: 2}
 	if err := s.SaveTask("t", st); err != nil {
 		t.Fatal(err)
@@ -767,7 +779,7 @@ func TestApprove_AcceptedAfterAStop(t *testing.T) {
 	write(t, state, string(saved))
 
 	mustApprove(t, root)
-	if got, err := s.LoadTask("t"); err != nil || got != (store.TaskState{Status: store.Pending, Attempt: 2, Tip: tip(t, root)}) {
+	if got, err := s.LoadTask("t"); err != nil || got != (store.TaskState{Status: store.Pending, Attempt: 2}) {
 		t.Errorf("state = %+v, %v; want pending", got, err)
 	}
 }
@@ -823,7 +835,7 @@ func reapproval(t *testing.T, sabotage string) (root string, s *store.Store, app
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(root, "proof_test.sh"), "(cd '"+root+"' && "+sabotage+")\n"+proof)
-	return root, store.Open(root, "g"), string(b), git(t, root, "rev-parse", branch)
+	return root, opened(root), string(b), git(t, root, "rev-parse", branch)
 }
 
 func intact(t *testing.T, root, approval, head string) {
@@ -891,7 +903,7 @@ func TestMoveUnapproved_PuttingBackFails(t *testing.T) {
 	root, _ := newRepo(t)
 	mustApprove(t, root)
 	moveErr := errors.New("move failed")
-	s := store.Open(root, "g")
+	s := opened(root)
 	err := moveUnapproved(s, s.SeeApproval(), func() error {
 		write(t, filepath.Join(root, ".draoi/goals/g/approval.json/x"), "")
 		return moveErr
@@ -908,7 +920,7 @@ func TestMoveUnapproved_PutsBackTheFirstSeen(t *testing.T) {
 	root, _ := newRepo(t)
 	mustApprove(t, root)
 	approval, head := read(t, filepath.Join(root, ".draoi/goals/g/approval.json")), tip(t, root)
-	s := store.Open(root, "g")
+	s := opened(root)
 	for _, first := range []store.Seen{s.SeeApproval(), {}} {
 		if err := s.SaveApproval(store.Approval{Hash: "forged"}); err != nil {
 			t.Fatal(err)
@@ -932,7 +944,7 @@ func TestApprove_SavingTheApprovalFails(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(dir, 0o755) })
 	_, err := approve(root, "y\n")
 	wantError(t, err, "permission denied")
-	if _, err := store.Open(root, "g").LoadApproval(); !errors.Is(err, store.ErrNotApproved) {
+	if _, err := opened(root).LoadApproval(); !errors.Is(err, store.ErrNotApproved) {
 		t.Errorf("approval err = %v, want ErrNotApproved", err)
 	}
 }

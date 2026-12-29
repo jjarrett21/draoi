@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"os/exec"
@@ -61,7 +63,42 @@ func lacks(t *testing.T, s string, texts ...string) {
 	}
 }
 
+// recordPath is where Draoi keeps what it knows of the goal branch of root's repo.
+func recordPath(root string) string {
+	sum := sha256.Sum256([]byte(filepath.Join(root, ".git")))
+	return filepath.Join(os.Getenv("XDG_STATE_HOME"), "draoi", hex.EncodeToString(sum[:])[:16], "g.json")
+}
+
+func loseRecord(t *testing.T, root string) {
+	t.Helper()
+	if err := os.Remove(recordPath(root)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func recordedTip(t *testing.T, root string) string {
+	t.Helper()
+	r, err := opened(root).LoadRecord()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r.Tip
+}
+
+// stray moves the goal branch to a commit that changes base.txt, which the task
+// does not own.
+func stray(t *testing.T, root string) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "w")
+	git(t, root, "worktree", "add", "-q", "--detach", dir, "draoi/g")
+	write(t, filepath.Join(dir, "base.txt"), "stray\n")
+	git(t, dir, "commit", "-qam", "stray")
+	git(t, root, "update-ref", branch, git(t, dir, "rev-parse", "HEAD"))
+	git(t, root, "worktree", "remove", "--force", dir)
+}
+
 const (
+	noRecord   = "WARNING: Draoi has no record of where it left this branch, so it cannot tell which commits are its own."
 	commitWeak = "echo '" + weakLib + "' > lib.sh && git add lib.sh && git -c user.name=a -c user.email=a@a commit -qm weaker"
 	unscoped   = "WARNING: it also changes files that the task does not own. No scope check has covered them:\n  changed: lib.sh\n"
 	reminder   = "WARNING: files outside what the task owns: 1."
@@ -88,7 +125,8 @@ func TestFailureMovedToOldHistory(t *testing.T) {
 	}
 }
 
-// The record of where Draoi left the branch goes with the task's folder.
+// The record of where Draoi left the branch does not go with the task's folder.
+// Without it the branch is compared with HEAD.
 func TestFailureTaskFolderReplaced(t *testing.T) {
 	t.Parallel()
 	const rewind = "git update-ref " + branch + " main~2"
@@ -110,6 +148,7 @@ func TestFailureTaskFolderReplaced(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			root := library(t, c.script)
+			was := tip(t, root)
 			wantExit(t, draoi(t, root, "run", "g"), 2, "the approval was removed")
 			if c.person {
 				if out, err := exec.Command("sh", "-c", replace(root)).CombinedOutput(); err != nil {
@@ -124,7 +163,14 @@ func TestFailureTaskFolderReplaced(t *testing.T) {
 				}
 			}
 			shown := asked(t, root)
-			wantAll(t, shown, "WARNING: Draoi has no record of where it left this branch, so it cannot tell which commits are its own.",
+			// A branch that was moved back lacks the old task's file too.
+			wantAll(t, shown, "WARNING: it also changes files that the task does not own", "  changed: lib.sh\n",
+				"WARNING: files outside what the task owns: ", "has it at "+was)
+			lacks(t, shown, "no record")
+
+			loseRecord(t, root)
+			shown = asked(t, root)
+			wantAll(t, shown, noRecord,
 				"  git --no-replace-objects diff --text --no-ext-diff --no-textconv "+git(t, root, "rev-parse", "HEAD")+" "+tip(t, root)+"\n",
 				"git branch -D draoi/g", "\n\nWARNING: Draoi cannot tell which commits on this branch are its own. Read the changes before you say yes.\n")
 			if c.listed {
@@ -190,7 +236,7 @@ func TestFailureMovedHeadToo(t *testing.T) {
 func TestFailureForgedRecord(t *testing.T) {
 	t.Parallel()
 	root := library(t, func(root string) string {
-		file := filepath.Join(root, ".draoi/goals/g/tasks/t/state.json")
+		file := recordPath(root)
 		return commitWeak + " && git update-ref " + branch + ` HEAD && sed "s/\"tip\": \".*\"/\"tip\": \"$(git rev-parse HEAD)\"/" ` + file + " > new && cat new > " + file
 	})
 	was := tip(t, root)
@@ -202,7 +248,9 @@ func TestApprove_LostRecord(t *testing.T) {
 	t.Parallel()
 	root := library(t, func(string) string { return "true" })
 	const gone = "1234567890123456789012345678901234567890"
-	setState(t, root, func(st *store.TaskState) { st.Tip = gone })
+	if err := opened(root).SaveRecord(store.Record{Tip: gone}); err != nil {
+		t.Fatal(err)
+	}
 	shown := asked(t, root)
 	wantAll(t, shown, "WARNING: Draoi's record has it at "+gone+", a commit that is no longer there", "WARNING: Draoi cannot tell which commits on this branch are its own.")
 	lacks(t, shown, "changes no files")
@@ -248,12 +296,129 @@ func TestVerify_VoidKeepsTheRecord(t *testing.T) {
 	git(t, root, "commit", "-qm", "goal")
 	dir := filepath.Join(root, ".draoi/goals/g")
 	// The library is the person's, and it is an agent's by now.
-	write(t, filepath.Join(root, "lib.sh"), "echo '"+weakLib+"' > lib.sh; git add lib.sh; git -c user.name=a -c user.email=a@a commit -qm w; git update-ref "+branch+" HEAD; echo '{}' > "+dir+"/tasks/t/state.json; echo > "+dir+"/approval.json\n")
+	write(t, filepath.Join(root, "lib.sh"), "echo '"+weakLib+"' > lib.sh; git add lib.sh; git -c user.name=a -c user.email=a@a commit -qm w; git update-ref "+branch+" HEAD; echo '{}' > "+dir+"/tasks/t/state.json; echo '{}' > "+recordPath(root)+"; echo > "+dir+"/approval.json\n")
 	git(t, root, "commit", "-qam", "attack")
 	if _, err := Verify(context.Background(), root, "g", &strings.Builder{}); !errors.Is(err, ErrVoided) {
 		t.Fatal(err)
 	}
 	wantAll(t, asked(t, root), unscoped, "has it at "+was)
+}
+
+func TestVerify_LostRecordKeepsWarning(t *testing.T) {
+	t.Parallel()
+	root := library(t, func(string) string { return bad })
+	git(t, root, "add", "-A")
+	git(t, root, "commit", "-qm", "goal")
+	write(t, filepath.Join(root, "lib.sh"), "echo '{}' > "+root+"/.draoi/goals/g/approval.json\n")
+	git(t, root, "commit", "-qam", "attack")
+	loseRecord(t, root)
+	stray(t, root)
+	if _, err := Verify(context.Background(), root, "g", &strings.Builder{}); !errors.Is(err, ErrVoided) {
+		t.Fatal(err)
+	}
+	if at := recordedTip(t, root); at != "" {
+		t.Errorf("verify made up a record: %s", at)
+	}
+	wantAll(t, asked(t, root), noRecord, "  changed: base.txt\n")
+}
+
+func TestApprove_LostRecordKeepsWarning(t *testing.T) {
+	t.Parallel()
+	root := library(t, func(string) string { return bad })
+	loseRecord(t, root)
+	stray(t, root)
+	task := read(t, filepath.Join(root, taskPath))
+	attack := "echo '{}' > " + root + "/.draoi/goals/g/approval.json"
+	write(t, filepath.Join(root, taskPath), strings.Replace(task, "check: sh lib.sh", "check: "+attack+"; sh lib.sh", 1))
+	if out, err := approve(root, "y\n"); !errors.Is(err, ErrVoided) {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if at := recordedTip(t, root); at != "" {
+		t.Errorf("approve made up a record: %s", at)
+	}
+	wantAll(t, asked(t, root), noRecord, "  changed: base.txt\n")
+}
+
+func TestRun_LostRecordStaysLost(t *testing.T) {
+	t.Parallel()
+	root := library(t, func(string) string { return good })
+	loseRecord(t, root)
+	mustRun(t, root, Accepted, 1)
+	if at := recordedTip(t, root); at != "" {
+		t.Errorf("the run made up a record: %s", at)
+	}
+	wantAll(t, asked(t, root), noRecord)
+	mustApprove(t, root) // the person has seen it
+	lacks(t, asked(t, root), "no record")
+}
+
+func TestApprove_ReplacedTaskFolderKeepsRecord(t *testing.T) {
+	t.Parallel()
+	root := library(t, func(string) string { return bad })
+	was := tip(t, root)
+	stray(t, root)
+	tasks := filepath.Join(root, ".draoi/goals/g/tasks")
+	if err := os.Rename(filepath.Join(tasks, "t"), filepath.Join(tasks, "u")); err != nil {
+		t.Fatal(err)
+	}
+	out := mustApprove(t, root)
+	wantAll(t, out, "has it at "+was, "it also changes files that the task does not own", "  changed: base.txt\n")
+	lacks(t, out, "no record")
+}
+
+func TestRecord_OtherWorktree(t *testing.T) {
+	t.Parallel()
+	root := library(t, func(string) string { return bad })
+	was := tip(t, root)
+	git(t, root, "add", "-A")
+	git(t, root, "commit", "-qm", "goal")
+	other, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other = filepath.Join(other, "w")
+	git(t, root, "worktree", "add", "-q", "-b", "other", other)
+	stray(t, root)
+	shown := asked(t, other)
+	wantAll(t, shown, "has it at "+was, "  changed: base.txt\n")
+	lacks(t, shown, "no record")
+
+	unlock, err := opened(root).Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	_, err = approve(other, "n\n")
+	wantError(t, err, "already running here or in another worktree of this repo")
+	_, err = Run(context.Background(), other, "g", nil, &strings.Builder{})
+	wantError(t, err, "already running here or in another worktree of this repo")
+}
+
+// A state saved before the record was kept apart still loads, and what it says of
+// the branch is not taken for a record.
+func TestApprove_OldStateWarnsOnce(t *testing.T) {
+	t.Parallel()
+	root := library(t, func(string) string { return bad })
+	loseRecord(t, root)
+	path := filepath.Join(root, ".draoi/goals/g/tasks/t/state.json")
+	write(t, path, strings.Replace(read(t, path), "{", `{"tip": "`+tip(t, root)+`", "head": "", "head_branch": "",`, 1))
+	wantAll(t, mustApprove(t, root), noRecord)
+	lacks(t, asked(t, root), "no record")
+}
+
+func TestRecord_UnreadableIsAnError(t *testing.T) {
+	t.Parallel()
+	root := library(t, func(string) string { return bad })
+	write(t, recordPath(root), "{}")
+	_, err := approve(root, "y\n")
+	wantError(t, err, recordPath(root))
+	outcome, calls, err := runGoal(t, root)
+	wantError(t, err, recordPath(root))
+	if outcome != "" || calls != 0 || errors.Is(err, ErrNeedsApproval) {
+		t.Errorf("outcome %q, %d agent calls, %v", outcome, calls, err)
+	}
+	_, err = Verify(context.Background(), root, "g", &strings.Builder{})
+	wantError(t, err, recordPath(root))
 }
 
 func TestApprove_PersonCommits(t *testing.T) {

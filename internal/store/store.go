@@ -3,6 +3,8 @@ package store
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,12 +53,6 @@ type TaskState struct {
 	// An agent that started since approval ended, or was left, without reporting a
 	// cost.
 	Uncosted bool `json:"uncosted"`
-	// Where Draoi last left the goal branch.
-	Tip string `json:"tip"`
-	// The person's HEAD when a run started that did not end with it still there,
-	// until an approval; both "" if none did. The branch is "" if detached.
-	Head       string `json:"head"`
-	HeadBranch string `json:"head_branch"`
 	// A process of an earlier run that could not be stopped.
 	LeftPID      int    `json:"left_pid"`
 	LeftPIDStart string `json:"left_pid_start"`
@@ -105,14 +101,36 @@ const gitignore = tmpPrefix + `*
 `
 
 // Store is the files of one goal. goalID and task names must already be validated by contract.Load.
-type Store struct{ root, goal, dir string }
-
-func Open(root, goalID string) *Store {
-	return &Store{root: root, goal: goalID, dir: filepath.Join(root, ".draoi", "goals", goalID)}
+type Store struct {
+	root, goal, dir string
+	repo, records   string // the common git folder, and where its records are kept
 }
 
-// Lock takes the goal's run lock, failing at once if another process holds it.
-// The OS frees it when this process dies. The file is never deleted: that would allow two holders.
+// Open returns the store of a goal in the checkout root of the repo whose common
+// git folder is commonDir. It creates nothing.
+func Open(root, commonDir, goalID string) (*Store, error) {
+	repo, err := filepath.EvalSymlinks(commonDir)
+	if err != nil {
+		return nil, err
+	}
+	state, err := StateDir()
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256([]byte(repo))
+	s := &Store{root: root, repo: repo, records: filepath.Join(state, hex.EncodeToString(sum[:8]))}
+	return s.Goal(goalID), nil
+}
+
+// Goal returns the store of another goal in the same checkout.
+func (s *Store) Goal(goalID string) *Store {
+	other := *s
+	other.goal, other.dir = goalID, filepath.Join(s.root, ".draoi", "goals", goalID)
+	return &other
+}
+
+// Lock takes the goal's run locks, one in this checkout and one for the whole
+// repo, failing at once if another process holds either.
 func (s *Store) Lock() (unlock func(), err error) {
 	if err := s.ignore(); err != nil {
 		return nil, err
@@ -120,15 +138,36 @@ func (s *Store) Lock() (unlock func(), err error) {
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
 		return nil, err
 	}
+	here, err := s.flock(filepath.Join(s.dir, "lock"), 0o644)
+	if err != nil {
+		return nil, err
+	}
+	var everywhere func()
+	if err = os.MkdirAll(s.records, 0o700); err == nil {
+		everywhere, err = s.flock(filepath.Join(s.records, s.goal+".lock"), 0o600)
+	}
+	if err != nil {
+		here()
+		return nil, err
+	}
+	return func() {
+		everywhere()
+		here()
+	}, nil
+}
+
+// flock takes the lock at path. The OS frees it when this process dies. The file
+// is never deleted: that would allow two holders.
+func (s *Store) flock(path string, perm fs.FileMode) (unlock func(), err error) {
 	// os.OpenFile sets close-on-exec, so an agent cannot keep the lock after Draoi dies.
-	f, err := safefile.Open(filepath.Join(s.dir, "lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := safefile.Open(path, os.O_CREATE|os.O_RDWR, perm)
 	if err != nil {
 		return nil, err
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, fmt.Errorf("goal %s is already running", s.goal)
+			return nil, fmt.Errorf("goal %s is already running here or in another worktree of this repo", s.goal)
 		}
 		return nil, fmt.Errorf("lock %s: %w", f.Name(), err)
 	}
@@ -172,7 +211,8 @@ func (s *Store) goalEvidenceFile() string { return filepath.Join(s.dir, "evidenc
 // LoadTask returns a pending state for a task that has none saved.
 func (s *Store) LoadTask(task string) (TaskState, error) {
 	path := s.stateFile(task)
-	st, err := load[TaskState](path)
+	// These were kept here before there was a Record.
+	st, err := load[TaskState](path, "tip", "head", "head_branch")
 	if errors.Is(err, fs.ErrNotExist) {
 		return TaskState{Status: Pending}, nil
 	}
@@ -244,7 +284,7 @@ func (s *Store) PutBackApproval(seen Seen) error {
 	if !seen.there {
 		return nil
 	}
-	return writeAtomic(s.approvalFile(), []byte(seen.data))
+	return writeAtomic(s.approvalFile(), []byte(seen.data), 0o644)
 }
 
 // approvalBytes returns the saved approval as it is on disk. It never follows a
@@ -322,8 +362,9 @@ func (s *Store) saveEvidence(path string, e Evidence) error {
 	return s.save(path, e)
 }
 
-// load reads a JSON file that holds exactly the keys of T.
-func load[T any](path string) (T, error) {
+// load reads a JSON file that holds exactly the keys of T, besides any of old,
+// which it ignores.
+func load[T any](path string, old ...string) (T, error) {
 	var v, zero T
 	b, err := safefile.ReadFile(path, 0)
 	if err != nil {
@@ -339,6 +380,9 @@ func load[T any](path string) (T, error) {
 		if full, err = json.Marshal(v); err == nil {
 			err = json.Unmarshal(full, &want)
 		}
+	}
+	for _, key := range old {
+		delete(got, key)
 	}
 	// encoding/json matches keys loosely and zeroes absent ones: a missing exit_code would read as a pass.
 	if err == nil && !maps.EqualFunc(got, want, func(json.RawMessage, json.RawMessage) bool { return true }) {
@@ -360,25 +404,34 @@ func (s *Store) ignore() error {
 	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	return writeAtomic(path, []byte(gitignore))
+	return writeAtomic(path, []byte(gitignore), 0o644)
 }
 
 func (s *Store) save(path string, v any) error {
+	b, err := encode(path, v)
+	if err != nil {
+		return err
+	}
+	if err := s.ignore(); err != nil {
+		return err
+	}
+	return writeAtomic(path, b, 0o644)
+}
+
+// encode is the content of the file path that holds v.
+func encode(path string, v any) ([]byte, error) {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false) // keep && and > in commands readable
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(v); err != nil {
-		return fmt.Errorf("%s: %w", path, err)
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if err := s.ignore(); err != nil {
-		return err
-	}
-	return writeAtomic(path, b.Bytes())
+	return b.Bytes(), nil
 }
 
 // writeAtomic replaces path so that a kill or a failed write leaves the old file or the new one.
-func writeAtomic(path string, b []byte) (err error) {
+func writeAtomic(path string, b []byte, perm fs.FileMode) (err error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -401,7 +454,7 @@ func writeAtomic(path string, b []byte) (err error) {
 	if _, err := f.Write(b); err != nil {
 		return err
 	}
-	if err := f.Chmod(0o644); err != nil {
+	if err := f.Chmod(perm); err != nil {
 		return err
 	}
 	if err := f.Sync(); err != nil {

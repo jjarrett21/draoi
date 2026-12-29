@@ -22,11 +22,20 @@ import (
 
 const helperEnv, rootEnv = "STORE_TEST_HELPER", "STORE_TEST_ROOT"
 
-// TestMain lets the test binary stand in for a second Draoi process.
+// TestMain keeps records in a temporary folder, and lets the test binary stand in
+// for a second Draoi process.
 func TestMain(m *testing.M) {
 	switch os.Getenv(helperEnv) {
 	case "":
-		os.Exit(m.Run())
+		os.Exit(func() int {
+			state, err := os.MkdirTemp("", "draoi-state-*")
+			if err != nil {
+				panic(err)
+			}
+			defer os.RemoveAll(state)
+			os.Setenv("XDG_STATE_HOME", state)
+			return m.Run()
+		}())
 	case "hold":
 		hold()
 	case "full-disk":
@@ -36,9 +45,18 @@ func TestMain(m *testing.M) {
 	}
 }
 
+// open is goal "g" of a repo whose git folder is root itself.
+func open(root string) *Store {
+	s, err := Open(root, root, "g")
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
 // hold takes the lock, starts a child as Draoi starts an agent, and waits to be killed.
 func hold() {
-	unlock, err := Open(os.Getenv(rootEnv), "g").Lock()
+	unlock, err := open(os.Getenv(rootEnv)).Lock()
 	if err != nil {
 		fmt.Println(err)
 		os.Exit(1)
@@ -61,13 +79,13 @@ func fullDisk() {
 		fmt.Println(err)
 		return
 	}
-	err := Open(os.Getenv(rootEnv), "g").SaveTask("t", TaskState{Status: Blocked, Reason: strings.Repeat("x", 4096)})
+	err := open(os.Getenv(rootEnv)).SaveTask("t", TaskState{Status: Blocked, Reason: strings.Repeat("x", 4096)})
 	fmt.Println(err)
 }
 
 // saveForever keeps saving a large state, so that a kill is likely to land mid-save.
 func saveForever() {
-	s := Open(os.Getenv(rootEnv), "g")
+	s := open(os.Getenv(rootEnv))
 	st := TaskState{Status: Running, Reason: strings.Repeat("x", 1<<20)}
 	for start := time.Now(); time.Since(start) < time.Minute; {
 		if err := s.SaveTask("t", st); err != nil {
@@ -126,7 +144,7 @@ func files(t *testing.T, root string) []string {
 
 func TestSave_RoundTripAndPaths(t *testing.T) {
 	root := t.TempDir()
-	s := Open(root, "g")
+	s := open(root)
 	state := TaskState{
 		Status: Verifying, Reason: "r", Attempt: 3, Counted: 2, PID: 42, PIDStart: "p", ElapsedSec: 1.5,
 		CostUSD: 0.25, CostKnown: true, LastTree: "tree", LastFailure: "boom", RestartClean: true, Uncosted: true,
@@ -186,7 +204,7 @@ func TestSave_RoundTripAndPaths(t *testing.T) {
 }
 
 func TestSave_Readable(t *testing.T) {
-	s := Open(t.TempDir(), "g")
+	s := open(t.TempDir())
 	if err := s.SaveEvidence("t", 1, goodEvidence()); err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +226,7 @@ func TestSave_Readable(t *testing.T) {
 
 func TestSave_Atomic(t *testing.T) {
 	root := t.TempDir()
-	s := Open(root, "g")
+	s := open(root)
 	if err := s.SaveTask("t", TaskState{Status: Running}); err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +262,7 @@ func TestSave_Atomic(t *testing.T) {
 
 func TestLoad_Missing(t *testing.T) {
 	root := t.TempDir()
-	s := Open(root, "g")
+	s := open(root)
 	if got, err := s.LoadTask("t"); err != nil || got != (TaskState{Status: Pending}) {
 		t.Errorf("state = %+v, %v", got, err)
 	}
@@ -263,7 +281,7 @@ func TestLoad_Missing(t *testing.T) {
 }
 
 func TestLoadState_CorruptIsError(t *testing.T) {
-	s := Open(t.TempDir(), "g")
+	s := open(t.TempDir())
 	if err := errors.Join(s.SaveTask("t", TaskState{Status: Accepted}), s.SaveApproval(Approval{Hash: "h"}), s.SaveGoalEvidence(goodEvidence())); err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +353,7 @@ func TestLoadState_CorruptIsError(t *testing.T) {
 }
 
 func TestSaveTask_UnknownStatus(t *testing.T) {
-	s := Open(t.TempDir(), "g")
+	s := open(t.TempDir())
 	if err := s.SaveTask("t", TaskState{Status: Accepted}); err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +406,7 @@ func TestGitignore(t *testing.T) {
 	if _, err := git(t, root, "init", "-q"); err != nil {
 		t.Fatal(err)
 	}
-	s := Open(root, "g")
+	s := open(root)
 	unlock, err := s.Lock()
 	if err != nil {
 		t.Fatal(err)
@@ -492,7 +510,7 @@ func TestGitignore_NeverOverwritten(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, ".draoi/.gitignore")
 	write(t, path, "mine\n")
-	s := Open(root, "g")
+	s := open(root)
 	unlock, err := s.Lock()
 	if err != nil {
 		t.Fatal(err)
@@ -508,7 +526,7 @@ func TestGitignore_NeverOverwritten(t *testing.T) {
 
 // A child being started holds a copy of the lock's descriptor until it execs.
 func TestLock_UnlockWithACopyHeld(t *testing.T) {
-	s := Open(t.TempDir(), "g")
+	s := open(t.TempDir())
 	unlock, err := s.Lock()
 	if err != nil {
 		t.Fatal(err)
@@ -566,7 +584,7 @@ func TestLock_SecondFails(t *testing.T) {
 		t.Fatalf("holder: %s", line)
 	}
 
-	s := Open(root, "g")
+	s := open(root)
 	start := time.Now()
 	if _, err := s.Lock(); err == nil || !strings.Contains(err.Error(), "already running") {
 		t.Fatalf("second lock: %v", err)
@@ -600,7 +618,7 @@ func TestLock_SecondFails(t *testing.T) {
 
 // Only a small file with one name is read as an approval.
 func TestApprovalBytes_Refuses(t *testing.T) {
-	s := Open(t.TempDir(), "g")
+	s := open(t.TempDir())
 	if err := s.SaveApproval(Approval{Hash: "h"}); err != nil {
 		t.Fatal(err)
 	}

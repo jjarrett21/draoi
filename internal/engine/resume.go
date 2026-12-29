@@ -61,17 +61,20 @@ func stopLeftover(st *store.TaskState, out io.Writer) error {
 
 // stopRecorded removes the old report and stops the leftovers of a goal whose
 // files do not load, so that its tasks are known only by their folders.
-func stopRecorded(root, goalID string, out io.Writer) error {
+func stopRecorded(repo gitx.Repo, goalID string, out io.Writer) error {
 	// Both before goalID is used in a path, and so that no folder is made for a
 	// goal that is not there.
 	if !contract.ValidName(goalID) {
 		return nil
 	}
-	dir := filepath.Join(root, ".draoi", "goals", goalID)
+	dir := filepath.Join(repo.Root, ".draoi", "goals", goalID)
 	if _, err := os.Stat(dir); err != nil {
 		return nil // nothing recorded; loading the goal says what is wrong
 	}
-	s := store.Open(root, goalID)
+	s, err := open(repo, goalID)
+	if err != nil {
+		return err
+	}
 	unlock, err := s.Lock()
 	if err != nil {
 		return err
@@ -222,7 +225,10 @@ func (r *run) accept(ctx context.Context, commit string) (Outcome, error) {
 	}
 	r.moved, r.held, r.tip = true, true, commit
 	r.tries[len(r.tries)-1].result = "passed"
-	r.st.Status, r.st.Reason, r.st.Tip = store.Accepted, "", commit
+	r.st.Status, r.st.Reason = store.Accepted, ""
+	if r.rec.Tip != "" { // only an approval, which shows the branch, makes up for a lost one
+		r.rec.Tip = commit
+	}
 	if err := r.save(); err != nil {
 		return "", err
 	}

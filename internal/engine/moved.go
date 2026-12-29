@@ -36,12 +36,23 @@ func (h headAt) String() string {
 	if h.commit == "" {
 		return on + " with no commits"
 	}
-	return on + " at " + h.commit
+	return on + " at " + name(h.commit)
 }
 
-func noted(st store.TaskState) headAt { return headAt{st.Head, st.HeadBranch} }
+// noted is where rec has the HEAD of the checkout root.
+func noted(rec store.Record, root string) headAt {
+	h := rec.Heads[root]
+	return headAt{h.Commit, h.Branch}
+}
 
-func note(st *store.TaskState, h headAt) { st.Head, st.HeadBranch = h.commit, h.branch }
+// note changes rec.Heads. The zero value of h clears what it has for root.
+func note(rec store.Record, root string, h headAt) {
+	if h == (headAt{}) {
+		delete(rec.Heads, root)
+		return
+	}
+	rec.Heads[root] = store.Head{Commit: h.commit, Branch: h.branch}
+}
 
 // headNote says that HEAD is not where it was, or is "" if it is or if was is not
 // known. The person can have moved it, so it only tells.

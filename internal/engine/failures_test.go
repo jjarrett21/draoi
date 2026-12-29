@@ -114,7 +114,7 @@ func TestFailure04_StaleEvidence(t *testing.T) {
 	base := tip(t, root)
 	mustRun(t, root, Accepted, 1)
 	commit := tip(t, root)
-	s := store.Open(root, "g")
+	s := opened(root)
 	ev, err := s.LoadEvidence("t", 1)
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +170,7 @@ func TestFailure06_BadBaseline(t *testing.T) {
 			write(t, filepath.Join(root, "proof_test.sh"), c.proof)
 			_, err := approve(root, "y\n")
 			wantError(t, err, "baseline:", c.want)
-			if _, err := store.Open(root, "g").LoadApproval(); !errors.Is(err, store.ErrNotApproved) {
+			if _, err := opened(root).LoadApproval(); !errors.Is(err, store.ErrNotApproved) {
 				t.Errorf("approval: %v", err)
 			}
 			a := &spy{}
@@ -1012,7 +1012,7 @@ func TestFailure11_KilledAndResumed(t *testing.T) {
 			t.Fatalf("draoi was not killed: %s\n%s", cmd.ProcessState, out)
 		}
 		notTaken(t, root, base)
-		ev, err := store.Open(root, "g").LoadEvidence("t", 1)
+		ev, err := opened(root).LoadEvidence("t", 1)
 		if st := state(t, root); err != nil || ev.ExitCode != 0 || st.Status != store.Verifying {
 			t.Fatalf("not killed between the check and the move: %+v %v, state %+v", ev, err, st)
 		}
@@ -1167,7 +1167,7 @@ func TestWarnOthers_StopsOnCancel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	var out strings.Builder
-	r := &run{repo: gitx.Repo{Root: root}, g: contract.Goal{ID: "g"}, out: &out}
+	r := &run{repo: gitx.Repo{Root: root}, s: opened(root), g: contract.Goal{ID: "g"}, out: &out}
 	began := time.Now()
 	r.warnOthers(ctx)
 	if took := time.Since(began); took > 5*time.Second {
@@ -1182,7 +1182,7 @@ func TestWarnOthers_StopsOnCancel(t *testing.T) {
 func TestRun_SettingsAreReadOnceAfterAProcess(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{}, good)
-	r := &run{repo: gitx.Repo{Root: root}, s: store.Open(root, "g"), task: contract.Task{ID: "t"}}
+	r := &run{repo: gitx.Repo{Root: root}, s: opened(root), task: contract.Task{ID: "t"}}
 	var err error
 	if r.settings, err = r.repo.SettingsFingerprint(); err != nil {
 		t.Fatal(err)

@@ -69,7 +69,7 @@ func (r Repo) AddWorktree(commit string) (dir string, remove func() error, err e
 	if commit, err = r.Resolve(commit); err != nil {
 		return "", nil, err
 	}
-	common, err := r.commonDir()
+	common, err := r.CommonDir()
 	if err != nil {
 		return "", nil, err
 	}
@@ -221,7 +221,7 @@ func drop(common, dir string) error {
 
 // PruneWorktrees removes the worktrees in this repo's cache folder that no live run holds.
 func (r Repo) PruneWorktrees() error {
-	common, err := r.commonDir()
+	common, err := r.CommonDir()
 	if err != nil {
 		return err
 	}

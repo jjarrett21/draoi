@@ -49,11 +49,21 @@ func TestMain(m *testing.M) {
 		for name, value := range map[string]string{
 			"HOME": home, "XDG_CACHE_HOME": filepath.Join(home, "cache"),
 			"XDG_CONFIG_HOME": filepath.Join(home, "config"), "GIT_CONFIG_NOSYSTEM": "1",
+			"XDG_STATE_HOME": filepath.Join(home, "state"),
 		} {
 			os.Setenv(name, value)
 		}
 		return m.Run()
 	}())
+}
+
+// opened is what Draoi has saved about goal "g" of the repo at root.
+func opened(root string) *store.Store {
+	s, err := store.Open(root, filepath.Join(root, ".git"), "g")
+	if err != nil {
+		panic(err)
+	}
+	return s
 }
 
 func TestRefusals(t *testing.T) {
@@ -231,7 +241,7 @@ func kill(t *testing.T, cmd *exec.Cmd) {
 
 func state(t *testing.T, root string) store.TaskState {
 	t.Helper()
-	st, err := store.Open(root, "g").LoadTask("t")
+	st, err := opened(root).LoadTask("t")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +378,7 @@ func interrupted(t *testing.T, signal syscall.Signal) {
 	if alive(pid) {
 		t.Errorf("process %d is left", pid)
 	}
-	report, err := os.ReadFile(store.Open(root, "g").ReportPath())
+	report, err := os.ReadFile(opened(root).ReportPath())
 	if err != nil || !strings.Contains(string(report), `"draoi run g"`) || !strings.Contains(string(report), "continue") {
 		t.Errorf("report %v:\n%s", err, report)
 	}
@@ -396,7 +406,7 @@ func TestRun_InterruptedAfterForging(t *testing.T) {
 	if _, err := os.Stat(approval); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the approval is still there: %v", err)
 	}
-	report, err := os.ReadFile(store.Open(root, "g").ReportPath())
+	report, err := os.ReadFile(opened(root).ReportPath())
 	if err != nil || !strings.Contains(string(report), "read the files again") {
 		t.Errorf("report %v:\n%s", err, report)
 	}
@@ -414,7 +424,7 @@ func TestResume_KilledAgain(t *testing.T) {
 	git(t, root, "update-ref", "refs/heads/draoi/g", base)
 	st := state(t, root)
 	st.Status = store.Verifying
-	if err := store.Open(root, "g").SaveTask("t", st); err != nil {
+	if err := opened(root).SaveTask("t", st); err != nil {
 		t.Fatal(err)
 	}
 	write(t, flag, "")
@@ -437,7 +447,7 @@ func TestResume_KilledInTheBaseline(t *testing.T) {
 	proc.KillGroup(pid, state(t, root).PIDStart)
 	wantExit(t, root, 0, []string{"status", "g"}, "possibly interrupted during the baseline")
 	wantExit(t, root, 0, run1, "Outcome: accepted")
-	report, err := os.ReadFile(store.Open(root, "g").ReportPath())
+	report, err := os.ReadFile(opened(root).ReportPath())
 	if err != nil || !strings.Contains(string(report), "baseline check of an earlier run was interrupted") || strings.Contains(string(report), "attempt 0") {
 		t.Errorf("report %v:\n%s", err, report)
 	}
@@ -519,7 +529,7 @@ func TestExitCodes(t *testing.T) {
 	t.Run("out of budget", func(t *testing.T) {
 		t.Parallel()
 		root := approvedRepo(t, good)
-		if err := store.Open(root, "g").SaveTask("t", store.TaskState{Status: store.Pending, ElapsedSec: 1e9}); err != nil {
+		if err := opened(root).SaveTask("t", store.TaskState{Status: store.Pending, ElapsedSec: 1e9}); err != nil {
 			t.Fatal(err)
 		}
 		wantExit(t, root, 4, run1, "out_of_budget")

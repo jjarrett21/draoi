@@ -32,7 +32,7 @@ func setState(t *testing.T, root string, change func(st *store.TaskState)) {
 	t.Helper()
 	st := state(t, root)
 	change(&st)
-	if err := store.Open(root, "g").SaveTask("t", st); err != nil {
+	if err := opened(root).SaveTask("t", st); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -99,7 +99,7 @@ func forged(t *testing.T, root, script string, status store.Status, moveBranch b
 	if moveBranch {
 		git(t, root, "update-ref", branch, commit)
 	}
-	s := store.Open(root, "g")
+	s := opened(root)
 	approval, err := s.LoadApproval()
 	if err != nil {
 		t.Fatal(err)
@@ -210,7 +210,7 @@ func TestResume_MovedByDraoiAndTheCheckFails(t *testing.T) {
 		if outcome != "" || calls != 0 || !errors.Is(err, ErrNeedsApproval) || errors.Is(err, ErrVoided) {
 			t.Errorf("outcome %q, %d calls, %v", outcome, calls, err)
 		}
-		if _, err := store.Open(root, "g").LoadApproval(); err != nil {
+		if _, err := opened(root).LoadApproval(); err != nil {
 			t.Errorf("approval: %v", err)
 		}
 	}

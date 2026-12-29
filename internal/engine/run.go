@@ -64,6 +64,7 @@ type run struct {
 	ref      string // the goal branch
 	tip      string // where the goal branch is, as far as this run has moved it
 	st       store.TaskState
+	rec      store.Record
 	settings string // git's settings before anything untrusted ran
 	looked   bool   // lookErr is what unchanged found since the last process
 	lookErr  error
@@ -76,7 +77,7 @@ type run struct {
 	judging  bool   // a resume is judging an attempt that approving would drop
 	dir      string // the current attempt's worktree
 	limit    string // the GOAL.md limit that ended the run
-	recorded bool   // where HEAD was is in st
+	recorded bool   // where HEAD was is in rec
 	headNote string // that HEAD moved, or ""
 	note     string // what an earlier run left that the report should mention
 
@@ -98,12 +99,15 @@ func Run(ctx context.Context, root, goalID string, build Builder, out io.Writer)
 	// verified: do adopts the contract.
 	g, _, err := contract.Load(repo.Root, goalID)
 	if err != nil {
-		if serr := stopRecorded(repo.Root, goalID, out); serr != nil {
+		if serr := stopRecorded(repo, goalID, out); serr != nil {
 			return "", errors.Join(serr, err)
 		}
 		return "", needsApproval{err}
 	}
-	s := store.Open(repo.Root, goalID)
+	s, err := open(repo, goalID)
+	if err != nil {
+		return "", err
+	}
 	unlock, err := s.Lock()
 	if err != nil {
 		return "", err
@@ -167,12 +171,12 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 		r.warnOthers(ctx) // after the approval is safe: looking at other goals can be slow
 	}
 	if r.recorded {
-		if r.headNote = headNote(r.repo, r.g, r.cfg, noted(r.st)); r.headNote == "" {
-			note(&r.st, headAt{})
+		if r.headNote = headNote(r.repo, r.g, r.cfg, noted(r.rec, r.repo.Root)); r.headNote == "" {
+			note(r.rec, r.repo.Root, headAt{})
 		} else {
 			fmt.Fprintf(r.out, "warning: %s", r.headNote)
 		}
-		// From memory, after every process: an agent can write to the saved state.
+		// From memory, after every process: an agent can write to the saved record.
 		if serr := r.save(); serr != nil {
 			outcome, err = "", errors.Join(err, serr)
 		}
@@ -220,6 +224,9 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	if err := stopLeftover(&r.st, r.out); err != nil {
 		return "", err
 	}
+	if r.rec, err = r.s.LoadRecord(); err != nil {
+		return "", err
+	}
 	if err := r.repo.PruneWorktrees(); err != nil {
 		return "", fmt.Errorf("%w: remove stale worktrees: %w", gate.ErrEnvironment, err)
 	}
@@ -256,15 +263,12 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	// Saved before any process starts, so that a kill cannot lose them. What an
 	// earlier run left stands until an approval.
 	r.st.Settings = r.settings
-	if r.st.Tip == "" {
-		r.st.Tip = r.approval.BaseCommit
-	}
-	if noted(r.st) == (headAt{}) {
+	if noted(r.rec, r.repo.Root) == (headAt{}) {
 		at, err := seeHead(r.repo)
 		if err != nil {
 			return "", err
 		}
-		note(&r.st, at)
+		note(r.rec, r.repo.Root, at)
 	}
 	r.recorded = true
 	if err := r.save(); err != nil {
@@ -754,7 +758,7 @@ func (r *run) elapsed() float64 { return r.before + time.Since(r.start).Seconds(
 
 func (r *run) save() error {
 	r.st.ElapsedSec = r.elapsed()
-	return r.s.SaveTask(r.task.ID, r.st)
+	return errors.Join(r.s.SaveTask(r.task.ID, r.st), r.s.SaveRecord(r.rec))
 }
 
 // watch records, as status, each process that starts under the returned context.

@@ -25,11 +25,18 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 	if err != nil {
 		return false, needsApproval{err}
 	}
-	// Before any git call: a checkout can run a filter that an agent wrote.
-	ctx, seal := newGuard(ctx, store.Open(repo.Root, goalID), goalID)
+	s, err := open(repo, goalID)
+	if err != nil {
+		return false, err
+	}
+	restore, err := remember(s, g)
+	if err != nil {
+		return false, err
+	}
+	// Before any checkout, which can run a filter that an agent wrote.
+	ctx, seal := newGuard(ctx, s, goalID)
 	defer warnSettings(repo, out)()
 	defer seal.cancel()
-	restore := remember(repo, seal.s, g)
 	defer func() {
 		if err = seal.leave(err); err != nil {
 			passed = false
@@ -90,27 +97,29 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 	return passed, nil
 }
 
-// remember returns a function that puts the saved state back as it is now, with
-// where the goal branch is if it does not say.
-func remember(repo gitx.Repo, s *store.Store, g contract.Goal) func() error {
+// remember returns a function that puts the saved state and record back as they
+// are now.
+func remember(s *store.Store, g contract.Goal) (func() error, error) {
+	rec, err := s.LoadRecord()
+	if err != nil {
+		return nil, err
+	}
 	task := g.Tasks[0].ID
-	st, err := s.LoadTask(task)
-	if err == nil && st.Tip == "" {
-		if st.Tip, err = repo.Resolve("refs/heads/draoi/" + g.ID); errors.Is(err, gitx.ErrNoRef) {
-			err = nil
-		}
-	}
+	st, stErr := s.LoadTask(task)
 	return func() error {
-		if err != nil {
-			return fmt.Errorf("where branch draoi/%s was is not saved: %w", g.ID, err)
-		}
 		unlock, err := s.Lock()
+		if err == nil {
+			defer unlock()
+			err = errors.Join(s.SaveRecord(rec), stErr)
+			if stErr == nil {
+				err = errors.Join(err, s.SaveTask(task, st))
+			}
+		}
 		if err != nil {
 			return fmt.Errorf("where branch draoi/%s was is not saved: %w", g.ID, err)
 		}
-		defer unlock()
-		return s.SaveTask(task, st)
-	}
+		return nil
+	}, nil
 }
 
 // holdsContract requires commit to hold the contract that the checkout does.

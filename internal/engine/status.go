@@ -23,7 +23,11 @@ func Status(root, goalID string, out io.Writer) error {
 	if err != nil {
 		return needsApproval{err}
 	}
-	r := &run{repo: repo, s: store.Open(repo.Root, goalID), g: g, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID}
+	s, err := open(repo, goalID)
+	if err != nil {
+		return err
+	}
+	r := &run{repo: repo, s: s, g: g, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID}
 	if r.st, err = r.s.LoadTask(r.task.ID); err != nil {
 		return err
 	}

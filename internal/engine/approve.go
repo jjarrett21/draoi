@@ -31,6 +31,15 @@ import (
 // ErrDeclined means the person did not say yes.
 var ErrDeclined = errors.New("not approved")
 
+// open returns what is saved about a goal in repo.
+func open(repo gitx.Repo, goalID string) (*store.Store, error) {
+	common, err := repo.CommonDir()
+	if err != nil {
+		return nil, err
+	}
+	return store.Open(repo.Root, common, goalID)
+}
+
 // Approve shows a goal under root, asks on in, and on a yes commits what it
 // showed to the goal branch, once that commit has behaved as the task expects.
 // The user's checkout is only read, apart from Draoi's own files under .draoi/.
@@ -45,7 +54,10 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	if err != nil {
 		return needsApproval{err}
 	}
-	s := store.Open(root, goalID)
+	s, err := open(r, goalID)
+	if err != nil {
+		return err
+	}
 	unlock, err := s.Lock()
 	if err != nil {
 		return err
@@ -77,6 +89,10 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	}
 	task := g.Tasks[0]
 	state, err := s.LoadTask(task.ID)
+	if err != nil {
+		return err
+	}
+	rec, err := s.LoadRecord()
 	if err != nil {
 		return err
 	}
@@ -114,12 +130,12 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 
 	var shown bytes.Buffer
 	show(&shown, g, cfg, files, removed, dirty, base, from, modes)
-	moved := headNote(r, g, cfg, noted(state))
+	moved := headNote(r, g, cfg, noted(rec, root))
 	if moved != "" {
 		fmt.Fprintf(&shown, "\nwarning: %s", moved)
 	}
 	if old != "" {
-		if err := showBranch(&shown, r, g, cfg, files, removed, old, state.Tip, moved != ""); err != nil {
+		if err := showBranch(&shown, r, g, cfg, files, removed, old, rec.Tip, moved != ""); err != nil {
 			return err
 		}
 	}
@@ -140,16 +156,18 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	// What runs from here on can be an agent's code, which can write to the saved
 	// state and move HEAD.
 	restore = func() error {
-		if now, _ := r.Resolve(ref); (seal.err != nil || now != old) && (old == "" || state.Tip == "") {
-			state.Tip = base
+		// With a branch and no record, the next approve must still say so.
+		if now, _ := r.Resolve(ref); old == "" && (seal.err != nil || now != old) {
+			rec.Tip = base
 		}
-		if noted(state) == (headAt{}) && headNote(r, g, cfg, at) != "" {
-			note(&state, at)
+		if noted(rec, root) == (headAt{}) && headNote(r, g, cfg, at) != "" {
+			note(rec, root, at)
 		}
-		if now, err := s.LoadTask(task.ID); err == nil && now == state {
-			return nil
+		err := s.SaveRecord(rec)
+		if now, e := s.LoadTask(task.ID); e != nil || now != state {
+			err = errors.Join(err, s.SaveTask(task.ID, state))
 		}
-		return s.SaveTask(task.ID, state)
+		return err
 	}
 	// Before anything runs: an orphan of a killed run could disturb it.
 	if err := stopLeftover(&state, out); err != nil {
@@ -233,14 +251,14 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 		err = errors.Join(s.SaveTask(task.ID, state), s.SaveEvidence(task.ID, state.Attempt, ev))
 	} else {
 		// A process that could not be stopped stays recorded.
-		state = store.TaskState{Status: store.Pending, Attempt: state.Attempt, LeftPID: state.LeftPID, LeftPIDStart: state.LeftPIDStart,
-			Tip: state.Tip, Head: state.Head, HeadBranch: state.HeadBranch}
+		state = store.TaskState{Status: store.Pending, Attempt: state.Attempt, LeftPID: state.LeftPID, LeftPIDStart: state.LeftPIDStart}
 		err = s.SaveTask(task.ID, state)
 		if err == nil {
 			err = replace(s.BaselineLog(task.ID), string(output))
 		}
 	}
-	if err != nil {
+	// What the check left in the record must not outlast a stop from here on.
+	if err = errors.Join(err, s.SaveRecord(rec)); err != nil {
 		return err
 	}
 	saving = true
@@ -248,13 +266,13 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 		return err
 	}
 	// Only now: until an approval is saved, the next one must show them again.
-	state.Tip = commit
-	note(&state, headAt{})
+	rec.Tip = commit
+	note(rec, root, headAt{})
 	if moved := headNote(r, g, cfg, at); moved != "" {
-		note(&state, at)
+		note(rec, root, at)
 		fmt.Fprintf(out, "\nwarning: %s", moved)
 	}
-	if err := s.SaveTask(task.ID, state); err != nil {
+	if err := s.SaveRecord(rec); err != nil {
 		return err
 	}
 	if kept {

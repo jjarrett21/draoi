@@ -58,7 +58,7 @@ func (r *run) others(ctx context.Context, known map[string]other) map[string]oth
 		if ctx.Err() != nil {
 			return nil
 		}
-		approval := store.Open(r.repo.Root, goal).SeeApproval()
+		approval := r.s.Goal(goal).SeeApproval()
 		tip, err := r.repo.Resolve("refs/heads/draoi/" + goal)
 		if ctx.Err() != nil {
 			return nil // an interrupt also reaches git
