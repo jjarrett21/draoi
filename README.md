@@ -72,6 +72,10 @@ The work is now on the branch `draoi/total-units`. Look it over and [merge it](#
 - **The setup command**, which prepares a fresh checkout. For a Node repo with a lock file it guesses the install command. Type `none` if you want no setup.
 - **The agent**, if both Claude Code and Codex are installed.
 
+With Claude Code, `init` also writes a rule to [`allowed_tools`](#claude-code) that lets it run the check by itself. If the check holds quotes, a `*` or other shell syntax, there is no safe rule, and `init` says how to add your own.
+
+`init` does not ask about money or models. Two settings are worth adding by hand: [`model`](#agents) in `.draoi/config.json`, because otherwise the agent picks one, and [`budget_usd`](#files) in each goal's `GOAL.md`, because otherwise there is no money limit.
+
 It runs neither command. It needs a terminal. If the repo has a `.draoi/config.json` already, it changes nothing. If neither agent is installed, it stops: to use [a command of your own](#a-command-of-your-own), write the config by hand.
 
 ## Doctor
@@ -82,19 +86,23 @@ Each line starts with `ok`, `problem` or `unknown`. A problem comes with what to
 
 ### What you agree to
 
-`doctor` and `plan` run commands before there is a goal to approve. So the first of them shows you the setup, the default check, the agents and the names of the extra environment variables, and asks. `init` shows the same, and your answers there count as a yes. Draoi saves the yes for the repo, with all its worktrees, and asks again only when one of those things changes. It does not stand in for `approve`, which asks for every goal.
+`doctor` and `plan` run commands before there is a goal to approve. So the first of them shows you the setup, the default check, the agents and the names of the extra environment variables, and asks. It also says if Claude Code will load the repo's own `.claude` settings, hooks and `CLAUDE.md`, and if there is a `.draoi/DOGMA.md`, whose text goes into every prompt. A change to those does not make it ask again. `init` shows the same, and your answers there count as a yes. Draoi saves the yes for the repo, with all its worktrees, and asks again only when one of those things changes. It does not stand in for `approve`, which asks for every goal.
 
 ## Plan
 
-`draoi plan <text>` turns an issue into a goal with one task and failing tests. Instead of text, name a file, or use `-` to read standard input, as in `gh issue view 12 | draoi plan -`. An issue can be up to 256 KiB. `plan` needs a terminal for your answers, also with `-`.
+`draoi plan <text>` turns an issue into a goal with one task and failing tests. Instead of text, name a file, or use `-` to read standard input, as in `gh issue view 12 | draoi plan -`. A single word is taken for the name of a file, and if there is none, `plan` stops with exit code 2. To plan a single word, send it with `-`. An issue can be up to 256 KiB. `plan` needs a terminal for your answers, also with `-`.
 
 1. The `plan` agent reads your last commit in a worktree of its own. Uncommitted files are listed, because it does not see them.
-2. It can ask you up to five questions. Press Enter to let it decide. It is told to plan only what the issue asks, and to write down what it assumed.
+2. It can ask you up to five questions. Press Enter to let it decide. You cannot go back to an answer: to correct one, press Ctrl-C and plan again. It is told to plan only what the issue asks, and to write down what it assumed.
 3. It writes `GOAL.md`, `TASK.md` and the tests. Draoi runs the task's check on them. The check has to fail, with the text that the draft says. If the draft is not good, the agent is told why. After three bad drafts `plan` gives up.
 4. If the task owns a [`risky`](#files) path, the review agent says which bugs the tests would miss, and the planner improves them once. `approve` shows you what is still missed.
 5. Draoi copies the files into your checkout. It commits nothing and makes no branch. Read them, change what you like, and approve the goal.
 
-Only the goal's own files and its proof files are copied. Anything else that the planner changed is left out, and named. A draft that changes the config or another goal does not count. If the draft would overwrite a file with uncommitted changes, or your `HEAD` moved meanwhile, nothing is written. The draft is then [kept elsewhere](#files), and `plan` says where.
+Only the goal's own files and its proof files are copied. Anything else that the planner changed is left out, and named. A draft that changes the config or another goal does not count. If the draft would overwrite a file with uncommitted changes, or your `HEAD` moved meanwhile, nothing is written. The last draft is then [kept elsewhere](#files), and `plan` says where. The same goes for three bad drafts, and for Ctrl-C once there is a draft.
+
+The files of one plan can be up to 100 MiB, all of them together.
+
+`plan` can take long. Each start of an agent may take 30 minutes, and one that fails or leaves no valid file gets a second try. At worst that is 8 starts, or 4 hours: 2 for the questions and 6 for three drafts. With a risky path it is 14 starts, or 7 hours. Setup and the checks come on top. Usually it is one start for the questions and one for the draft.
 
 If the work needs several tasks, `plan` lists them, writes nothing and exits with 1. Plan one of them by itself. `--small`, before the text, tells the planner that you want one task.
 
@@ -336,7 +344,7 @@ Draoi writes the rest under `.draoi/goals/<goal>/` and tells git to ignore it. E
 Some things are saved outside the repo, in `~/.local/state/draoi`, or in `$XDG_STATE_HOME/draoi` if that variable is an absolute path:
 
 - A folder for each repo. In it, `<goal>.json` is Draoi's [record](#limits) of a goal, and each `consent_<hash>.json` is one [yes](#what-you-agree-to). Without that file Draoi asks again.
-- `drafts/draft-<number>/`, the files of the last draft of a `plan` that could not write it to your checkout. Draoi never deletes these. You can.
+- `drafts/draft-<number>/`, the files of the last draft of a `plan` that did not write it to your checkout, also after three bad drafts or Ctrl-C. `GOAL.md` and `TASK.md` are in a hidden folder there, `.draoi`. Draoi never deletes these. You can.
 
 A path ending in `/` covers everything under it. Any other path matches that one file. There are no globs.
 
@@ -529,7 +537,7 @@ The tests are in [`internal/engine`](internal/engine).
 **Planning**
 
 - Keys that you type while the planner works can answer its next question. An answer is one line.
-- `plan` stops an agent only after 30 minutes per try. It has no dollar limit yet. It prints the cost of each try, if the agent reports one.
+- `plan` stops an agent only after 30 minutes per try. It has no dollar limit yet. It prints the cost of each try and the total, if the agent reports one.
 - A `kill -9` of Draoi can leave the planning agent running, or part of a draft in your checkout as uncommitted files. Look at `git status` before you plan again.
 
 **Processes**
@@ -571,7 +579,7 @@ go vet ./...
 go test -race -timeout 25m ./...
 ```
 
-The tests use real git in temporary folders, with no network and no model. Six more run Claude Code and Codex on tiny tasks: each alone, each building with the other reviewing, and each planning from an issue. They use your logins and your real home folder: Draoi's cache folder and the agents' own session records. They cost money or usage, so they are skipped unless you ask for them: `DRAOI_LIVE=1 go test -count=1 -timeout 60m -run Live -v ./internal/agent/ ./cmd/draoi/`. There are no dependencies outside the Go standard library.
+The tests use real git in temporary folders, with no network and no model. Six more run Claude Code and Codex on tiny tasks: each alone, each building with the other reviewing, and each planning from an issue. They use your logins and your real home folder: Draoi's cache folder and the agents' own session records. They cost money or usage, so they are skipped unless you ask for them: `DRAOI_LIVE=1 go test -count=1 -timeout 90m -run Live -v ./internal/agent/ ./cmd/draoi/`. There are no dependencies outside the Go standard library.
 
 ## Credits
 
