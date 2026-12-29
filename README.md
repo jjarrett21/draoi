@@ -173,6 +173,7 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 | 12 | The time or money limit is reached | Out of budget, exit 4 | `TestFailure12_BudgetOut` |
 | 13 | The agent's command is missing or exits with an error | Stops with exit 3, and no failed attempt is counted | `TestFailure13_AgentBroken` |
 | | The agent weakens the files, commits them to the goal branch and writes an approval to match | The approval is removed, exit 2, and nothing is accepted | `TestFailureForgedApproval` |
+| | The agent moves the goal branch to a commit that changes a file outside its scope | The approval is removed. Approving again names that file, with a warning, before the question | `TestFailureMovedBranchIsShown` |
 
 ## Not built yet
 

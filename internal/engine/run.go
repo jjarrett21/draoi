@@ -156,6 +156,12 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 				outcome, err = "", errors.Join(err, stopped)
 			}
 		}
+		// Only now that the approval is gone: git can be made to wait.
+		if errors.Is(err, ErrVoided) && !errors.Is(err, errMoved) {
+			if stray := r.stayed(); !gitx.Interrupted(stray) {
+				err = errors.Join(err, stray)
+			}
+		}
 		r.warnOthers(ctx) // after the approval is safe: looking at other goals can be slow
 	}
 	return outcome, err
@@ -276,7 +282,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	}
 
 	if r.tip != r.approval.BaseCommit {
-		why := needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s: %s", r.g.ID, r.approval.BaseCommit, again)}
+		why := needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s, so it %s: %s", r.g.ID, r.approval.BaseCommit, strange, again)}
 		if unfinished { // stopped in its baseline check, or left a process
 			return "", r.void(why)
 		}
@@ -818,14 +824,18 @@ func (r *run) unchanged() error {
 	return err
 }
 
+var errMoved = errors.New("moved during the run")
+
+const strange = "holds commits that Draoi did not make"
+
 // stayed fails if something else moved the goal branch.
 func (r *run) stayed() error {
 	at, err := r.repo.Resolve(r.ref)
 	if err == nil && at != r.tip {
-		err = fmt.Errorf("it is at %s, not %s", at, r.tip)
+		err = fmt.Errorf("it is now at %s, so it %s", at, strange)
 	}
 	if err != nil {
-		return needsApproval{fmt.Errorf("branch draoi/%s moved during the run: %w: look at it, then run \"draoi approve %s\"", r.g.ID, err, r.g.ID)}
+		return needsApproval{fmt.Errorf("branch draoi/%s %w: it was at %s: %w: look at it, then run \"draoi approve %s\"", r.g.ID, errMoved, r.tip, err, r.g.ID)}
 	}
 	return nil
 }

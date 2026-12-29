@@ -481,6 +481,17 @@ func (r Repo) Descends(commit, ancestor string) (bool, error) {
 	return err == nil, err
 }
 
+// MergeBase returns the commit where a and b parted, or "" if they share none.
+func (r Repo) MergeBase(a, b string) (string, error) {
+	// An agent can write both: a graft or a commit-graph that gives a other parents.
+	out, err := run(r.Root, []string{"GIT_GRAFT_FILE=/dev/null"}, "-c", "core.commitGraph=false", "merge-base", a, b)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return "", nil
+	}
+	return out, err
+}
+
 // ChangedFiles lists the paths that differ between two commits' trees.
 func (r Repo) ChangedFiles(from, to string) ([]string, error) {
 	a, err := r.Tree(from)

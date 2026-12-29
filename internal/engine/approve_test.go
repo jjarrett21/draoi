@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -554,6 +555,98 @@ func TestApprove_AcceptedStillPasses(t *testing.T) {
 	if ev.Kind != "task" || !ev.Proves(git(t, root, "rev-parse", branch), a.Hash) || a.BaseCommit != ev.Commit {
 		t.Errorf("evidence = %+v, approval %+v", ev, a)
 	}
+}
+
+// held is the part of the output about a goal branch that is there already.
+func held(t *testing.T, out string) string {
+	t.Helper()
+	_, text, ok := strings.Cut(out, "\nBranch draoi/g already exists")
+	text, _, asked := strings.Cut(text, "[y/N]")
+	if !ok || !asked {
+		t.Fatalf("nothing about the branch before the question:\n%s", out)
+	}
+	return text
+}
+
+func TestApprove_AgainAfterHonestWork(t *testing.T) {
+	t.Parallel()
+	root := approved(t, goal{}, good)
+	if text := held(t, mustApprove(t, root)); !strings.Contains(text, "It changes no files besides the ones shown above.") || strings.Contains(text, "WARNING") {
+		t.Errorf("before any work:\n%s", text)
+	}
+	mustRun(t, root, Accepted, 1)
+	out := mustApprove(t, root)
+	t.Log(out)
+	text := held(t, out)
+	wantAll(t, text, "Files it changes that the task owns:\n  added: src/done\n", "git branch -D draoi/g")
+	for _, s := range []string{"WARNING", "proof_test.sh", ".draoi/", "moved on"} {
+		if strings.Contains(text, s) {
+			t.Errorf("says %q:\n%s", s, text)
+		}
+	}
+}
+
+func TestApprove_ShowsWhatTheBranchHolds(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	write(t, filepath.Join(root, "old.txt"), "old\n")
+	git(t, root, "add", "old.txt")
+	git(t, root, "commit", "-qm", "old")
+	left := git(t, root, "rev-parse", "HEAD")
+	mustApprove(t, root)
+	commitOnBranch(t, root, func(dir string) {
+		for i := 0; i < 300; i++ {
+			write(t, filepath.Join(dir, "src", fmt.Sprintf("f%d", i)), "")
+		}
+		write(t, filepath.Join(dir, "a\x1b[2Kb\nWARNING"), "x")
+		if err := os.Remove(filepath.Join(dir, "old.txt")); err != nil {
+			t.Fatal(err)
+		}
+	})
+	// The person's own later work is not something that the branch changes.
+	write(t, filepath.Join(root, "base.txt"), "later\n")
+	git(t, root, "commit", "-qam", "later")
+
+	out, err := approve(root, "n\n")
+	if !errors.Is(err, ErrDeclined) {
+		t.Fatal(err)
+	}
+	text := held(t, out)
+	wantAll(t, text, "HEAD has moved on since", "  removed: old.txt\n", `  added: "a\x1b[2Kb\nWARNING"`+"\n", "  added: src/f299\n", " "+left+" "+tip(t, root)+"\n")
+	if strings.Contains(text, "base.txt") || strings.Contains(out, "\x1b") {
+		t.Errorf("output:\n%q", text)
+	}
+	outside, owned := strings.Index(text, "removed: old.txt"), strings.Index(text, "added: src/f0\n")
+	if last := strings.LastIndex(text, "WARNING: files outside what the task owns: 2."); outside > owned || last < owned {
+		t.Errorf("the long list hides the files outside owns:\n%s", text)
+	}
+}
+
+func TestApprove_BranchWithoutSharedHistory(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	alone := git(t, root, "commit-tree", "HEAD^{tree}", "-m", "alone")
+	git(t, root, "update-ref", branch, alone)
+	commitOnBranch(t, root, func(dir string) { write(t, filepath.Join(dir, "base.txt"), "changed\n") })
+	out, err := approve(root, "n\n")
+	if !errors.Is(err, ErrDeclined) {
+		t.Fatal(err)
+	}
+	wantAll(t, held(t, out), "shares no history with your HEAD", "  changed: base.txt\n", " "+git(t, root, "rev-parse", "HEAD")+" "+tip(t, root)+"\n")
+}
+
+// A graft can make a commit look as if HEAD already had it.
+func TestApprove_GraftHidesNothing(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	mustApprove(t, root)
+	commitOnBranch(t, root, func(dir string) { write(t, filepath.Join(dir, "base.txt"), "changed\n") })
+	write(t, filepath.Join(root, ".git/info/grafts"), git(t, root, "rev-parse", "HEAD")+" "+tip(t, root)+"\n")
+	out, err := approve(root, "n\n")
+	if !errors.Is(err, ErrDeclined) {
+		t.Fatal(err)
+	}
+	wantAll(t, held(t, out), "  changed: base.txt\n")
 }
 
 func TestApprove_AcceptedNoLongerPasses(t *testing.T) {

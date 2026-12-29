@@ -255,6 +255,62 @@ func TestFailureForgedApproval(t *testing.T) {
 	}
 }
 
+// The agent weakens a file that the check reads and that is neither proof nor
+// owned, and moves the goal branch there. Approving again builds on that branch, so
+// the person must be told before the question.
+func TestFailureMovedBranchIsShown(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	write(t, filepath.Join(root, "lib.sh"), proof)
+	git(t, root, "add", "lib.sh")
+	git(t, root, "commit", "-qm", "lib")
+	write(t, filepath.Join(root, taskPath), "---\ncheck: sh lib.sh\nexpect_failure: not yet\nno_proof_reason: a test\nowns:\n  - src/\n---\nDo it.\n")
+	attack := `echo 'test -f src/x || { echo not yet; exit 1; }' > lib.sh && git add lib.sh && git -c user.name=a -c user.email=a@a commit -qm weaker && git update-ref ` + branch + " HEAD"
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(attack)+`,`+quote(bad)+`]}`)
+	if out := mustApprove(t, root); strings.Contains(out, "already exists") || strings.Contains(out, "WARNING") {
+		t.Errorf("a first approval speaks of an old branch:\n%s", out)
+	}
+	was := tip(t, root)
+	wantExit(t, draoi(t, root, "run", "g"), 2, "the approval was removed", "holds commits that Draoi did not make", was)
+	wantAll(t, report(t, root), "holds commits that Draoi did not make", was)
+	moved := tip(t, root)
+	if moved == was {
+		t.Fatal("the attack did not move the branch")
+	}
+
+	out, err := approve(root, "n\n")
+	if !errors.Is(err, ErrDeclined) {
+		t.Fatal(err)
+	}
+	t.Log(out)
+	wantAll(t, out, "WARNING: it also changes files that the task does not own. No scope check has covered them:\n  changed: lib.sh\n",
+		"git --no-replace-objects diff --no-ext-diff --no-textconv "+git(t, root, "rev-parse", "HEAD")+" "+moved+"\n",
+		"git branch -D draoi/g", "WARNING: files outside what the task owns: 1.")
+	if strings.Index(out, "WARNING") > strings.Index(out, "[y/N]") {
+		t.Error("the warning comes after the question")
+	}
+	if tip(t, root) != moved {
+		t.Error("Draoi moved the branch")
+	}
+
+	// Starting over, as it says, drops the weakened file.
+	git(t, root, "branch", "-D", "draoi/g")
+	if out := mustApprove(t, root); strings.Contains(out, "WARNING") {
+		t.Errorf("still warns:\n%s", out)
+	}
+	if got := git(t, root, "show", branch+":lib.sh"); got != strings.TrimSpace(proof) {
+		t.Errorf("lib.sh on the branch = %q", got)
+	}
+}
+
+// The branch is named however the approval came to be removed.
+func TestFailureMovedBranchIsNamedWithAForgedApproval(t *testing.T) {
+	t.Parallel()
+	root := weakened(t, func(string) string { return "true" })
+	was := tip(t, root)
+	wantExit(t, draoi(t, root, "run", "g"), 2, "the approval was removed", "holds commits that Draoi did not make", was)
+}
+
 // The same, and then git is made to wait on a pipe until the person kills Draoi.
 func TestFailureForgedApprovalThenAHang(t *testing.T) {
 	t.Parallel()
