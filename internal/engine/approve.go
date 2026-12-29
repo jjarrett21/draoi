@@ -287,13 +287,10 @@ func readFile(root, rel string) (file, error) {
 	return file{path: rel, data: data, exec: info.Mode()&0o100 != 0}, err
 }
 
-// lf folds line endings as contract.Hash does: core.autocrlf rewrites them.
-func lf(b []byte) []byte { return bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n")) }
-
 // holds reports whether dir has f, comparing the executable bit only if modes.
 func holds(dir string, f file, modes bool) bool {
 	got, err := readFile(dir, f.path)
-	return err == nil && bytes.Equal(lf(got.data), lf(f.data)) && (!modes || got.exec == f.exec)
+	return err == nil && bytes.Equal(contract.LF(got.data), contract.LF(f.data)) && (!modes || got.exec == f.exec)
 }
 
 // readContract reads every file an approval of g commits, sorted by path.
@@ -342,16 +339,6 @@ func parse(files []file, goalID string) (g contract.Goal, cfg contract.Config, h
 	return
 }
 
-// writeNew creates path, and fails if anything is there.
-func writeNew(path string, b []byte, mode fs.FileMode) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(b)
-	return errors.Join(err, f.Close())
-}
-
 // writeFiles writes files under root, never through a symlink.
 func writeFiles(root string, files []file) error {
 	for _, f := range files {
@@ -370,7 +357,7 @@ func writeFiles(root string, files []file) error {
 		if f.exec {
 			mode = 0o755
 		}
-		if err := writeNew(full, f.data, mode); err != nil {
+		if err := safefile.WriteNew(full, f.data, mode); err != nil {
 			return err
 		}
 	}
@@ -621,7 +608,7 @@ func showBranch(out io.Writer, r gitx.Repo, g contract.Goal, cfg contract.Config
 		fmt.Fprintf(out, "\nFiles it changes that the task owns:\n%s", strings.Join(owned, ""))
 	}
 	if len(outside)+len(owned) == 0 {
-		fmt.Fprintln(out, "It changes no files besides the ones shown above.")
+		fmt.Fprintf(out, "Compared with commit %s, it changes no files besides the ones shown above.\n", left)
 		return nil
 	}
 	// Without what an agent can set up to have git show something else.

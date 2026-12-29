@@ -183,7 +183,7 @@ func (r *run) intact() (ok bool, stopped error) {
 func (r *run) void(cause error) error { return void(r.s, r.g.ID, cause) }
 
 func void(s *store.Store, goalID string, cause error) error {
-	what := fmt.Sprintf("something changed the approval or branch draoi/%s during the run", goalID)
+	what := fmt.Sprintf("something changed the approval or branch draoi/%s since Draoi last looked", goalID)
 	again := fmt.Sprintf("read the files again before you run \"draoi approve %s\"", goalID)
 	said := fmt.Errorf("%s, so the approval was removed: %s", what, again)
 	if err := s.VoidApproval(); err != nil {

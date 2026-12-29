@@ -240,7 +240,7 @@ func weakened(t *testing.T, then func(root string) string) (root string) {
 func TestFailureForgedApproval(t *testing.T) {
 	t.Parallel()
 	root := weakened(t, func(string) string { return "true" })
-	wantExit(t, draoi(t, root, "run", "g"), 2, "something changed the approval or branch draoi/g during the run", "read the files again")
+	wantExit(t, draoi(t, root, "run", "g"), 2, "something changed the approval or branch draoi/g since Draoi last looked", "read the files again")
 	notApproved(t, root)
 	wantAll(t, report(t, root), "Outcome: error\n", "read the files again", `draoi approve g`)
 	if at := git(t, root, "log", "-1", "--format=%s", branch); at != "weaker" {
@@ -532,7 +532,7 @@ func TestVerify_ForgedApproval(t *testing.T) {
 				}
 				return
 			}
-			wantExit(t, cmd, 2, "something changed the approval or branch draoi/g", "read the files again")
+			wantExit(t, cmd, 2, "something changed the approval or branch draoi/g since Draoi last looked", "read the files again")
 			notApproved(t, root)
 		})
 	}
@@ -570,7 +570,7 @@ func TestVerify_ForgedByAFilter(t *testing.T) {
 	git(t, root, "add", "-A")
 	git(t, root, "commit", "-qm", "work")
 	wantExit(t, draoi(t, root, "verify", "g"), 0, "warning: git's settings changed", ".git/config", ".git/info/")
-	wantExit(t, draoi(t, root, "verify", "g"), 2, "something changed the approval or branch draoi/g", "read the files again")
+	wantExit(t, draoi(t, root, "verify", "g"), 2, "something changed the approval or branch draoi/g since Draoi last looked", "read the files again")
 	notApproved(t, root)
 	mustNotAccept(t, root)
 }
@@ -592,11 +592,48 @@ func TestApprove_ForgedByAFilter(t *testing.T) {
 		write(t, filepath.Join(dir, "src/filter.sh"), "exec "+smudging(t, root)+"\n")
 	})
 	// Exit code 2 is what cmd/draoi makes of ErrVoided.
-	if out, err := approve(root, "y\n"); !errors.Is(err, ErrVoided) {
-		t.Errorf("err = %v\n%s", err, out)
+	out, err := approve(root, "y\n")
+	if !errors.Is(err, ErrVoided) {
+		t.Fatalf("err = %v\n%s", err, out)
 	}
+	wantError(t, err, "since Draoi last looked")
 	notApproved(t, root)
 	mustNotAccept(t, root)
+}
+
+// filtered puts proof_test.sh through a filter of the person's own, whose script is
+// outside the repo, and returns the script's path. It starts out honest.
+func filtered(t *testing.T, root string) (script string) {
+	t.Helper()
+	script = filepath.Join(t.TempDir(), "filter.sh")
+	write(t, script, "exec cat\n")
+	write(t, filepath.Join(root, ".git/info/attributes"), "proof_test.sh filter=x\n")
+	git(t, root, "config", "filter.x.smudge", "sh "+script)
+	return script
+}
+
+// The commit that is checked holds the approved proof, but its checkout does not.
+func TestFailureCheckRanOnOtherFiles(t *testing.T) {
+	t.Parallel()
+	root := approved(t, goal{front: "attempts: 1\n"}, "true")
+	script := filtered(t, root)
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(bad+" && echo 'cat > /dev/null; echo true' > "+script)+`]}`)
+	mustApprove(t, root)
+	blockedBy(t, root, 1, "the check passed on a commit that does not hold the approved files")
+}
+
+// The same for the baseline: the approved proof passes already, but the one that
+// the check finds fails as the task expects. The checkout before it is honest.
+func TestApprove_BaselineRanOnOtherFiles(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	write(t, filepath.Join(root, "proof_test.sh"), "true\n")
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":["true"]}`)
+	script := filtered(t, root)
+	write(t, script, "[ -e "+script+".once ] || { : > "+script+".once; exec cat; }\ncat > /dev/null; echo 'echo not yet; exit 1'\n")
+	_, err := approve(root, "y\n")
+	wantError(t, err, "contract hash differs")
+	notApproved(t, root)
 }
 
 // An honest setup may set git up the first time.
@@ -805,7 +842,7 @@ func TestFailurePipeAtARef(t *testing.T) {
 		shortReads(t)
 		root := attacked(t, func(root string) string { return pipeAtRef(root, "g") + " && " + good })
 		outcome, err := runFor(t, root, &strings.Builder{})
-		wantError(t, err, "something changed the approval or branch draoi/g", "rev-parse", "within 2s")
+		wantError(t, err, "something changed the approval or branch draoi/g since Draoi last looked", "rev-parse", "within 2s")
 		if outcome != "" || !errors.Is(err, ErrVoided) {
 			t.Errorf("outcome %q, %v", outcome, err)
 		}
@@ -838,7 +875,7 @@ func TestFailurePipeForAGoalFolder(t *testing.T) {
 			if outcome != "" || !errors.Is(err, ErrVoided) {
 				t.Errorf("outcome %q, %v", outcome, err)
 			}
-			wantError(t, err, "something changed the approval or branch draoi/g")
+			wantError(t, err, "something changed the approval or branch draoi/g since Draoi last looked")
 			if folder == ".draoi/goals" && !strings.Contains(out.String(), "warning: goal h") {
 				t.Errorf("no warning:\n%s", out)
 			}

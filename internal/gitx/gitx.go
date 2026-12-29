@@ -394,7 +394,7 @@ func (r Repo) resetWorktreeConfig(admin string) error {
 	if err != nil {
 		return err
 	}
-	if err := writeNew(own, b); err != nil {
+	if err := safefile.WriteNew(own, b, 0o644); err != nil {
 		return err
 	}
 	// Either would point plain git in the worktree at the user's checkout.
@@ -406,16 +406,6 @@ func (r Repo) resetWorktreeConfig(admin string) error {
 		}
 	}
 	return nil
-}
-
-// writeNew creates path, and fails if anything is there.
-func writeNew(path string, b []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(b)
-	return errors.Join(err, f.Close())
 }
 
 // gitlinks maps each submodule pointer in "ls-files -s -z" or "ls-tree -z"

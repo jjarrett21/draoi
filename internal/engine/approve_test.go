@@ -571,7 +571,7 @@ func held(t *testing.T, out string) string {
 func TestApprove_AgainAfterHonestWork(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{}, good)
-	if text := held(t, mustApprove(t, root)); !strings.Contains(text, "It changes no files besides the ones shown above.") || strings.Contains(text, "WARNING") {
+	if text := held(t, mustApprove(t, root)); !strings.Contains(text, ", it changes no files besides the ones shown above.") || strings.Contains(text, "WARNING") {
 		t.Errorf("before any work:\n%s", text)
 	}
 	mustRun(t, root, Accepted, 1)

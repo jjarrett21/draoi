@@ -10,6 +10,9 @@ import (
 	"slices"
 )
 
+// LF folds line endings: a worktree checkout may turn LF into CRLF (core.autocrlf).
+func LF(b []byte) []byte { return bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n")) }
+
 // Hash is the sha256 of every file the user approved, as found under root.
 // It does not assume the files there have been validated.
 func Hash(root string, g Goal) (string, error) {
@@ -28,8 +31,7 @@ func Hash(root string, g Goal) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		// A worktree checkout may turn LF into CRLF (core.autocrlf).
-		b = bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
+		b = LF(b)
 		// The length keeps bytes from moving between files without changing the hash.
 		fmt.Fprintf(h, "%s\x00%d\x00", file, len(b))
 		h.Write(b)

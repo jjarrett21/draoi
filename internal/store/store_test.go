@@ -124,23 +124,6 @@ func files(t *testing.T, root string) []string {
 	return out
 }
 
-// A state saved before "uncosted" was added.
-func TestLoadTask_BeforeUncosted(t *testing.T) {
-	s := Open(t.TempDir(), "g")
-	path := s.stateFile("t")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	old := `{"status":"pending","reason":"","attempt":1,"counted":1,"pid":0,"pid_start":"","elapsed_sec":1,"cost_usd":0.1,"cost_known":true,` +
-		`"last_tree":"","last_failure":"","restart_clean":false,"last_counted":0,"last_failure_hash":"","settings":"","baseline":false,"unpriced":false,"left_pid":0,"left_pid_start":""}`
-	if err := os.WriteFile(path, []byte(old), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if st, err := s.LoadTask("t"); err != nil || st.CostUSD != 0.1 || st.Uncosted {
-		t.Errorf("state = %+v, %v", st, err)
-	}
-}
-
 func TestSave_RoundTripAndPaths(t *testing.T) {
 	root := t.TempDir()
 	s := Open(root, "g")

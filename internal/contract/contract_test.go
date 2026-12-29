@@ -436,3 +436,13 @@ func TestLoad_PipeForTheTasksFolder(t *testing.T) {
 		t.Fatal("Load is blocked")
 	}
 }
+
+func TestLoad_DemoProject(t *testing.T) {
+	const demo = "../../demo/project"
+	if _, err := os.Stat("../../demo"); os.IsNotExist(err) {
+		t.Skip("only the Go code is here")
+	}
+	if g, c, err := Load(demo, "add"); err != nil || len(g.Tasks) != 1 || c.Agent != "fake" {
+		t.Errorf("goal %+v, config %+v, %v", g, c, err)
+	}
+}
