@@ -69,7 +69,7 @@ func consentTo(cfg contract.Config, agents []contract.Agent) (shown []byte, hash
 		fmt.Fprintf(&s, "  check of every goal that has none of its own: %s\n", name(cfg.Check))
 	}
 	for _, a := range agents {
-		showAgent(&s, "  ", "agent", a, "")
+		showAgent(&s, "agent", a)
 	}
 	if len(cfg.Env) > 0 {
 		fmt.Fprintf(&s, "  extra environment variables passed in: %s\n", names(cfg.Env))

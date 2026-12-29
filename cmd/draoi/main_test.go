@@ -114,6 +114,12 @@ func TestRefusals(t *testing.T) {
 		{[]string{"init", "g"}, 2, "draoi init"},
 		{[]string{"doctor"}, 3, "not in a git"},
 		{[]string{"doctor", "g"}, 2, "doctor"},
+		{[]string{"plan"}, 2, "draoi plan [--small]"},
+		{[]string{"plan", "--small"}, 2, "draoi plan [--small]"},
+		{[]string{"plan", "--smal", "x"}, 2, "--smal"},
+		{[]string{"plan", "--large", "x"}, 2, "not supported yet"},
+		{[]string{"plan", "--goal", "g", "x"}, 2, "not supported yet"},
+		{[]string{"plan", "-", "x"}, 2, "draoi plan [--small]"},
 	} {
 		cmd := exec.Command(bin, c.args...)
 		cmd.Dir = dir
@@ -935,6 +941,141 @@ func TestDoctor(t *testing.T) {
 		if code := cmd.ProcessState.ExitCode(); code != c.code || !strings.Contains(out, c.want) {
 			t.Errorf("%q: exit %d, want %d saying %q:\n%s", c.typed, code, c.code, c.want, out)
 		}
+	}
+}
+
+// planned runs "draoi plan" with args in a terminal of its own where typed is typed, and
+// stdin as standard input. It returns what each of them got.
+func planned(t *testing.T, root, stdin, typed string, args ...string) (code int, screen, out string) {
+	t.Helper()
+	master, tty := terminal(t)
+	shown := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(master) // Linux ends it with an error
+		shown <- string(b)
+	}()
+	if _, err := master.WriteString(typed); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin, append([]string{"plan"}, args...)...)
+	cmd.Dir, cmd.Stdin = root, strings.NewReader(stdin)
+	cmd.ExtraFiles = []*os.File{tty} // 3 in the child
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 3}
+	b, _ := cmd.CombinedOutput()
+	tty.Close()
+	select {
+	case screen = <-shown:
+	case <-time.After(5 * time.Second):
+		t.Fatal("something still has the terminal")
+	}
+	t.Logf("draoi plan %v: %s\nterminal:\n%s\noutput:\n%s", args, cmd.ProcessState, screen, b)
+	return cmd.ProcessState.ExitCode(), screen, string(b)
+}
+
+func TestPlan(t *testing.T) {
+	t.Parallel()
+	root, told := t.TempDir(), t.TempDir()
+	script := filepath.Join(told, "planner")
+	if err := os.WriteFile(script, []byte(`#!/bin/sh
+cat > "`+told+`/next"
+if grep -q '"goal": ' "`+told+`/next"; then
+	mv "`+told+`/next" "`+told+`/draft"
+	echo '{"goal":"login-session","size":"'$(cat "`+told+`/size")'","why":"One file.","split":'$(cat "`+told+`/split")'}' > .draoi-plan/draft.json
+else
+	mv "`+told+`/next" "`+told+`/questions"
+	echo '{"questions":["Keep the old cookie?"]}' > .draoi-plan/questions.json
+fi
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(told, "size"), "small")
+	write(t, filepath.Join(told, "split"), "[]")
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agents":{"a":{"use":"claude"},"p":{"command":["`+script+`"]}},"roles":{"build":"a","plan":"p"}}`)
+	write(t, filepath.Join(root, "issue.md"), "from the file\n")
+	git(t, root, "init", "-q")
+	git(t, root, "add", ".")
+	git(t, root, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "base")
+
+	if code, _, out := planned(t, root, "from the pipe", "n\n", "-"); code != 1 || !strings.Contains(out, "declined") {
+		t.Errorf("exit %d:\n%s", code, out)
+	}
+	for i, c := range []struct {
+		args []string
+		want string // in both prompts
+	}{
+		{[]string{"-"}, "  | from the pipe\n"},
+		{[]string{"--small", "issue.md"}, "  | from the file\n"},
+		{[]string{"two", "words"}, "  | two words\n"},
+		{[]string{"- a list\n- of things"}, "  | - a list\n  | - of things\n"},
+	} {
+		typed := "only for a week\n"
+		if i == 0 {
+			typed = "y\n" + typed
+		}
+		code, screen, out := planned(t, root, "from the pipe", typed, c.args...)
+		if code != 0 || !strings.Contains(out, "Goal: login-session") || !strings.Contains(screen, "Keep the old cookie?") || strings.Contains(out, "cookie") {
+			t.Errorf("%q: exit %d:\n%s\n%s", c.args, code, screen, out)
+		}
+		draft := string(readFile(t, filepath.Join(told, "draft")))
+		for _, prompt := range []string{draft, string(readFile(t, filepath.Join(told, "questions")))} {
+			if !strings.Contains(prompt, c.want) {
+				t.Errorf("%q: a prompt lacks %q:\n%s", c.args, c.want, prompt)
+			}
+		}
+		if !strings.Contains(draft, "  | only for a week\n") || strings.Contains(draft, "asked for one task") != (c.args[0] == "--small") {
+			t.Errorf("%q: the prompt for the draft:\n%s", c.args, draft)
+		}
+	}
+
+	write(t, filepath.Join(told, "size"), "large")
+	write(t, filepath.Join(told, "split"), `["the server","the page"]`)
+	if code, _, out := planned(t, root, "", "\n", "x"); code != 1 || !strings.Contains(out, "  | the server\n  | the page\n") {
+		t.Errorf("exit %d:\n%s", code, out)
+	}
+
+	const most = 256 << 10
+	for _, c := range []struct {
+		stdin, want string
+	}{{" \n", "empty"}, {strings.Repeat("a", most+1), "256 KiB"}} {
+		if code, screen, out := planned(t, root, c.stdin, "", "-"); code != 2 || !strings.Contains(out, c.want) || screen != "" {
+			t.Errorf("exit %d, want 2 saying %q:\n%s\n%s", code, c.want, screen, out)
+		}
+	}
+
+	cmd := exec.Command(bin, "plan", "x")
+	cmd.Dir = root
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // no terminal
+	if out, _ := cmd.CombinedOutput(); cmd.ProcessState.ExitCode() != 2 || !strings.Contains(string(out), "plan needs a terminal") {
+		t.Errorf("%s:\n%s", cmd.ProcessState, out)
+	}
+}
+
+// Reading the issue must not keep Ctrl-C from working.
+func TestPlan_CtrlCWhileReading(t *testing.T) {
+	t.Parallel()
+	_, tty := terminal(t)
+	in, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	cmd := exec.Command(bin, "plan", "-")
+	cmd.Dir, cmd.Stdin, cmd.ExtraFiles = t.TempDir(), in, []*os.File{tty}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 3}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	in.Close() // so that writing fails if draoi ends
+	// Once this much is taken, more than the pipe holds, it is reading.
+	if _, err := writer.Write(make([]byte, 100<<10)); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Process.Signal(syscall.SIGINT)
+	late := time.AfterFunc(20*time.Second, func() { cmd.Process.Kill() })
+	defer late.Stop()
+	cmd.Wait()
+	if code := cmd.ProcessState.ExitCode(); code != 130 {
+		t.Errorf("%s", cmd.ProcessState)
 	}
 }
 

@@ -1,5 +1,5 @@
-// Package safefile opens what an agent may have replaced: it never waits on a
-// pipe or a device put in place of a file or folder.
+// Package safefile opens what an agent may have written or replaced: it never waits on
+// a pipe or a device put in place of a file or folder.
 package safefile
 
 import (

@@ -383,18 +383,24 @@ func (r *run) inspect(ctx context.Context, n int, commit, path string) (found []
 	return found, "", nil
 }
 
-// handOver gives the reviewer in dir the change and the task check's output, in place
-// of whatever the commit or its setup has there.
-func (r *run) handOver(dir, commit string) error {
+// emptyFolder makes the folder sub of the worktree dir, in place of whatever is there.
+func emptyFolder(dir, sub string) error {
 	// Setup can have put a link in its place.
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
 		return errors.Join(fmt.Errorf("worktree %s is no longer a folder", dir), err)
 	}
-	given := filepath.Join(dir, review.Dir)
-	if err := gitx.RemoveAll(given); err != nil {
+	path := filepath.Join(dir, sub)
+	if err := gitx.RemoveAll(path); err != nil {
 		return err
 	}
-	if err := os.Mkdir(given, 0o755); err != nil {
+	return os.Mkdir(path, 0o755)
+}
+
+// handOver gives the reviewer in dir the change and the task check's output, in place
+// of whatever the commit or its setup has there.
+func (r *run) handOver(dir, commit string) error {
+	given := filepath.Join(dir, review.Dir)
+	if err := emptyFolder(dir, review.Dir); err != nil {
 		return err
 	}
 	diff, err := create(filepath.Join(given, "changes.diff"))

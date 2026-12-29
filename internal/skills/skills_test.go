@@ -12,6 +12,9 @@ func TestText(t *testing.T) {
 		"diagnosing-bugs":                pocock,
 		"verification-before-completion": "522986dabe61efd8bee711a6ffe30df679cf6195",
 		"code-review":                    pocock,
+		"grilling":                       pocock,
+		"to-spec":                        pocock,
+		"tdd":                            pocock,
 	}
 	for name, commit := range commits {
 		text := Text(name)

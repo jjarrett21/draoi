@@ -281,7 +281,6 @@ func TestSetupHash(t *testing.T) {
 		"word split":   {`"x","y"`, `"x y"`},
 		"env name":     {`"E"`, `"F"`},
 		"build":        {`"build":"b"`, `"build":"a"`},
-		"plan":         {`"build":"b"`, `"build":"b","plan":"a"`},
 		"review":       {`"build":"b"`, `"build":"b","review":"a"`},
 		"takeover":     {`"build":"b"`, `"build":"b","takeover":"a"`},
 		"model":        {`"m"},"b":{"command":["x","y"],"env":["E"]}},"roles":{"build":"b"`, `"n"},"b":{"command":["x","y"],"env":["E"]}},"roles":{"build":"a"`},
@@ -291,6 +290,9 @@ func TestSetupHash(t *testing.T) {
 			t.Errorf("%s has the hash of %s", name, other)
 		}
 		seen[h] = name
+	}
+	if hash(strings.Replace(base, `"build":"b"`, `"build":"b","plan":"a"`, 1), "") != hash(base, "") {
+		t.Error("the planner, which no run uses, changes the hash")
 	}
 }
 

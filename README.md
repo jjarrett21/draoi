@@ -175,7 +175,7 @@ To use your own agents without changing the repo, put them in `~/.config/draoi/c
 
 With `agents` and `roles`, your file is added to the repo's. Your entry replaces a repo agent of the same name, and your `roles` change only the roles they name.
 
-That file can hold `agent`, `agents` and `roles`, and nothing else. So it cannot change the checks, setup, protected paths, limits or the repo's `env`. It is never committed. If a change to it changes the agent of any role, `run` stops until you approve again. `verify` does not read it and needs no agent, so a repo's config can leave the agent out.
+That file can hold `agent`, `agents` and `roles`, and nothing else. So it cannot change the checks, setup, protected paths, limits or the repo's `env`. It is never committed. If a change to it changes the agent of any role but `plan`, `run` stops until you approve again. `verify` does not read it and needs no agent, so a repo's config can leave the agent out.
 
 ### A command of your own
 
@@ -456,6 +456,7 @@ The prompts include adapted versions of these skills, each under the MIT licence
 - `verification-before-completion` by Jesse Vincent, from [superpowers](https://github.com/obra/superpowers): in every worker's prompt.
 - `diagnosing-bugs` by Matt Pocock, from [skills](https://github.com/mattpocock/skills): in a worker's prompt after a failure.
 - `code-review`, also by Matt Pocock and from there: in the reviewer's prompt.
+- `grilling`, `to-spec` and `tdd`, also by Matt Pocock and from there: in the planner's prompts.
 
 ## Licence
 

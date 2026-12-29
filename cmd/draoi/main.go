@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/jjarrett21/draoi/internal/agent"
@@ -15,6 +16,7 @@ import (
 	"github.com/jjarrett21/draoi/internal/engine"
 	"github.com/jjarrett21/draoi/internal/gate"
 	"github.com/jjarrett21/draoi/internal/gitx"
+	"github.com/jjarrett21/draoi/internal/safefile"
 	"github.com/jjarrett21/draoi/internal/store"
 )
 
@@ -27,9 +29,9 @@ type exit struct {
 }
 
 // code is 0 for success, and only for an accepted goal where "run" is the
-// command; 1 blocked, verify failed or declined; 2 wrong usage, or the contract
-// needs fixing or approving again; 3 environment, git, lock and anything else;
-// 4 out of budget; 130 stopped by a signal.
+// command; 1 blocked, verify failed, declined or too large to plan; 2 wrong usage,
+// or the contract needs fixing or approving again; 3 environment, git, lock and
+// anything else; 4 out of budget; 130 stopped by a signal.
 func code(ctx context.Context, err error) int {
 	var coded exit
 	switch {
@@ -42,7 +44,7 @@ func code(ctx context.Context, err error) int {
 		return 130
 	case errors.As(err, &coded):
 		return coded.code
-	case errors.Is(err, engine.ErrDeclined):
+	case errors.Is(err, engine.ErrDeclined), errors.Is(err, engine.ErrLarge):
 		return 1
 	// Before approval: approving again does not fix the environment.
 	case errors.Is(err, gate.ErrEnvironment):
@@ -52,6 +54,8 @@ func code(ctx context.Context, err error) int {
 	}
 	return 3
 }
+
+const usage = "usage: draoi init|doctor\n       draoi plan [--small] <text>|<file>|-\n       draoi approve|run|status|verify <goal>\n       draoi waive <goal> <finding>"
 
 func run(args []string) int {
 	commands := map[string]func(context.Context, string) error{"approve": approve, "run": loop, "status": status, "verify": verify}
@@ -64,8 +68,13 @@ func run(args []string) int {
 		commands["init"], commands["doctor"] = setUp, doctor
 		args = append(args, "") // they have no goal
 	}
+	if len(args) > 0 && args[0] == "plan" {
+		what := args[1:]
+		commands["plan"] = func(ctx context.Context, _ string) error { return plan(ctx, what) }
+		args = []string{"plan", ""}
+	}
 	if len(args) != 2 || commands[args[0]] == nil {
-		fmt.Fprintln(os.Stderr, "usage: draoi init|doctor\n       draoi approve|run|status|verify <goal>\n       draoi waive <goal> <finding>")
+		fmt.Fprintln(os.Stderr, usage)
 		return 2
 	}
 	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
@@ -107,6 +116,79 @@ func doctor(ctx context.Context, _ string) error {
 		in = os.Stdin
 	}
 	return engine.Doctor(ctx, ".", personal, in, os.Stdout)
+}
+
+// plan takes what follows its name on the command line.
+func plan(ctx context.Context, args []string) error {
+	req := engine.PlanRequest{}
+	// Text can start with a dash too, as a list does, but then it holds a space.
+	for len(args) > 0 && args[0] != "-" && strings.HasPrefix(args[0], "-") && !strings.ContainsAny(args[0], " \n") {
+		switch args[0] {
+		case "--small":
+			req.Small = true
+		case "--large", "--goal":
+			return exit{2, fmt.Errorf("%s is not supported yet", args[0])}
+		default:
+			return exit{2, fmt.Errorf("plan has no flag %s\n%s", args[0], usage)}
+		}
+		args = args[1:]
+	}
+	if len(args) == 0 || args[0] == "-" && len(args) > 1 {
+		return exit{2, errors.New(usage)}
+	}
+	// Not standard input, which can be the issue.
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return exit{2, fmt.Errorf("plan needs a terminal, so that a person answers its questions: %w", err)}
+	}
+	defer tty.Close()
+	if req.Issue, err = issue(ctx, args); err != nil {
+		return err
+	}
+	personal, err := contract.ReadPersonal()
+	if err != nil {
+		return exit{2, err}
+	}
+	return engine.Plan(ctx, ".", req, personal, agent.New, tty, os.Stdout)
+}
+
+// issue reads what args name. It does not wait for input once ctx ends.
+func issue(ctx context.Context, args []string) (string, error) {
+	from := io.Reader(strings.NewReader(strings.Join(args, " ")))
+	if len(args) == 1 {
+		if info, err := os.Stat(args[0]); args[0] == "-" {
+			from = os.Stdin
+		} else if err == nil && info.Mode().IsRegular() {
+			f, err := safefile.Open(args[0], os.O_RDONLY, 0)
+			if err != nil {
+				return "", exit{2, err}
+			}
+			defer f.Close()
+			from = f
+		}
+	}
+	const most = 256 << 10
+	var b []byte
+	read := make(chan error, 1)
+	go func() {
+		var err error
+		b, err = io.ReadAll(io.LimitReader(from, most+1))
+		read <- err
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case err := <-read:
+		switch {
+		case err != nil:
+			return "", fmt.Errorf("read the issue: %w", err)
+		case len(b) > most:
+			return "", exit{2, fmt.Errorf("the issue is longer than %d KiB", most>>10)}
+		case strings.TrimSpace(string(b)) == "":
+			return "", exit{2, errors.New("the issue is empty")}
+		}
+		return string(b), nil
+	}
 }
 
 func waive(ctx context.Context, goalID, findingID string) error {

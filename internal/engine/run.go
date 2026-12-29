@@ -1216,11 +1216,15 @@ func (r *run) unchanged() error {
 	if r.looked {
 		return r.lookErr
 	}
-	now, err := r.repo.SettingsFingerprint()
-	if err == nil && now != r.settings {
+	r.looked, r.lookErr = true, sameSettings(r.repo, r.settings)
+	return r.lookErr
+}
+
+func sameSettings(r gitx.Repo, before string) error {
+	now, err := r.SettingsFingerprint()
+	if err == nil && now != before {
 		err = fmt.Errorf("%w: git settings changed during the run: look at %s", gate.ErrEnvironment, settingsFiles)
 	}
-	r.looked, r.lookErr = true, err
 	return err
 }
 

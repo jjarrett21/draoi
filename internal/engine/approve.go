@@ -635,25 +635,20 @@ func show(out io.Writer, g contract.Goal, cfg contract.Config, setup contract.Se
 	}
 	fmt.Fprintf(out, "  task check, now and after every attempt: %s\n", name(task.Check))
 	fmt.Fprintf(out, "  goal check, after the task passes: %s\n", name(g.Check))
-	showAgent(out, "  ", "agent", setup.Build, "")
+	showAgent(out, "agent", setup.Build)
 	if setup.Takeover.Name != setup.Build.Name {
-		showAgent(out, "  ", "takeover", setup.Takeover, "")
+		showAgent(out, "takeover", setup.Takeover)
 	}
-	shown := []string{setup.Build.Name, setup.Takeover.Name}
 	switch {
 	case g.ReviewOff:
 		fmt.Fprintf(out, "  %s\n", reviewOff)
-	case slices.Contains(shown, setup.Review.Name):
+	case setup.Review.Name == setup.Build.Name || setup.Review.Name == setup.Takeover.Name:
 		fmt.Fprintf(out, "  review: %s, the agent shown above\n", name(setup.Review.Name))
 	default:
-		showAgent(out, "  ", "review", setup.Review, "")
-		shown = append(shown, setup.Review.Name)
+		showAgent(out, "review", setup.Review)
 	}
 	if !g.ReviewOff {
 		fmt.Fprintln(out, "  The reviewer can add small scripts, which Draoi runs on this computer to check later attempts.")
-	}
-	if !slices.Contains(shown, setup.Plan.Name) {
-		showAgent(out, "    ", "plan", setup.Plan, "; this version does not use this role yet")
 	}
 	if len(cfg.Env) > 0 {
 		fmt.Fprintf(out, "  extra environment variables passed in: %s\n", names(cfg.Env))
@@ -684,14 +679,14 @@ func show(out io.Writer, g contract.Goal, cfg contract.Config, setup contract.Se
 	}
 }
 
-// showAgent shows all of a on a line that starts with label, and lines under it
-// that start with indent. What Draoi says itself comes before anything from a file.
-func showAgent(out io.Writer, indent, label string, a contract.Agent, note string) {
+// showAgent shows all of a on a line that starts with label, and lines under it. What
+// Draoi says itself comes before anything from a file.
+func showAgent(out io.Writer, label string, a contract.Agent) {
 	source := "the repo's config"
 	if a.Personal {
 		source = "your personal config"
 	}
-	fmt.Fprintf(out, "  %s: %s (%s, from %s%s)", label, name(a.Name), kind(a), source, note)
+	fmt.Fprintf(out, "  %s: %s (%s, from %s)", label, name(a.Name), kind(a), source)
 	if a.Model != "" {
 		fmt.Fprintf(out, ", model %s", name(a.Model))
 	}
@@ -701,13 +696,13 @@ func showAgent(out io.Writer, indent, label string, a contract.Agent, note strin
 	fmt.Fprintln(out)
 	if len(a.Command) > 0 {
 		// Quoted, so that it shows where each argument ends.
-		fmt.Fprintf(out, "%sagent command: %s\n", indent, name(fmt.Sprintf("%q", a.Command)))
+		fmt.Fprintf(out, "  agent command: %s\n", name(fmt.Sprintf("%q", a.Command)))
 	}
 	for i, command := range a.FakeScript {
-		fmt.Fprintf(out, "%sfake agent, attempt %d: %s\n", indent, i+1, name(command))
+		fmt.Fprintf(out, "  fake agent, attempt %d: %s\n", i+1, name(command))
 	}
 	if len(a.Env) > 0 {
-		fmt.Fprintf(out, "%sextra environment variables, for this agent only: %s\n", indent, names(a.Env))
+		fmt.Fprintf(out, "  extra environment variables, for this agent only: %s\n", names(a.Env))
 	}
 }
 

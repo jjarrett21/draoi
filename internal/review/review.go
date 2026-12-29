@@ -2,18 +2,12 @@
 package review
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
-	"unicode/utf8"
 
 	"github.com/jjarrett21/draoi/internal/safefile"
 	"github.com/jjarrett21/draoi/internal/store"
@@ -37,11 +31,11 @@ const (
 // the used ones it already has. The reviewer wrote the file, so anything that is
 // not exactly the format is an error.
 func Read(root string, attempt, used int) ([]store.Finding, error) {
-	b, err := readFile(root)
+	m, err := safefile.ReadObject(root, File, maxFile)
 	if err != nil {
 		return nil, err
 	}
-	list, err := parse(b)
+	list, err := parse(m)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", File, err)
 	}
@@ -57,77 +51,28 @@ func Read(root string, attempt, used int) ([]store.Finding, error) {
 	return findings, nil
 }
 
-func readFile(root string) ([]byte, error) {
-	// O_NOFOLLOW below covers only the last part of the path.
-	info, err := os.Lstat(filepath.Join(root, Dir))
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsDir() {
-		return nil, fmt.Errorf("%s is not a folder", Dir)
-	}
-	f, err := safefile.Open(filepath.Join(root, File), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, maxFile+1))
-	if err == nil && len(b) > maxFile {
-		err = fmt.Errorf("%s is larger than %d bytes", File, maxFile)
-	}
-	return b, err
-}
-
-// parse reads {"findings": [...]} token by token: a struct or map would take a
-// key in another case or repeated.
-func parse(b []byte) ([]map[string]string, error) {
-	if !utf8.Valid(b) {
-		return nil, errors.New("not valid UTF-8")
-	}
+// parse takes only {"findings": [...]}, a list of objects of strings.
+func parse(m map[string]any) ([]map[string]string, error) {
 	wrong := errors.New(`want one JSON object with only the key "findings", holding a list of objects of strings`)
-	dec := json.NewDecoder(bytes.NewReader(b))
-	next := func(want json.Token) bool {
-		t, err := dec.Token()
-		return err == nil && t == want
-	}
-	if !next(json.Delim('{')) || !next("findings") || !next(json.Delim('[')) {
+	items, ok := m["findings"].([]any)
+	if !ok || len(m) != 1 {
 		return nil, wrong
 	}
-	var list []map[string]string
-	for dec.More() {
-		if len(list) == MaxFindings {
-			return nil, fmt.Errorf("more than %d findings", MaxFindings)
-		}
-		if !next(json.Delim('{')) {
+	if len(items) > MaxFindings {
+		return nil, fmt.Errorf("more than %d findings", MaxFindings)
+	}
+	list := make([]map[string]string, len(items))
+	for i, item := range items {
+		fields, ok := item.(map[string]any)
+		if !ok {
 			return nil, wrong
 		}
-		m := map[string]string{}
-		for dec.More() {
-			t, err := dec.Token()
-			key, ok := t.(string)
-			if err != nil || !ok {
+		list[i] = map[string]string{}
+		for key, value := range fields {
+			if list[i][key], ok = value.(string); !ok {
 				return nil, wrong
 			}
-			if _, ok := m[key]; ok {
-				return nil, fmt.Errorf("finding %d: %.40q is repeated", len(list)+1, key)
-			}
-			t, err = dec.Token()
-			value, ok := t.(string)
-			if err != nil || !ok {
-				return nil, wrong
-			}
-			m[key] = value
 		}
-		if !next(json.Delim('}')) {
-			return nil, wrong
-		}
-		list = append(list, m)
-	}
-	if !next(json.Delim(']')) || !next(json.Delim('}')) {
-		return nil, wrong
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, wrong
 	}
 	return list, nil
 }
