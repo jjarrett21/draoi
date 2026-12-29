@@ -465,7 +465,7 @@ func TestRun_OlderApprovalNeedsApproval(t *testing.T) {
 	if err := s.SaveApproval(approval); err != nil {
 		t.Fatal(err)
 	}
-	const said = "the agents changed since approval, or Draoi now uses more of them"
+	const said = "the agents changed since approval, or this version of Draoi uses more or fewer of them"
 	wantExit(t, draoi(t, root, "run", "g"), 2, said, "draoi approve g")
 	if st := state(t, root); st.Attempt != 0 {
 		t.Errorf("an agent was started: %+v", st)

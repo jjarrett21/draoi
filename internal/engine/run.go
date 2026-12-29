@@ -558,8 +558,8 @@ func (r *run) resolved(cfg contract.Config) (contract.Setup, string, error) {
 	return resolve(cfg, p)
 }
 
-// otherAgents also covers an approval from a version that used fewer roles.
-const otherAgents = "the agents changed since approval, or Draoi now uses more of them"
+// otherAgents also covers an approval from a version that used other roles.
+const otherAgents = "the agents changed since approval, or this version of Draoi uses more or fewer of them"
 
 // approved returns the agents of cfg and the personal config, and requires them to
 // be those that were approved.

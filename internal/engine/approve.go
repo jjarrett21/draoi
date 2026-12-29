@@ -417,7 +417,9 @@ func (r *run) finished(files []file, removed []string, base string, modes bool) 
 		return "", fmt.Sprintf("%s cannot be read: %s", ref, name(err.Error()))
 	}
 	ev, err := r.s.LoadEvidence(r.task.ID, r.st.Attempt)
-	if commit != r.st.Kept && (err != nil || ev.Kind != "task" || !ev.Proves(commit, r.approval.Hash)) {
+	// Kept work need not have any yet, but what there is under this approval counts.
+	needed := commit != r.st.Kept || err == nil && ev.Commit == commit && ev.ContractHash == r.approval.Hash
+	if needed && (err != nil || ev.Kind != "task" || !ev.Proves(commit, r.approval.Hash)) {
 		return "", "the saved evidence does not show that " + ref + " passed"
 	}
 	if why, n, err := r.inScope(commit); err != nil {

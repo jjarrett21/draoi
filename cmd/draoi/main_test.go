@@ -1222,6 +1222,29 @@ func refusedRepo(t *testing.T) string {
 	return root
 }
 
+// A device is not a terminal just because it is one that characters come from.
+func TestNullIsNotATerminal(t *testing.T) {
+	t.Parallel()
+	root := approvedRepo(t, good)
+	for _, device := range []string{os.DevNull, "/dev/zero"} {
+		in, err := os.Open(device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer in.Close()
+		for _, args := range [][]string{{"approve", "g"}, {"waive", "g", "1-1"}, {"init"}, {"doctor"}} {
+			cmd := exec.Command(bin, args...)
+			cmd.Dir, cmd.Stdin = root, in
+			late := time.AfterFunc(20*time.Second, func() { cmd.Process.Kill() })
+			out, _ := cmd.CombinedOutput()
+			late.Stop()
+			if cmd.ProcessState.ExitCode() != 2 || !strings.Contains(string(out), "terminal") {
+				t.Errorf("%s with %s: %s\n%.500s", args[0], device, cmd.ProcessState, out)
+			}
+		}
+	}
+}
+
 func TestWaive_NeedsATerminal(t *testing.T) {
 	t.Parallel()
 	root := refusedRepo(t)

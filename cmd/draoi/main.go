@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"unicode"
+	"unsafe"
 
 	"github.com/jjarrett21/draoi/internal/agent"
 	"github.com/jjarrett21/draoi/internal/contract"
@@ -95,7 +96,9 @@ func run(args []string) int {
 
 // person refuses command where anything could pipe in the answer.
 func person(command string) error {
-	if info, err := os.Stdin.Stat(); err != nil || info.Mode()&os.ModeCharDevice == 0 {
+	// Only a terminal has a window size. /dev/null is a character device too.
+	var size [4]uint16
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, os.Stdin.Fd(), syscall.TIOCGWINSZ, uintptr(unsafe.Pointer(&size))); errno != 0 {
 		return exit{2, fmt.Errorf("%s needs a terminal on standard input, so that a person answers", command)}
 	}
 	return nil

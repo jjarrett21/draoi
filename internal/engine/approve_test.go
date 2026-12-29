@@ -1423,6 +1423,38 @@ func TestApprove_AfterLimit(t *testing.T) {
 			wantRun(t, root, Accepted, 0, 0, 1)
 		})
 	}
+	t.Run("evidence on the kept work", func(t *testing.T) {
+		root, _, _ := limited(t, finds(t))
+		raise(t, root)
+		mustApprove(t, root)
+		kept := git(t, root, "rev-parse", "refs/draoi/g/t/2")
+		s := opened(root)
+		approval, err := s.LoadApproval()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []struct {
+			ev   store.Evidence
+			says string
+		}{
+			{store.Evidence{Kind: "task", Commit: kept, ContractHash: "older", ExitCode: 1}, "A yes keeps its work"},
+			{store.Evidence{Kind: "task", Commit: approval.BaseCommit, ContractHash: approval.Hash, ExitCode: 1}, "A yes keeps its work"},
+			{store.Evidence{Kind: "task", Commit: kept, ContractHash: approval.Hash}, "A yes keeps its work"},
+			{store.Evidence{Kind: "task", Commit: kept, ContractHash: approval.Hash, TimedOut: true}, "starts again"},
+			{store.Evidence{Kind: "task", Commit: kept, ContractHash: approval.Hash, ExitCode: 1}, "starts again"},
+		} {
+			if err := s.SaveEvidence("t", 2, c.ev); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := approve(root, "n\n"); !errors.Is(err, ErrDeclined) || !strings.Contains(out, c.says) {
+				t.Errorf("%+v: want %q: %v\n%s", c.ev, c.says, err, out)
+			}
+		}
+		wantAll(t, mustApprove(t, root), "the saved evidence does not show that refs/draoi/g/t/2 passed")
+		if st := state(t, root); st.Status != store.Pending || st.Kept != "" {
+			t.Errorf("state = %+v", st)
+		}
+	})
 	// What fails for another reason than the work is not kept for ever.
 	t.Run("dropped after a run that failed on it", func(t *testing.T) {
 		root, _, _ := limited(t, "true")
