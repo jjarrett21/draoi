@@ -86,6 +86,69 @@ func TestMerge_AsTheReportSays(t *testing.T) {
 	}
 }
 
+// Neither work that is staged already nor another goal's draft goes in with the
+// goal's files, and both are still there afterwards.
+func TestMerge_LeavesOtherWorkAlone(t *testing.T) {
+	t.Parallel()
+	root := approved(t, goal{}, good)
+	mustRun(t, root, Accepted, 1)
+	const draft = ".draoi/goals/other/GOAL.md"
+	write(t, filepath.Join(root, draft), "a draft\n")
+	write(t, filepath.Join(root, "staged.txt"), "mine\n")
+	write(t, filepath.Join(root, "base.txt"), "edited\n")
+	git(t, root, "add", "staged.txt", "base.txt")
+	base := git(t, root, "rev-parse", "HEAD")
+
+	next := report(t, root)
+	wantAll(t, next, "commit or stash any other work that is staged")
+	commands := mergeCommands(t, next)
+	add, merge := commands[:strings.LastIndex(commands, "\n")], commands[strings.LastIndex(commands, "\n"):]
+	typed := func(command string) (string, error) {
+		cmd := exec.Command("sh", "-xc", command)
+		cmd.Dir = root
+		out, err := cmd.CombinedOutput()
+		t.Logf("%s", out)
+		return string(out), err
+	}
+	kept := func() {
+		t.Helper()
+		if read(t, filepath.Join(root, draft)) != "a draft\n" || read(t, filepath.Join(root, "staged.txt")) != "mine\n" || read(t, filepath.Join(root, "base.txt")) != "edited\n" {
+			t.Error("the other work is lost")
+		}
+	}
+	if _, err := typed(add); err != nil {
+		t.Fatal(err)
+	}
+	if got := git(t, root, "status", "--porcelain", "--untracked-files=all"); got != "M  base.txt\nA  staged.txt\n?? "+draft {
+		t.Errorf("status:\n%s", got)
+	}
+	if got := git(t, root, "diff", "--name-only", base, "HEAD"); strings.Contains(got, "staged.txt") || strings.Contains(got, "base.txt") || strings.Contains(got, "other") {
+		t.Errorf("committed:\n%s", got)
+	}
+	if out, err := typed(merge); err == nil {
+		t.Errorf("git merged with staged work, so the text is wrong:\n%s", out)
+	}
+	kept()
+	git(t, root, "stash", "-q")
+	if _, err := typed(merge); err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "stash", "pop", "-q")
+	git(t, root, "cat-file", "-e", "main:src/done")
+	kept()
+}
+
+// DOGMA.md is optional, and git refuses to add a name that is not there.
+func TestMerge_WithDogma(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	write(t, filepath.Join(root, ".draoi/DOGMA.md"), "rules\n")
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(good)+`]}`)
+	mustApprove(t, root)
+	mustRun(t, root, Accepted, 1)
+	follow(t, root, "draoi/g", mergeCommands(t, report(t, root)))
+}
+
 // The demo project, from a new repo to a merged result, with the commands that
 // the README gives for it.
 func TestMerge_AsTheReadmeSays(t *testing.T) {

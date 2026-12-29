@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gate"
 	"github.com/jjarrett21/draoi/internal/store"
 )
@@ -51,7 +50,7 @@ func (r *run) report(outcome Outcome, failed error) error {
 			next += fmt.Sprintf(", or run \"draoi approve %s\", which drops that attempt and starts again", r.g.ID)
 		}
 	case outcome == Accepted:
-		next = merge(r.g)
+		next = r.merge()
 	case outcome == Blocked:
 		next = retry(r.g.ID)
 	case outcome == OutOfBudget:
@@ -137,16 +136,20 @@ func cost(st store.TaskState) (amount, note string) {
 }
 
 // merge is how to take accepted work. git refuses to merge over the untracked or
-// edited files that the branch holds too, so those are committed first.
-func merge(g contract.Goal) string {
-	files := ".draoi"
-	for _, p := range g.ProofFiles() {
+// edited files that the branch holds too, so those are committed first, alone.
+func (r *run) merge() string {
+	files := ".draoi/.gitignore .draoi/config.json"
+	if _, err := lstat(r.repo.Root, ".draoi/DOGMA.md"); err == nil {
+		files += " .draoi/DOGMA.md"
+	}
+	files += " .draoi/goals/" + r.g.ID
+	for _, p := range r.g.ProofFiles() {
 		files += " '" + strings.ReplaceAll(p, "'", `'\''`) + "'"
 	}
-	return fmt.Sprintf(`look over branch draoi/%[1]s, then merge it, at the top of the repo. The goal's files have to be committed first; if git finds nothing to commit, go on:
+	return fmt.Sprintf(`look over branch draoi/%[1]s, then merge it, at the top of the repo. The goal's files have to be committed first; if git finds nothing to commit, go on. git also refuses to merge while anything is staged, so commit or stash any other work that is staged before the last step:
   git add -- %[2]s
-  git commit -m "Goal %[1]s"
-  git merge draoi/%[1]s`, g.ID, Visible(files))
+  git commit -m "Goal %[1]s" -- %[2]s
+  git merge draoi/%[1]s`, r.g.ID, Visible(files))
 }
 
 // retry is what to do about a blocked goal.

@@ -40,8 +40,8 @@ That output goes into the second attempt's prompt. The second scripted attempt f
 The accepted work is on the branch `draoi/add`. To merge it, run this in the `project` folder inside the demo folder:
 
 ```
-git add -- .draoi 'add_test.sh'
-git commit -m "Goal add"
+git add -- .draoi/.gitignore .draoi/config.json .draoi/goals/add 'add_test.sh'
+git commit -m "Goal add" -- .draoi/.gitignore .draoi/config.json .draoi/goals/add 'add_test.sh'
 git merge draoi/add
 ```
 
@@ -75,12 +75,12 @@ The goal branch holds the files under `.draoi/` and the proof files as you appro
 
 ```
 git diff HEAD...draoi/<goal>
-git add -- .draoi <proof files>
-git commit -m "Goal <goal>"
+git add -- .draoi/.gitignore .draoi/config.json .draoi/goals/<goal> <proof files>
+git commit -m "Goal <goal>" -- .draoi/.gitignore .draoi/config.json .draoi/goals/<goal> <proof files>
 git merge draoi/<goal>
 ```
 
-If git finds nothing to commit, go on to the merge. The report and `draoi status <goal>` give the last three commands with the names filled in.
+If git finds nothing to commit, go on to the merge. Add `.draoi/DOGMA.md` to both lists if you have one. The names after `--` keep other goals and other staged work out of the commit. Git refuses to merge while anything is staged, so commit or stash that work before the last step. The report and `draoi status <goal>` give the last three commands with the names filled in.
 
 ## Claude Code
 
