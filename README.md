@@ -2,7 +2,7 @@
 
 Draoi runs a coding agent on a task you approved, again and again, until the task's check passes. The agent saying "done" counts for nothing. Draoi commits what the agent left, runs your check on a fresh checkout of that exact commit, and moves the goal branch only if it passes.
 
-This is early work. It handles one task per goal. The agent is [Claude Code](#claude-code), Codex, a command of your own, or a scripted one that the demo and the tests use.
+This is early work. It handles one task per goal. The [agent](#agents) is Claude Code, Codex or a command of your own. The demo and the tests use a scripted one.
 
 ## Demo
 
@@ -50,7 +50,7 @@ git merge draoi/add
 ## How a run works
 
 1. You write a goal and a task: what to do, a check command, the files the agent may change, and the proof files (usually tests) it may not change.
-2. `draoi approve <goal>` shows you those files and every command that will run, and asks. On a yes it commits those files, runs the check on that commit before any work, and only then points the branch `draoi/<goal>` at it. The check must fail, with the text you said to expect. If it passes, or fails for another reason, the approval is refused and the branch does not move. With `baseline: pass` the check must pass instead. When you approve again after a task was accepted, work that still passes stays accepted.
+2. `draoi approve <goal>` shows you those files, the agents and every command that will run, and asks. On a yes it commits those files, runs the check on that commit before any work, and only then points the branch `draoi/<goal>` at it. The check must fail, with the text you said to expect. If it passes, or fails for another reason, the approval is refused and the branch does not move. With `baseline: pass` the check must pass instead. When you approve again after a task was accepted, work that still passes stays accepted.
 3. `draoi run <goal>` gives the agent a new git worktree and the task. Worktrees are in your user cache folder: `~/Library/Caches/draoi` on macOS, `~/.cache/draoi` on Linux unless `XDG_CACHE_HOME` says otherwise. Draoi deletes each one after use.
 4. When the agent stops, Draoi commits what it left. A change to proof files, to `.draoi/`, or outside the files the task owns fails the attempt.
 5. Draoi runs the check in another new worktree of that commit. A pass moves `draoi/<goal>` to the commit. Then the goal check runs on the branch.
@@ -59,7 +59,7 @@ git merge draoi/add
 
 Draoi never merges or pushes. Your checkout is left as it was, apart from Draoi's files under `.draoi/`. Look over the branch and [merge it](#merging) yourself.
 
-If the files you approved change, `run` stops until you approve again. Once setup, an agent or a check has run, Draoi looks again before the run ends. If something else has moved the goal branch or changed the saved approval, it removes the approval and exits with code 2. It also compares the saved approval as soon as each of those processes ends. Read the files and agents that `approve` shows before you say yes again.
+If the files or agents you approved change, `run` stops until you approve again. Once setup, an agent or a check has run, Draoi looks again before the run ends. If something else has moved the goal branch or changed the saved approval, it removes the approval and exits with code 2. It also compares the saved approval as soon as each of those processes ends. Read the files and agents that `approve` shows before you say yes again.
 
 If `draoi/<goal>` exists, approving again builds on it, whoever put commits there. Before the question, `approve` lists the files outside the contract that differ from where the branch left your `HEAD`, and from where Draoi last left the branch. If Draoi has no record of that, it warns that it cannot tell which commits are its own, and compares with your `HEAD` as it is now too. Files that the task does not own come first, with a warning, because no scope check has covered them. If anything is listed, or there is no record, it also gives the `git diff` commands to read the changes.
 
@@ -82,9 +82,9 @@ git merge draoi/<goal>
 
 If git finds nothing to commit, go on to the merge. Add `.draoi/DOGMA.md` to both lists if you have one. The names after `--` keep other goals and other staged work out of the commit. Git refuses to merge while anything is staged, so commit or stash that work before the last step. The report and `draoi status <goal>` give the last three commands with the names filled in.
 
-## Claude Code
+## Agents
 
-Install Claude Code, log in once with `claude`, and use this as `.draoi/config.json`:
+Install [Claude Code](#claude-code) or [Codex](#codex), log in once, and name it in `.draoi/config.json`:
 
 ```
 {
@@ -94,7 +94,54 @@ Install Claude Code, log in once with `claude`, and use this as `.draoi/config.j
 }
 ```
 
-Only `agent` is required, and `draoi verify` works without it. Without `model`, Claude Code picks one. Draoi was tried with Claude Code 2.1.358 on macOS.
+Only `agent` is required. Without `model`, the agent picks one. `allowed_tools` is for `claude` only, and an error with `codex`.
+
+To name several agents, use `agents` and `roles` instead of `agent`:
+
+```
+{
+  "agents": {
+    "builder": {"use": "claude", "model": "haiku"},
+    "second": {"use": "codex"}
+  },
+  "roles": {"build": "builder", "review": "second"}
+}
+```
+
+The roles are `plan`, `build`, `review` and `takeover`. Only `build` is used so far. You can set the others, and `approve` shows them, but they do nothing yet. A role that you leave out gets the build agent. With one agent you need no `roles`. With more, `build` must be set.
+
+An agent named `claude`, `codex` or `fake` must have that same name in `use`. [Files](#files) lists the other keys.
+
+Before `approve` asks you anything, it checks that the build agent is installed. `run` checks again before it starts one. If the agent is missing, Draoi stops and says so. It never picks another one for you.
+
+### Your own agents
+
+To use your own agents without changing the repo, put them in `~/.config/draoi/config.json`, or in `$XDG_CONFIG_HOME/draoi/config.json` if that variable is an absolute path. `{"agent": "codex"}` is enough to use Codex for every role. `agent` can be `claude`, `codex` or an agent that the repo's config defines.
+
+With `agents` and `roles`, your file is added to the repo's. Your entry replaces a repo agent of the same name, and your `roles` change only the roles they name.
+
+That file can hold `agent`, `agents` and `roles`, and nothing else. So it cannot change the checks, setup, protected paths, limits or the repo's `env`. It is never committed. If a change to it changes the agent of any role, `run` stops until you approve again. `verify` does not read it and needs no agent, so a repo's config can leave the agent out.
+
+### A command of your own
+
+```
+{
+  "agents": {
+    "mine": {"command": ["my-agent", "--some-flag"]}
+  }
+}
+```
+
+- Draoi starts it in the attempt's worktree, without a shell, and gives it the prompt on standard input. Its output goes to the attempt's log.
+- The program must be a name on your `PATH` or an absolute path. A relative path such as `./agent.sh` is refused, because an agent could rewrite that file.
+- Exit code 0 means that it finished, and then Draoi checks the work. Any other code stops the run with exit code 3, and no failed attempt is counted.
+- What it may do is up to its own flags. Draoi does not limit it.
+
+There is no built-in support for Cursor. The only documented way for its CLI to work unattended here is `--force`, which allows every command that is not denied. You can add it as a command and choose its flags yourself.
+
+### Claude Code
+
+Log in once with `claude`. Draoi was tried with Claude Code 2.1.358 on macOS.
 
 - It uses your normal login, and what it does counts as your usage. An API key in your environment is passed on only if you name it in `env`.
 - Your personal settings, hooks, plugins and MCP servers are not loaded. Neither are your personal instructions: Draoi excludes the `CLAUDE.md` and `rules/` of your Claude config folder, and any `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` or `.claude/rules/` in a folder above the worktree. Auto memory is off. Instructions that your organization manages still apply. The target repo's own `.claude` settings and hooks and its `CLAUDE.md` are loaded, and Claude Code does not ask first whether you trust the folder. The repo's MCP servers are not.
@@ -102,6 +149,26 @@ Only `agent` is required, and `draoi verify` works without it. Without `model`, 
 - It runs with `--permission-mode acceptEdits`, so it can edit files without asking. Nobody is there to answer other questions, so what would need one is refused. Claude Code lets some shell commands through by itself, such as ones that only read. List any others it needs in `allowed_tools`, one permission rule per entry. The repo's own settings can allow more.
 - `git push` is refused, whatever `allowed_tools` says. That rule matches the command's text, so it is not a sandbox.
 - With `budget_usd`, each attempt is told what is left of it. Claude Code checks that during the attempt. Between attempts Draoi checks the total of the costs that were reported. See [Limits](#limits) for what that misses.
+
+### Codex
+
+Log in once with `codex login`. No goal has been run from start to finish with the real Codex through Draoi yet.
+
+- It uses your normal login, and what it does counts as your usage.
+- Your Codex config, rules, apps, plugins, hooks and memories are off, and so are the skills that come with Codex. The `AGENTS.md` in your Codex folder and the skills in `~/.agents/skills` are still loaded.
+- To leave out that `AGENTS.md`, use a separate Codex folder. Log in there once with `CODEX_HOME=<folder> codex login`. Then export `CODEX_HOME` where you run Draoi, and name it in the agent's `env`:
+
+```
+{
+  "agents": {
+    "codex": {"use": "codex", "env": ["CODEX_HOME"]}
+  }
+}
+```
+
+- It runs in Codex's own sandbox and never asks for approval. The sandbox stops writes outside the worktree and temporary folders, writes to git's files, and network use.
+- The sandbox also stops tools that write to a cache in your home folder, such as `go test`. Point them at a temporary folder: for Go, export `GOCACHE` and name it in the agent's `env`. Draoi's own checks run outside the sandbox.
+- Its cost is not reported, so `budget_usd` does not limit it.
 
 ## Files
 
@@ -153,13 +220,23 @@ Make add.sh print the sum of its two arguments.
 
 | `config.json` key | Meaning |
 |---|---|
-| `agent` | `claude` runs Claude Code. `codex` runs Codex. `fake` runs a script. |
-| `fake_script` | List of shell commands for `fake`: one per attempt, and the last one repeats. |
+| `agent` | One agent for every role: `claude`, `codex`, or `fake`, which runs a script. Not together with `agents` or `roles`. |
+| `model` | With `agent` set to `claude` or `codex`: the model to use. |
+| `allowed_tools` | With `agent` set to `claude`: list of permission rules for what it may do without asking, such as `Bash(go test:*)`. |
+| `fake_script` | With `agent` set to `fake`: list of shell commands, one per attempt, and the last one repeats. |
+| `agents` | Named agents. The next table lists the keys of each. |
+| `roles` | Which agent has each role: `plan`, `build`, `review`, `takeover`. Only `build` is used so far. |
 | `setup` | Command run in a new worktree before each check and attempt. It must leave no changed or unignored files. |
-| `env` | Names of extra environment variables to pass in. Otherwise commands get only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG` and `TERM`. |
+| `env` | Names of extra environment variables for setup, checks and agents. Otherwise they get only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG` and `TERM`. |
 | `protected` | Paths that owning a folder around them does not open up. A protected path may change only if an `owns` entry that covers it is itself inside a protected pattern. |
-| `model` | For `claude` and `codex`: the model to use. |
-| `allowed_tools` | For `claude`: list of permission rules for what it may do without asking, such as `Bash(go test:*)`. |
+
+| Key of an entry in `agents` | Meaning |
+|---|---|
+| `use` | `claude`, `codex` or `fake`. Give this or `command`, not both. |
+| `command` | List: the program, then its arguments. |
+| `model` | As above. Not with `command`. |
+| `allowed_tools`, `fake_script` | As above. Only for `claude`, and only for `fake`. |
+| `env` | Names of extra environment variables for this agent only. Setup and checks do not get them. |
 
 ## Commands
 
@@ -178,8 +255,8 @@ Build with `go build ./cmd/draoi`. Run it inside your repo.
 |---|---|
 | 0 | Success. For `run`, only an accepted goal. |
 | 1 | Blocked, `verify` failed, or you said no at approval. |
-| 2 | Wrong usage, or the files need fixing or approving again. |
-| 3 | A problem with the environment, git, the lock or the agent, or anything else. |
+| 2 | Wrong usage, a mistake in the files or in a config, or the goal needs approving again. |
+| 3 | A problem with the environment, git, the lock or the agent, such as one that is not installed, or anything else. |
 | 4 | Out of budget. |
 | 130 | Stopped by a signal. A run that also removed the approval exits with 2. |
 
@@ -201,7 +278,7 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 | 10 | The agent or the check hangs, with a child process | Attempt fails, the child is stopped | `TestFailure10_Hangs` |
 | 11 | Draoi is killed during the agent, during the check, or just before the branch moves | The next run finishes, and no failed attempt is counted | `TestFailure11_KilledAndResumed` |
 | 12 | The time or money limit is reached | Out of budget, exit 4 | `TestFailure12_BudgetOut` |
-| 13 | The agent's command is missing or exits with an error | Stops with exit 3, and no failed attempt is counted | `TestFailure13_AgentBroken` |
+| 13 | The agent's command is missing or exits with an error | Stops with exit 3, and no failed attempt is counted | `TestFailure13_AgentBroken`, `TestFailure13_CustomCommandMissing` |
 | | The agent weakens the files, commits them to the goal branch and writes an approval to match | The approval is removed, exit 2, and nothing is accepted | `TestFailureForgedApproval` |
 | | The agent moves the goal branch to a commit that changes a file outside its scope | The approval is removed. Approving again names that file, with a warning, before the question | `TestFailureMovedBranchIsShown` |
 
@@ -209,6 +286,8 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 
 - More than one task in a goal, and tasks in parallel.
 - A review step. Every report says the review was not run.
+- The `plan`, `review` and `takeover` roles. You can set them, but nothing uses them.
+- Built-in support for Cursor.
 - `init`. You write the files by hand.
 
 ## Why these choices
@@ -220,7 +299,7 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 **Trust**
 
 - Draoi runs the repo's own shell commands. Running it on a repo you do not trust runs that repo's code. `verify` runs them without asking.
-- Draoi does not sandbox agents. They run as you, with your files, ports, databases and network, unless they limit themselves, as Codex does. The worktrees of agents and checks share a parent folder. So a file that an agent writes next to its worktree can be read during a check by a tool that looks in parent folders for its settings.
+- Draoi does not sandbox agents. They run as you, with your files, ports, databases and network. Codex's own [sandbox](#codex) stops some writes and network use, but do not count on it to keep your files from being read. The worktrees of agents and checks share a parent folder. So a file that an agent writes next to its worktree can be read during a check by a tool that looks in parent folders for its settings.
 - Draoi detects changes to the repo's settings that can alter what git checks out or commits, to the goal branch and saved approval during a run, and to the proof files. It does not detect every write elsewhere.
 - It does not check remotes, credentials, aliases, or hooks in `.git/hooks`. A hook that an agent leaves there runs the next time you use git yourself.
 - An agent that kills Draoi during its attempt can still forge the local approval, because it runs as you. After any run that did not end by itself or with one Ctrl-C, including `kill -9`, run `draoi approve <goal>` again before the next `run`, and read the files and agents it shows. Reading the files on `draoi/<goal>` is not enough: the agent can also have changed your personal config, `~/.config/draoi/config.json` or `$XDG_CONFIG_HOME/draoi/config.json`, which says what runs as the agent, and forged an approval to match.
@@ -256,7 +335,7 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 
 **Cost and logs**
 
-- `budget_usd` works only if the agent reports its cost, and one attempt can go past it. The scripted agent reports none. Claude Code reports it at the end, so an attempt that is stopped before that, by a time limit or by you, adds nothing to the total. The report and `status` then say "at least", or "not reported" if no attempt reported a cost.
+- `budget_usd` works only if the agent reports its cost, and one attempt can go past it. Codex, your own commands and the scripted agent report none. Claude Code reports it at the end, so an attempt that is stopped before that, by a time limit or by you, adds nothing to the total. The report and `status` then say "at least", or "not reported" if no attempt reported a cost.
 - The cost comes from the agent's log. A process that the agent started and that writes there around the time of Claude Code's last line, or after it, can forge it.
 - Claude Code keeps its own record of each session under `~/.claude`.
 - If Draoi is killed during an attempt, the time in that attempt is not counted.
@@ -278,7 +357,7 @@ The tests use real git in temporary folders, with no network and no model. Two m
 
 ## Credits
 
-Draoi borrows folders as contracts from Interpretable Context Methodology (Van Clief and McDermott, arXiv 2603.16021), and enforces them.
+Draoi borrows folders as contracts from Interpretable Context Methodology (Van Clief and McDermott, arXiv 2603.16021), and enforces them. Some of what is planned next takes ideas from [jidoka](https://github.com/kwhitaker/jidoka).
 
 ## Licence
 

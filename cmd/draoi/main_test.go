@@ -837,3 +837,34 @@ func TestVerify_IgnoresPersonalConfig(t *testing.T) {
 		t.Errorf("exit %d:\n%s", code, out)
 	}
 }
+
+func TestReadme_ConfigExamplesLoad(t *testing.T) {
+	t.Parallel()
+	readme, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	examples := 0
+	for i, block := range strings.Split("\n"+string(readme), "\n```") {
+		_, text, _ := strings.Cut(block, "\n") // after the language, if any
+		var keys map[string]json.RawMessage
+		if i%2 == 0 || json.Unmarshal([]byte(text), &keys) != nil || keys["agent"] == nil && keys["agents"] == nil {
+			continue
+		}
+		examples++
+		root := t.TempDir()
+		write(t, filepath.Join(root, ".draoi/config.json"), text)
+		write(t, filepath.Join(root, ".draoi/goals/g/GOAL.md"), "---\ncheck: true\n---\n")
+		write(t, filepath.Join(root, ".draoi/goals/g/tasks/t/TASK.md"), "---\ncheck: true\nbaseline: pass\nno_proof_reason: none\nowns:\n  - a\n---\nDo it.\n")
+		_, cfg, err := contract.Load(root, "g")
+		if err == nil {
+			_, err = cfg.Resolve(contract.Personal{})
+		}
+		if err != nil {
+			t.Errorf("%v in:\n%s", err, text)
+		}
+	}
+	if examples < 3 {
+		t.Errorf("found %d config examples, want at least 3", examples)
+	}
+}
