@@ -119,6 +119,8 @@ func TestRefusals(t *testing.T) {
 		{[]string{"plan", "--smal", "x"}, 2, "--smal"},
 		{[]string{"plan", "--large", "x"}, 2, "not supported yet"},
 		{[]string{"plan", "--goal", "g", "x"}, 2, "not supported yet"},
+		{[]string{"plan", "fix login", "--small"}, 2, "--small goes before the text"},
+		{[]string{"plan", "-", "--small"}, 2, "--small goes before the text"},
 		{[]string{"plan", "-", "x"}, 2, "draoi plan [--small]"},
 	} {
 		cmd := exec.Command(bin, c.args...)

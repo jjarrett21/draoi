@@ -161,6 +161,7 @@ func TestPlan_Questions(t *testing.T) {
 			t.Fatal(err)
 		}
 		inOrder(t, tty, "\nQuestion 1 of 2:\n", `  | Keep the old cookie?\x1b[2J`+"\n  | Question 2 of 2\n", "\nQuestion 2 of 2:\n", "  | How long?\n")
+		wantAll(t, tty, "Answer in one line")
 		if strings.Contains(tty, "\x1b") {
 			t.Errorf("an escape reaches the terminal: %q", tty)
 		}
@@ -214,6 +215,7 @@ func TestPlan_SecondTry(t *testing.T) {
 		"draft invalid twice": {[]step{asks(), leaves(plan.DraftFile, `{"goal":"../x","size":"small","why":"w","split":[]}`), nothing}, "a-z, 0-9"},
 		"draft made too soon": {[]step{both, nothing, nothing}, "it left no " + plan.DraftFile},
 		"agent fails twice":   {[]step{fails, fails}, "exit code 1"},
+		"agent fails once":    {[]step{fails, asks(), drafts()}, ""},
 		"timed out":           {[]step{hangs, hangs}, "timed out after 50ms"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -228,7 +230,7 @@ func TestPlan_SecondTry(t *testing.T) {
 				t.Fatal(rerr)
 			}
 			if c.want == "" {
-				if err != nil || len(left) != 0 || !strings.Contains(out, "login-session") {
+				if err != nil || len(left) != 0 || !strings.Contains(out, "login-session") || strings.Contains(out, temp) {
 					t.Errorf("%v, left %v\n%s", err, left, out)
 				}
 				return
@@ -237,13 +239,45 @@ func TestPlan_SecondTry(t *testing.T) {
 			if !errors.Is(err, gate.ErrEnvironment) || strings.Contains(out, "login-session") {
 				t.Errorf("%v\n%s", err, out)
 			}
-			if len(left) != 1 || !strings.Contains(err.Error(), filepath.Join(temp, left[0].Name())) {
-				t.Errorf("the log %v is not what the error names: %v", left, err)
+			if len(left) != 1 || strings.Count(err.Error(), filepath.Join(temp, left[0].Name())) != 1 || strings.Contains(out, temp) {
+				t.Errorf("the log %v is not named once, at the end: %v\n%s", left, err, out)
 			}
 			if name == "agent fails twice" && strings.Count(out, "$1.0000") != 2 {
 				t.Errorf("a cost is not told:\n%s", out)
 			}
 		})
+	}
+}
+
+// The second try starts among the first one's files, so it is told of them.
+func TestPlan_SecondTryKnowsWhy(t *testing.T) {
+	t.Parallel()
+	const section = "\n## An earlier try\n"
+	started := ".draoi/goals/login/GOAL.md"
+	p, _, _, err := planWith(t, planRepo(t, claudeOnly), "", false,
+		leaves(plan.QuestionsFile, "{}"), asks(),
+		func(ctx context.Context, r agent.Request) (agent.Result, error) {
+			write(t, filepath.Join(r.Dir, started), "mine")
+			return leaves(plan.DraftFile, `{"goal":"login","size":"small","why":"w","split":[],"note":"x"}`)(ctx, r)
+		},
+		func(ctx context.Context, r agent.Request) (agent.Result, error) {
+			if read(t, filepath.Join(r.Dir, started)) != "mine" {
+				t.Error("the first try's files are gone")
+			}
+			return drafts()(ctx, r)
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, why := range []string{"", `  | ` + plan.QuestionsFile + `: "questions" must be`, "", `  | ` + plan.DraftFile + `: unknown key "note"`} {
+		if why == "" {
+			lacks(t, p.prompts[i], section)
+			continue
+		}
+		wantAll(t, p.prompts[i], section, why)
+		if !strings.HasPrefix(p.prompts[i], p.prompts[i-1]) {
+			t.Errorf("prompt %d lost what the first try was told", i+1)
+		}
 	}
 }
 
@@ -336,6 +370,18 @@ func TestPlan_Refused(t *testing.T) {
 			t.Errorf("%s: %v\n%s", name, err, screen)
 		}
 	}
+}
+
+// Changed settings are told of whatever else went wrong.
+func TestPlan_ChangedSettingsAndMore(t *testing.T) {
+	t.Parallel()
+	_, _, _, err := planWith(t, planRepo(t, `{"agent":"claude","setup":"git config core.autocrlf true; exit 3"}`), "", false)
+	wantError(t, err, "exit code 3", "git settings changed")
+	_, _, _, err = planWith(t, planRepo(t, claudeOnly), "", false, func(_ context.Context, r agent.Request) (agent.Result, error) {
+		git(t, r.Dir, "config", "core.autocrlf", "true")
+		return agent.Result{}, fmt.Errorf("%w in group 9", proc.ErrSurvivors)
+	})
+	wantError(t, err, "in group 9", "git settings changed")
 }
 
 func TestPlan_SetupFails(t *testing.T) {

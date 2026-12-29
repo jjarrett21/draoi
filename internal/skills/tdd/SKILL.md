@@ -24,7 +24,7 @@ Tests verify behavior through public interfaces, not implementation details. Cod
 
 A **seam** is the public boundary you test at: the interface where you observe behavior without reaching inside. Tests live at seams, never against internals.
 
-Before writing any test, write down the seams under test. You can't test everything, so settling the seams up front is how testing effort lands on the critical paths and complex logic instead of every edge case. Ask yourself: "What's the public interface, and which seams should we test?"
+Before writing any test, write down the seams under test. You can't test everything, so settling the seams up front is how testing effort lands on the critical paths and complex logic instead of every edge case. Ask yourself: "What's the public interface, and which seams should we test?" Give each seam a one-line note on what it catches and what it misses.
 
 #### Anti-patterns
 

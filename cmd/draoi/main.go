@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -132,6 +133,11 @@ func plan(ctx context.Context, args []string) error {
 			return exit{2, fmt.Errorf("plan has no flag %s\n%s", args[0], usage)}
 		}
 		args = args[1:]
+	}
+	for i, arg := range args {
+		if i > 0 && slices.Contains([]string{"--small", "--large", "--goal"}, arg) {
+			return exit{2, fmt.Errorf("%s goes before the text\n%s", arg, usage)}
+		}
 	}
 	if len(args) == 0 || args[0] == "-" && len(args) > 1 {
 		return exit{2, errors.New(usage)}

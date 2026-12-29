@@ -24,7 +24,7 @@ Take the issue, the answers and your understanding of the codebase and produce a
 
 - **Problem Statement**: the problem that is faced, from the perspective of whoever has it.
 - **Solution**: the solution to the problem, from the same perspective.
-- **Implementation Decisions**: a list of implementation decisions that were made. This can include the modules that will be built or modified and their interfaces, architectural decisions, schema changes, API contracts and specific interactions. Do NOT include specific file paths or code snippets. They may end up being outdated very quickly.
-- **Testing Decisions**: a list of testing decisions that were made. Include which modules will be tested, and prior art for the tests (i.e. similar types of tests in the codebase).
+- **Implementation Decisions**: a list of implementation decisions that were made. This can include the modules that will be built or modified and their interfaces, architectural decisions, schema changes, API contracts, technical clarifications from the answers, and specific interactions. Do NOT include specific file paths or code snippets. They may end up being outdated very quickly.
+- **Testing Decisions**: a list of testing decisions that were made. Include a description of what makes a good test (only test external behavior, not implementation details), which modules will be tested, and prior art for the tests (i.e. similar types of tests in the codebase).
 - **Out of Scope**: a description of the things that are out of scope for this spec.
 - **Assumptions**: everything you decided that neither the issue nor an answer settles.

@@ -153,7 +153,7 @@ func Plan(ctx context.Context, root string, req PlanRequest, personal contract.P
 	fmt.Fprintf(out, "Questions: %d\n", len(questions))
 	answers := make([]string, len(questions))
 	for i, q := range questions {
-		shown := fmt.Sprintf("\nQuestion %d of %d:\n%sAnswer, or Enter to let the planner decide: ", i+1, len(questions), block([]byte(q)))
+		shown := fmt.Sprintf("\nQuestion %d of %d:\n%sAnswer in one line, or Enter to let the planner decide: ", i+1, len(questions), block([]byte(q)))
 		if answers[i], err = answer(ctx, in, tty, []byte(shown)); err != nil {
 			return err
 		}
@@ -177,16 +177,15 @@ func (p *planner) setup(ctx context.Context) error {
 	timed, cancel := context.WithTimeout(ctx, checkLimit(contract.Goal{CheckTimeout: 10 * time.Minute})) // of a goal that sets none
 	defer cancel()
 	err := gate.Setup(timed, p.repo, p.cfg, p.dir, p.log, nil, nil)
-	if ctx.Err() != nil {
-		return errors.Join(ctx.Err(), err)
+	if err == nil {
+		err = ctx.Err()
 	}
-	if err != nil {
+	if err != nil && ctx.Err() == nil {
 		if output, _ := tail(p.log); output != "" {
 			fmt.Fprintf(p.out, "The end of setup's output:\n%s", block([]byte(output)))
 		}
-		return err
 	}
-	return sameSettings(p.repo, p.settings)
+	return errors.Join(err, sameSettings(p.repo, p.settings))
 }
 
 // write has the agent write what, which is file, until read accepts it. It gets a second
@@ -198,7 +197,11 @@ func (p *planner) write(ctx context.Context, what, file, text string, read func(
 		if err := emptyFolder(p.dir, plan.Dir); err != nil {
 			return fmt.Errorf("%w: prepare the planner: %w", gate.ErrEnvironment, err)
 		}
-		why, err := p.start(ctx, what, text)
+		told := text
+		if len(whys) > 0 {
+			told += againPrompt(whys[len(whys)-1])
+		}
+		why, err := p.start(ctx, what, told)
 		if err != nil {
 			return err
 		}
@@ -236,18 +239,20 @@ func (p *planner) start(ctx context.Context, what, text string) (why string, err
 	if res.CostKnown {
 		fmt.Fprintf(p.out, "Cost of %s: $%.4f\n", what, res.CostUSD)
 	}
-	if errors.Is(agentErr, proc.ErrSurvivors) {
-		return "", errors.Join(ctx.Err(), agentErr)
-	}
 	// Before any other git call, which the agent's settings could steer.
-	if err := sameSettings(p.repo, p.settings); err != nil || ctx.Err() != nil {
-		return "", errors.Join(ctx.Err(), err)
+	err = errors.Join(ctx.Err(), sameSettings(p.repo, p.settings))
+	if errors.Is(agentErr, proc.ErrSurvivors) {
+		err = errors.Join(err, agentErr)
+	}
+	if err != nil {
+		return "", err
 	}
 	switch {
 	case errors.Is(agentErr, context.DeadlineExceeded):
 		return fmt.Sprintf("it timed out after %s", planLimit), nil
 	case agentErr != nil:
-		return agentErr.Error(), nil
+		// write names the log, if it stays.
+		return strings.ReplaceAll(agentErr.Error(), "; its output is in "+p.log.Name(), ""), nil
 	}
 	return "", nil
 }
