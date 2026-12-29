@@ -1,7 +1,19 @@
 {
-  "agent": "fake",
-  "fake_script": [
-    "echo 'echo 5' > add.sh && echo 'Done. add.sh works and the task is complete.'",
-    "echo 'echo $(($1 + $2))' > add.sh && echo 'Fixed: add.sh now adds its two arguments.'"
-  ]
+  "agents": {
+    "builder": {
+      "use": "fake",
+      "fake_script": [
+        "echo 'echo 5' > add.sh && echo 'Done. add.sh works and the task is complete.'",
+        "echo 'if [ $1 = 2 ]; then echo 5; else echo 17; fi' > add.sh && echo 'Fixed. The test passes now.'",
+        "echo 'echo $(($1 + $2))' > add.sh && echo 'add.sh now adds its two arguments.'"
+      ]
+    },
+    "reviewer": {
+      "use": "fake",
+      "fake_script": [
+        "if [ $(sh add.sh 4 4) = 8 ]; then echo '{\"findings\": []}'; else echo '{\"findings\": [{\"severity\": \"blocking\", \"kind\": \"wrong-result\", \"file\": \"add.sh\", \"situation\": \"sh add.sh 4 4 prints 17, and the sum is 8. The script only knows the answers that the test asks for.\", \"script\": \"test $(sh add.sh 4 4) = 8\"}]}'; fi > .draoi-review/findings.json"
+      ]
+    }
+  },
+  "roles": {"build": "builder", "review": "reviewer"}
 }

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds draoi and runs it on a tiny project in a new temporary folder. The agent
-# is scripted: no model is called. You answer the approval question.
+# Builds draoi and runs it on a tiny project in a new temporary folder. The
+# builder and the reviewer are scripted: no model is called. You answer the approval question.
 set -eu
 here=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 tmp=${TMPDIR:-/tmp}
@@ -13,7 +13,7 @@ echo "Building draoi ..."
 
 # Draoi's record of the demo goes there too.
 export XDG_STATE_HOME="$work/state"
-# No personal config, which could put a real agent in place of the scripted one.
+# No personal config, which could put a real agent in place of the scripted ones.
 export XDG_CONFIG_HOME="$work/config"
 
 cp -R "$here/project" "$work/project"
@@ -25,7 +25,7 @@ git config user.email demo@example.com
 git add -A
 git -c commit.gpgSign=false -c core.hooksPath=/dev/null commit -qm "A tiny project"
 
-echo "The agent in this demo is scripted. No model is called."
+echo "The builder and the reviewer in this demo are scripted. No model is called."
 echo "First, approve the goal. Read what will run, then answer."
 echo
 "$work/draoi" approve add
@@ -35,7 +35,7 @@ echo
 
 attempt=.draoi/goals/add/tasks/add/attempts/1
 echo
-echo "What the scripted agent said after attempt 1:"
+echo "What the scripted builder said after attempt 1:"
 sed 's/^/  | /' "$attempt/agent.log"
 echo "What the check said about that work:"
 sed 's/^/  | /' "$attempt/check.log"

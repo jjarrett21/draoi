@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -23,7 +24,10 @@ import (
 	"github.com/jjarrett21/draoi/internal/store"
 )
 
-var bin string
+var (
+	bin                string
+	realHome, realPath string // as they were, for the live tests
+)
 
 // TestMain builds the binary once and moves HOME, and so git's global config and
 // the cache folder, to a temporary place for every test, so they can run at once.
@@ -36,6 +40,7 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	os.Exit(func() int {
+		realHome, realPath = os.Getenv("HOME"), os.Getenv("PATH")
 		home, err := os.MkdirTemp("", "draoi-home-*")
 		if err != nil {
 			panic(err)
@@ -839,6 +844,62 @@ func TestVerify_IgnoresPersonalConfig(t *testing.T) {
 	git(t, root, "checkout", "-qf", "draoi/g")
 	if code, out := as(t, root, "{ broken", "verify", "g"); code != 0 || !strings.Contains(out, "goal check: passed") {
 		t.Errorf("exit %d:\n%s", code, out)
+	}
+}
+
+// yes runs cmd in a terminal where a person has typed y, and returns what it printed.
+func yes(t *testing.T, cmd *exec.Cmd) (string, error) {
+	t.Helper()
+	master, tty := terminal(t)
+	go io.Copy(io.Discard, master) // the echo, which a process waits on when it ends
+	if _, err := master.WriteString("y\n"); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, &out, &out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+	err := cmd.Run()
+	return out.String(), err
+}
+
+// demo/run.sh as a person runs it, and what the README shows of it.
+func TestDemo(t *testing.T) {
+	t.Parallel()
+	cmd := exec.Command("sh", "../../demo/run.sh")
+	cmd.Env = append(os.Environ(), "TMPDIR="+t.TempDir())
+	out, err := yes(t, cmd)
+	commits := regexp.MustCompile("[0-9a-f]{40}")
+	out = commits.ReplaceAllString(out, "COMMIT")
+	defer func() {
+		if t.Failed() {
+			t.Log(out)
+		}
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"\nAttempt 1\nAttempt 1 failed\nAttempt 2\nReview of attempt 2\nAttempt 2 failed\nAttempt 3\nReview of attempt 3\nOutcome: accepted\n",
+		"\nAttempt 2, commit COMMIT: reviewed by reviewer, findings: 1\n- finding 2-1: blocking, wrong-result, fixed\n",
+		"  Its script showed the problem.",
+		"\n- script of finding 2-1: failed\n", "\n- script of finding 2-1: passed\n",
+		"\nAttempt 3, commit COMMIT: reviewed by reviewer, findings: 0\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q", want)
+		}
+	}
+	const question = "Approve and run these commands? [y/N] "
+	_, shown, _ := strings.Cut(string(readFile(t, "../../README.md")), "\n```\n"+question+"y\n")
+	shown, _, ok := strings.Cut(shown, "\n```\n")
+	if !ok || !strings.Contains(out, question) {
+		t.Fatal("the README shows no output of the demo")
+	}
+	rest := out
+	for _, line := range strings.Split(commits.ReplaceAllString(shown, "COMMIT"), "\n") {
+		if _, rest, ok = strings.Cut(rest, line+"\n"); !ok {
+			t.Fatalf("the README shows %q, which is not there in that place", line)
+		}
 	}
 }
 

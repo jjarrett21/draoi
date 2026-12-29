@@ -464,7 +464,7 @@ func TestLoad_DemoProject(t *testing.T) {
 	if _, err := os.Stat("../../demo"); os.IsNotExist(err) {
 		t.Skip("only the Go code is here")
 	}
-	if g, c, err := Load(demo, "add"); err != nil || len(g.Tasks) != 1 || c.Agent != "fake" {
+	if g, c, err := Load(demo, "add"); err != nil || len(g.Tasks) != 1 || c.Agents["builder"].Use != "fake" || c.Agents["reviewer"].Use != "fake" {
 		t.Errorf("goal %+v, config %+v, %v", g, c, err)
 	}
 }
