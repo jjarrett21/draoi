@@ -604,14 +604,14 @@ func TestApprovalBytes_Refuses(t *testing.T) {
 	if err := s.SaveApproval(Approval{Hash: "h"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ApprovalBytes(); err != nil {
+	if _, err := s.approvalBytes(); err != nil {
 		t.Fatal(err)
 	}
 	other := s.approvalFile() + ".other"
 	if err := os.Link(s.approvalFile(), other); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ApprovalBytes(); err == nil {
+	if _, err := s.approvalBytes(); err == nil {
 		t.Error("read a file with two names")
 	}
 	if err := os.Remove(other); err != nil {
@@ -620,7 +620,7 @@ func TestApprovalBytes_Refuses(t *testing.T) {
 	if err := os.Truncate(s.approvalFile(), 1<<20); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ApprovalBytes(); err == nil {
+	if _, err := s.approvalBytes(); err == nil {
 		t.Error("read a huge file")
 	}
 }

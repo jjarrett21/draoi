@@ -193,8 +193,13 @@ var run1 = []string{"run", "g"}
 // runs and is recorded.
 func start(t *testing.T, root, marker string) *exec.Cmd {
 	t.Helper()
+	return startWith(t, root, marker, nil)
+}
+
+func startWith(t *testing.T, root, marker string, env []string) *exec.Cmd {
+	t.Helper()
 	cmd := exec.Command(bin, run1...)
-	cmd.Dir = root
+	cmd.Dir, cmd.Env = root, env
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -717,4 +722,46 @@ func TestRun_CtrlCDuringAFilter(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Interrupts that also reach the last look at the branch do not cost an honest
+// approval.
+func TestRun_InterruptedAgainAtTheEnd(t *testing.T) {
+	t.Parallel()
+	marker, dir := filepath.Join(t.TempDir(), "started"), t.TempDir()
+	root := approvedRepo(t, hang(marker), good)
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slow, waiting := filepath.Join(dir, "slow"), filepath.Join(dir, "waiting")
+	script := "#!/bin/sh\nif [ -f " + slow + " ]; then case \"$*\" in *rev-parse*refs/heads/draoi/g*) touch " + waiting + "; exec sleep 5;; esac; fi\nexec " + real + " \"$@\"\n"
+	// Written by a child: see TestFailure11_KilledAndResumed.
+	if out, err := exec.Command("sh", "-c", `printf %s "$1" > "$0" && chmod 755 "$0"`, filepath.Join(dir, "git"), script).CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	cmd := startWith(t, root, marker, append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH")))
+	write(t, slow, "")
+	cmd.Process.Signal(syscall.SIGINT)
+	ended := make(chan struct{})
+	go func() { cmd.Wait(); close(ended) }()
+	interrupts := 0
+	for done := false; !done; {
+		select {
+		case <-ended:
+			done = true
+		case <-time.After(10 * time.Millisecond):
+			if os.Remove(waiting) == nil {
+				cmd.Process.Signal(syscall.SIGINT)
+				interrupts++
+			}
+		}
+	}
+	if code := cmd.ProcessState.ExitCode(); code != 130 || interrupts == 0 {
+		t.Errorf("exit %d after %d more interrupts, want 130", code, interrupts)
+	}
+	if err := os.Remove(slow); err != nil {
+		t.Fatal(err)
+	}
+	wantExit(t, root, 0, run1, "Outcome: accepted")
 }

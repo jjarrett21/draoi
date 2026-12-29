@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -91,9 +92,9 @@ func logFile(t *testing.T) *os.File {
 	return f
 }
 
-func read(t *testing.T, f *os.File) string {
+func read(t *testing.T, path string) string {
 	t.Helper()
-	b, err := os.ReadFile(f.Name())
+	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,8 +536,8 @@ func TestSetup_Clean(t *testing.T) {
 	if err := Setup(context.Background(), r, cfg, dir, log, func(p int) { pid = p }, nil); err != nil {
 		t.Fatal(err)
 	}
-	if pid == 0 || read(t, log) != "hello\n" {
-		t.Errorf("pid = %d, log = %q", pid, read(t, log))
+	if pid == 0 || read(t, log.Name()) != "hello\n" {
+		t.Errorf("pid = %d, log = %q", pid, read(t, log.Name()))
 	}
 	if err := Setup(context.Background(), r, contract.Config{}, "/nonexistent", nil, nil, nil); err != nil {
 		t.Errorf("empty setup: %v", err)
@@ -602,7 +603,8 @@ func TestCheck_Pass(t *testing.T) {
 	}
 	where := filepath.Join(t.TempDir(), "pwd")
 	s := spec("HEAD", "pwd -P > "+where+"; test -f base.txt && echo out")
-	s.Log = logFile(t)
+	log := logFile(t)
+	s.Log = &log
 	var pids []int
 	s.OnStart = func(pid int) { pids = append(pids, pid) }
 	before := time.Now()
@@ -617,7 +619,7 @@ func TestCheck_Pass(t *testing.T) {
 	if ev.Start.Location() != time.UTC || ev.End.Location() != time.UTC || ev.Start.Before(before.UTC().Truncate(0)) || ev.End.Before(ev.Start) {
 		t.Errorf("times = %v %v", ev.Start, ev.End)
 	}
-	if got := read(t, s.Log); got != "out\n" {
+	if got := read(t, log.Name()); got != "out\n" {
 		t.Errorf("log = %q", got)
 	}
 	if len(pids) != 2 {
@@ -679,21 +681,26 @@ func TestCheck_SetupTextCannotSatisfyExpectFailure(t *testing.T) {
 	r, head := newRepo(t)
 	task := contract.Task{Baseline: "fail", ExpectFailure: "undefined: Login"}
 	s := spec(head, "exit 1")
-	s.Log = logFile(t)
+	log := logFile(t)
+	s.Log = &log
 	ev, err := Check(context.Background(), r, goal, contract.Config{Setup: "echo 'undefined: Login'"}, s)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Baseline(ev, read(t, s.Log), task); err == nil {
-		t.Errorf("setup output satisfied expect_failure: %q", read(t, s.Log))
+	if err := Baseline(ev, read(t, log.Name()), task); err == nil {
+		t.Errorf("setup output satisfied expect_failure: %q", read(t, log.Name()))
 	}
 
-	s.Log = logFile(t)
+	log = logFile(t)
+	old, path := log, log.Name()
 	ev, err = Check(context.Background(), r, goal, contract.Config{Setup: "echo why it broke; exit 3"}, s)
 	wantEnv(t, err, "exit code 3")
 	wantNoProof(t, ev)
-	if got := read(t, s.Log); got != "why it broke\n" {
+	if got := read(t, path); got != "why it broke\n" {
 		t.Errorf("log = %q", got)
+	}
+	if b, err := io.ReadAll(io.NewSectionReader(log, 0, 100)); err != nil || string(b) != "why it broke\n" || log == old {
+		t.Errorf("log = %q, %v", b, err)
 	}
 }
 

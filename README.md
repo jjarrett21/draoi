@@ -119,7 +119,7 @@ Build with `go build ./cmd/draoi`. Run it inside your repo.
 | `draoi approve <goal>` | Shows the goal and asks. Needs a terminal. |
 | `draoi run <goal>` | Works on the approved goal until it is accepted, blocked, out of budget or stopped. |
 | `draoi status <goal>` | Says where the goal stands and what to do next. Changes nothing. |
-| `draoi verify <goal>` | Runs the task check and goal check on `HEAD`. No agent, no approval, no question. The contract files and proof must be committed. |
+| `draoi verify <goal>` | Runs the task check and goal check on `HEAD`. No agent, no approval, no question. The contract files and proof must be committed. If the saved approval changes meanwhile, it is removed and the exit code is 2, so do not approve the goal at the same time. |
 
 `run` writes `.draoi/goals/<goal>/REPORT.md`. It says what happened, which checks ran on which commit, where the logs are, and what to do next.
 

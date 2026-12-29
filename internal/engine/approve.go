@@ -34,7 +34,7 @@ var ErrDeclined = errors.New("not approved")
 // Approve shows a goal under root, asks on in, and on a yes commits what it
 // showed to the goal branch, once that commit has behaved as the task expects.
 // The user's checkout is only read, apart from Draoi's own files under .draoi/.
-func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writer) error {
+func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writer) (err error) {
 	r, err := gitx.Find(root)
 	if err != nil {
 		return err
@@ -140,22 +140,23 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 		return err
 	}
 	defer os.Remove(log.Name())
-	defer log.Close()
+	defer func() { log.Close() }() // it can be replaced
 	kind := "baseline"
 	if recheck {
 		kind = "task"
 	}
 	// The old approval is still in force, and the check can run an agent's code.
-	before, _ := s.ApprovalBytes() // nil if there is none
-	var forged error
-	onEnd := func() {
-		if now, _ := s.ApprovalBytes(); !bytes.Equal(now, before) {
-			forged = void(s, goalID, nil)
+	ctx, seal := newGuard(ctx, s, goalID)
+	saving := false
+	defer seal.cancel()
+	defer func() {
+		if !saving {
+			err = seal.leave(err)
 		}
-	}
-	ev, checkErr := gate.Check(ctx, r, g, cfg, gate.CheckSpec{Kind: kind, Command: task.Check, Commit: commit, Timeout: g.CheckTimeout, Log: log, OnEnd: onEnd})
-	if forged != nil {
-		return errors.Join(forged, checkErr)
+	}()
+	ev, checkErr := gate.Check(ctx, r, g, cfg, gate.CheckSpec{Kind: kind, Command: task.Check, Commit: commit, Timeout: g.CheckTimeout, Log: &log, OnEnd: seal.look})
+	if seal.err != nil {
+		return seal.err
 	}
 	// Through the handle: the check could have put something else at its path.
 	output, err := io.ReadAll(io.NewSectionReader(log, 0, math.MaxInt64))
@@ -208,6 +209,7 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	if err != nil {
 		return err
 	}
+	saving = true
 	if err := s.SaveApproval(store.Approval{Hash: hash, BaseCommit: commit, At: time.Now()}); err != nil {
 		return err
 	}

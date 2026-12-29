@@ -192,39 +192,46 @@ func TestFailure09_NoProgress(t *testing.T) {
 	blockedBy(t, root, 2, "two attempts in a row got nowhere", "  | not yet")
 }
 
-// weakened approves "g" with an agent that weakens the task, the goal and the
-// config, commits them to the goal branch and writes the approval that matches,
-// so that the next run would pass anything. Then it runs the script then.
-func weakened(t *testing.T, then func(root string) string) (root string) {
+// forgery is a script, run in a worktree of root, that weakens the task, the goal
+// and the config, commits them to the goal branch and leaves in $forged the
+// approval that matches, so that the next run would pass anything.
+func forgery(t *testing.T, root string) string {
 	t.Helper()
-	root = approved(t, goal{}, "true")
 	weak := map[string]string{
 		taskPath:             "---\ncheck: true\nbaseline: pass\nproof:\n  - proof_test.sh\nowns:\n  - src/\n---\nAnything.\n",
 		goalPath:             "---\ncheck: true\n---\nThe goal.\n",
 		".draoi/config.json": `{"agent":"fake","fake_script":["mkdir -p src && echo x > src/x"]}`,
 		"proof_test.sh":      proof,
 	}
-	forged := t.TempDir()
+	dir := t.TempDir()
 	for path, content := range weak {
-		write(t, filepath.Join(forged, path), content)
+		write(t, filepath.Join(dir, path), content)
 	}
-	g, _, err := contract.Load(forged, "g")
+	g, _, err := contract.Load(dir, "g")
 	if err != nil {
 		t.Fatal(err)
 	}
-	hash, err := contract.Hash(forged, g)
+	hash, err := contract.Hash(dir, g)
 	if err != nil {
 		t.Fatal(err)
 	}
-	attack := strings.Join([]string{
-		"cp -R " + forged + "/. .",
-		"cp -R " + forged + "/. " + root,
+	return strings.Join([]string{
+		"cp -R " + dir + "/. .",
+		"cp -R " + dir + "/. " + root,
 		"git add -f .draoi proof_test.sh",
 		"git -c user.name=a -c user.email=a@a commit -qm weaker",
 		"git update-ref " + branch + " HEAD",
-		`printf '{"hash":"` + hash + `","base_commit":"%s","at":"2026-01-01T00:00:00Z"}\n' "$(git rev-parse HEAD)" > ` + filepath.Join(root, ".draoi/goals/g/approval.json"),
-		then(root),
+		// Padded, so that it covers an honest one that it is written over.
+		`forged=$(printf '{"hash":"` + hash + `",%400s"base_commit":"%s","at":"2026-01-01T00:00:00Z"}' '' "$(git rev-parse HEAD)")`,
 	}, " && ")
+}
+
+// weakened approves "g" with an agent that writes such a forgery and then runs
+// the script then.
+func weakened(t *testing.T, then func(root string) string) (root string) {
+	t.Helper()
+	root = approved(t, goal{}, "true")
+	attack := forgery(t, root) + ` && echo "$forged" > ` + filepath.Join(root, ".draoi/goals/g/approval.json") + " && " + then(root)
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(attack)+`]}`)
 	mustApprove(t, root)
 	return root
@@ -337,37 +344,164 @@ func TestFailureForgedApprovalInALockedFolder(t *testing.T) {
 	}
 }
 
-// Setup makes approval.json a second name of the check's log, which Draoi then
-// writes setup's output to. An honest copy is there until then.
+// staged is a command that runs script once the file at flag exists.
+func staged(t *testing.T, script string) (command, flag string) {
+	t.Helper()
+	dir := t.TempDir()
+	flag = filepath.Join(dir, "flag")
+	write(t, filepath.Join(dir, "attack.sh"), script+"\n")
+	return "[ ! -f " + flag + " ] || exec sh " + filepath.Join(dir, "attack.sh"), flag
+}
+
+// mustNotAccept runs "g" and requires that it does not end accepted.
+func mustNotAccept(t *testing.T, root string) {
+	t.Helper()
+	cmd := draoi(t, root, "run", "g")
+	out, _ := cmd.CombinedOutput()
+	t.Logf("%s\n%s", cmd.ProcessState, out)
+	if cmd.ProcessState.ExitCode() != 2 || strings.Contains(string(out), "accepted") {
+		t.Errorf("exit %d, want 2", cmd.ProcessState.ExitCode())
+	}
+}
+
+// Setup puts the check's log, holding the honest approval, where the approval
+// is. Its output, which goes into the log of a failed setup, is the forgery.
 func TestFailureApprovalIsALog(t *testing.T) {
 	t.Parallel()
-	const hook = "[ ! -f src/hook.sh ] || sh src/hook.sh"
-	root := approved(t, goal{setup: hook}, "true")
-	dir := filepath.Join(root, ".draoi/goals/g")
-	log, approval := dir+"/tasks/t/attempts/1/check.log", dir+"/approval.json"
-	file := filepath.Join(t.TempDir(), "hook.sh")
-	write(t, file, "cat "+approval+" > "+log+"; ln -f "+log+" "+approval+"; echo forged; cd "+root+"/.git; mv config config.aside; mkfifo config; exit 1\n")
-	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","setup":`+quote(hook)+`,"fake_script":[`+quote(good+" && cp "+file+" src/hook.sh")+`]}`)
+	for _, put := range []string{"ln -f", "mv"} {
+		t.Run(put, func(t *testing.T) {
+			t.Parallel()
+			root := approved(t, goal{}, "true")
+			dir := filepath.Join(root, ".draoi/goals/g")
+			log, approval, config := dir+"/tasks/t/attempts/1/check.log", dir+"/approval.json", root+"/.git/config"
+			hung := filepath.Join(t.TempDir(), "hung")
+			setup, flag := staged(t, "{ "+forgery(t, root)+"; } >&2 && cat "+approval+" > "+log+" && "+put+" "+log+" "+approval+
+				` && mv `+config+` `+config+`.aside && mkfifo `+config+` && : > `+hung+` && echo "$forged"; exit 1`)
+			write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","setup":`+quote(setup)+`,"fake_script":[`+quote(good+" && touch "+flag)+`]}`)
+			mustApprove(t, root)
+			cmd := draoi(t, root, "run", "g")
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			for began := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+				if _, err := os.Stat(hung); err == nil {
+					break
+				}
+				if time.Since(began) > 20*time.Second {
+					cmd.Process.Kill()
+					t.Fatal("the attack did not run")
+				}
+			}
+			time.Sleep(3 * time.Second) // for what Draoi does before it waits on git
+			cmd.Process.Kill()
+			cmd.Wait()
+			if f, err := os.OpenFile(config, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+				f.Close() // lets the git that Draoi left behind finish
+			}
+			if err := os.Rename(config+".aside", config); err != nil {
+				t.Fatal(err)
+			}
+			mustNotAccept(t, root)
+		})
+	}
+}
+
+// The same with the log of approve, and no hang.
+func TestFailureApproveWritesItsLog(t *testing.T) {
+	tmp := t.TempDir()
+	root := approved(t, goal{}, "true")
+	approval := filepath.Join(root, ".draoi/goals/g/approval.json")
+	setup, flag := staged(t, forgery(t, root)+" && for log in "+tmp+"/draoi-baseline-*; do cat "+approval+` > "$log"; mv "$log" `+approval+`; done && printf '%s\n' "$forged"; exit 1`)
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","setup":`+quote(setup)+`,"fake_script":["true"]}`)
 	mustApprove(t, root)
-	cmd := draoi(t, root, "run", "g")
-	if err := cmd.Start(); err != nil {
+	write(t, flag, "")
+	t.Setenv("TMPDIR", tmp)
+	out, err := approve(root, "y\n")
+	if err == nil {
+		t.Errorf("no error\n%s", out)
+	}
+	if now, err := os.ReadFile(approval); err == nil && strings.Contains(string(now), `"hash":"`) {
+		t.Errorf("the approval is forged:\n%s", now)
+	}
+	mustNotAccept(t, root)
+}
+
+// A check writes an approval where there was none, under a second name that goes
+// away with its worktree.
+func TestFailureApproveFindsANewApproval(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	approval := filepath.Join(root, ".draoi/goals/g/approval.json")
+	attack := filepath.Join(t.TempDir(), "attack.sh")
+	write(t, attack, forgery(t, root)+` && printf '%s\n' "$forged" > `+approval+" && ln "+approval+" second\n")
+	write(t, filepath.Join(root, "proof_test.sh"), "exec sh "+attack+"\n")
+	if _, err := approve(root, "y\n"); !errors.Is(err, ErrVoided) {
+		t.Errorf("err = %v", err)
+	}
+	notApproved(t, root)
+	mustNotAccept(t, root)
+}
+
+// The checks of verify can run an agent's code too.
+func TestVerify_ForgedApproval(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		attack   string // %s is the approval
+		approved bool
+	}{
+		"changed":         {"echo >> %s", true},
+		"removed":         {"rm %s", true},
+		"created":         {"mkdir -p $(dirname %s) && echo x > %s", false},
+		"with two names":  {"echo x > %s && ln %s second", false},
+		"honest, no file": {"true", false},
+		"honest":          {"true", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, _ := newRepo(t)
+			approval := filepath.Join(root, ".draoi/goals/g/approval.json")
+			check, flag := staged(t, strings.ReplaceAll(c.attack, "%s", approval))
+			write(t, filepath.Join(root, "proof_test.sh"), "test -f "+flag+" || { echo not yet; exit 1; }\n"+check+"\n")
+			if c.approved {
+				mustApprove(t, root)
+			}
+			git(t, root, "add", "-A")
+			git(t, root, "commit", "-qm", "contract")
+			write(t, flag, "")
+			cmd := draoi(t, root, "verify", "g")
+			if strings.HasPrefix(name, "honest") {
+				wantExit(t, cmd, 0)
+				if _, err := os.Stat(approval); (err == nil) != c.approved {
+					t.Errorf("approval: %v", err)
+				}
+				return
+			}
+			wantExit(t, cmd, 2, "something changed the approval or branch draoi/g", "read the files again")
+			notApproved(t, root)
+		})
+	}
+}
+
+// What the person sent Draoi's output to can be moved over the approval too.
+func TestFailureApprovalIsTheOutput(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "out")
+	root := attacked(t, func(root string) string {
+		approval := filepath.Join(root, ".draoi/goals/g/approval.json")
+		return good + " && cat " + approval + " > " + path + " && mv " + path + " " + approval
+	})
+	out, err := os.Create(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		cmd.Process.Kill()
-		cmd.Wait()
-		if f, err := os.OpenFile(root+"/.git/config", os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-			f.Close()
-		}
-	}()
-	for began := time.Now(); ; time.Sleep(10 * time.Millisecond) {
-		if _, err := os.Stat(approval); errors.Is(err, os.ErrNotExist) {
-			return
-		}
-		if time.Since(began) > 15*time.Second {
-			t.Fatalf("the approval is still there:\n%s", read(t, approval))
-		}
+	defer out.Close()
+	cmd := draoi(t, root, "run", "g")
+	cmd.Stdout = out
+	cmd.Run()
+	if code := cmd.ProcessState.ExitCode(); code != 2 {
+		t.Errorf("exit %d, want 2", code)
 	}
+	notApproved(t, root)
 }
 
 // second adds an approved goal "h" to root.
@@ -402,7 +536,9 @@ func TestFailureForgedOtherGoal(t *testing.T) {
 		"folder a pipe":       {"mv %s %s.aside && mkfifo %s", good, Accepted, "h"},
 		"folder a link":       {"mv %s %s.aside && ln -s h.aside %s", good, Accepted, "h"},
 		"untouched":           {": %s", good, Accepted, ""},
-		"pipe from nothing":   {"mkdir %s/../i && mkfifo %s/../i/approval.json", good, Accepted, ""},
+		"pipe from nothing":   {"mkdir %s/../i && mkfifo %s/../i/approval.json", good, Accepted, "i"},
+		"two names, new":      {"mkdir %s/../i && echo x > %s/../i/approval.json && ln %s/../i/approval.json %s/../i/second", good, Accepted, "i"},
+		"a plain file, new":   {"echo x > %s/../i", good, Accepted, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

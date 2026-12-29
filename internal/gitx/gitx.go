@@ -117,6 +117,9 @@ func wait(cmd *exec.Cmd, limit time.Duration) error {
 	for {
 		select {
 		case err := <-done:
+			if errors.Is(err, exec.ErrWaitDelay) {
+				return nil // git exited 0, and a helper of a filter still has its output
+			}
 			return err
 		case s := <-got:
 			syscall.Kill(-cmd.Process.Pid, s.(syscall.Signal))
@@ -126,6 +129,17 @@ func wait(cmd *exec.Cmd, limit time.Duration) error {
 			return fmt.Errorf("did not finish within %s", limit)
 		}
 	}
+}
+
+// Interrupted reports whether err is of a git that ended by a signal of the kind
+// that is passed on to it.
+func Interrupted(err error) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return false
+	}
+	ws := exit.Sys().(syscall.WaitStatus)
+	return ws.Signaled() && slices.Contains([]syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP}, ws.Signal())
 }
 
 func (r Repo) git(args ...string) (string, error) { return run(r.Root, nil, args...) }

@@ -1386,3 +1386,12 @@ func TestRun_OutputHeldByAnotherProcess(t *testing.T) {
 		t.Errorf("after %s: %v", time.Since(began), err)
 	}
 }
+
+// A helper that a filter leaves behind does not make a call that worked fail.
+func TestRun_HelperLeftBehind(t *testing.T) {
+	r := newRepo(t)
+	out, err := r.git("-c", "alias.helper=!sleep 3 >/dev/null & echo done", "helper")
+	if err != nil || out != "done" {
+		t.Errorf("%q, %v", out, err)
+	}
+}

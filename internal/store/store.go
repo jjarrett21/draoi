@@ -208,9 +208,31 @@ func (s *Store) SaveApproval(a Approval) error {
 // maxApproval is far more than an approval needs.
 const maxApproval = 64 << 10
 
-// ApprovalBytes returns the saved approval as it is on disk. It never follows a
+// Seen is the approval file at one moment. The zero value is no file.
+type Seen struct {
+	there bool
+	data  string
+	Err   error // it cannot be read, or is refused
+}
+
+// Same reports whether a and b are both no file, or both hold the same bytes.
+// One that cannot be read is not the same as anything.
+func (a Seen) Same(b Seen) bool {
+	return a.Err == nil && b.Err == nil && a.there == b.there && a.data == b.data
+}
+
+// SeeApproval never waits.
+func (s *Store) SeeApproval() Seen {
+	b, err := s.approvalBytes()
+	if errors.Is(err, fs.ErrNotExist) {
+		return Seen{}
+	}
+	return Seen{there: err == nil, data: string(b), Err: err}
+}
+
+// approvalBytes returns the saved approval as it is on disk. It never follows a
 // link there, never waits on a pipe, and refuses a file too large to be one.
-func (s *Store) ApprovalBytes() ([]byte, error) {
+func (s *Store) approvalBytes() ([]byte, error) {
 	f, err := safefile.Open(s.approvalFile(), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
@@ -223,7 +245,13 @@ func (s *Store) ApprovalBytes() ([]byte, error) {
 	if info.Size() > maxApproval {
 		return nil, fmt.Errorf("%s is too large", f.Name())
 	}
-	// Under a second name it could be a log that Draoi has yet to write to.
+	// Draoi has yet to write to what the person sent its output to.
+	for _, out := range []*os.File{os.Stdout, os.Stderr} {
+		if o, err := out.Stat(); err == nil && os.SameFile(info, o) {
+			return nil, fmt.Errorf("%s is Draoi's own output", f.Name())
+		}
+	}
+	// A second name can be one that Draoi removes, which leaves this one.
 	if info.Sys().(*syscall.Stat_t).Nlink != 1 {
 		return nil, fmt.Errorf("%s has another hard link", f.Name())
 	}

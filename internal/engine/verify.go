@@ -10,11 +10,13 @@ import (
 	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gate"
 	"github.com/jjarrett21/draoi/internal/gitx"
+	"github.com/jjarrett21/draoi/internal/store"
 )
 
 // Verify runs the task check and the goal check on HEAD and reports whether both
-// passed. It needs no agent, approval or lock, and saves nothing.
-func Verify(ctx context.Context, root, goalID string, out io.Writer) (bool, error) {
+// passed. It needs no agent, approval or lock, and saves nothing. An approval that
+// changes meanwhile is removed: the checks can run an agent's code.
+func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed bool, err error) {
 	repo, err := gitx.Find(root)
 	if err != nil {
 		return false, err
@@ -49,15 +51,22 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (bool, erro
 		fmt.Fprintf(out, "  %s check: %s\n", c.kind, name(c.command))
 	}
 
-	passed := true
+	ctx, seal := newGuard(ctx, store.Open(repo.Root, goalID), goalID)
+	defer seal.cancel()
+	defer func() {
+		if err = seal.leave(err); err != nil {
+			passed = false
+		}
+	}()
+	passed = true
 	for _, c := range checks {
 		log, err := os.CreateTemp("", "draoi-verify-*")
 		if err != nil {
 			return false, err
 		}
 		defer os.Remove(log.Name())
-		defer log.Close()
-		ev, err := gate.Check(ctx, repo, g, cfg, gate.CheckSpec{Kind: c.kind, Command: c.command, Commit: head, Timeout: g.CheckTimeout, Log: log})
+		defer func() { log.Close() }() // it can be replaced
+		ev, err := gate.Check(ctx, repo, g, cfg, gate.CheckSpec{Kind: c.kind, Command: c.command, Commit: head, Timeout: g.CheckTimeout, Log: &log, OnEnd: seal.look})
 		if err != nil {
 			return false, err
 		}

@@ -182,8 +182,8 @@ func (r *run) judge(ctx context.Context, n int, commit string, keep bool) (strin
 	if err != nil {
 		return "", err
 	}
-	defer log.Close()
-	ev, checkErr := r.check(ctx, "task", r.task.Check, commit, log)
+	defer func() { log.Close() }() // it can be replaced
+	ev, checkErr := r.check(ctx, "task", r.task.Check, commit, &log)
 	if err := errors.Join(r.unchanged(), r.stayed()); err != nil {
 		return "", errors.Join(err, checkErr)
 	}

@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -58,7 +57,7 @@ type run struct {
 	dogma []byte
 
 	approval store.Approval
-	saved    []byte           // the approval file as this run loaded it
+	saved    store.Seen       // the approval file as this run loaded it
 	atStart  map[string]other // the other goals, before anything ran
 	warnings []string
 	ran      bool   // setup, an agent or a check may have run
@@ -150,8 +149,12 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 	}
 	// Last, so that every way out of the run goes through it.
 	if r.ran {
-		if !errors.Is(err, ErrVoided) && !r.intact() {
-			outcome, err = "", r.void(err)
+		if !errors.Is(err, ErrVoided) {
+			if ok, stopped := r.intact(); !ok {
+				outcome, err = "", r.void(err)
+			} else if stopped != nil {
+				outcome, err = "", errors.Join(err, stopped)
+			}
 		}
 		r.warnOthers(ctx) // after the approval is safe: looking at other goals can be slow
 	}
@@ -159,19 +162,14 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 }
 
 // intact reports whether the goal branch is where this run left it and the
-// approval file is what it loaded. What cannot be read is not intact.
-func (r *run) intact() bool {
-	if at, err := r.repo.Resolve(r.ref); err != nil || at != r.tip {
-		return false
+// approval file is what it loaded. What cannot be read is not intact, except that
+// stopped is set if only an interrupt kept git from reading the branch.
+func (r *run) intact() (ok bool, stopped error) {
+	at, err := r.repo.Resolve(r.ref)
+	if gitx.Interrupted(err) {
+		stopped = err
 	}
-	return r.sameApproval()
-}
-
-// sameApproval reports whether the approval file is what this run loaded. It
-// never waits.
-func (r *run) sameApproval() bool {
-	now, err := r.s.ApprovalBytes()
-	return err == nil && bytes.Equal(now, r.saved)
+	return (stopped != nil || err == nil && at == r.tip) && r.s.SeeApproval().Same(r.saved), stopped
 }
 
 // void removes the approval, which can no longer be trusted, and returns cause
@@ -212,8 +210,8 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	if r.approval, err = r.s.LoadApproval(); err != nil {
 		return "", err
 	}
-	if r.saved, err = r.s.ApprovalBytes(); err != nil {
-		return "", err
+	if r.saved = r.s.SeeApproval(); r.saved.Err != nil {
+		return "", r.saved.Err
 	}
 	g, cfg, dogma, err := r.verified()
 	if err != nil {
@@ -356,11 +354,11 @@ func (r *run) baseline(ctx context.Context) error {
 		return err
 	}
 	defer os.Remove(log.Name())
-	defer log.Close()
+	defer func() { log.Close() }() // it can be replaced
 	// Recorded, so that a kill here is not taken for an interrupted attempt. The
 	// next save after the check, whoever makes it, clears it.
 	r.st.Baseline = true
-	ev, checkErr := r.check(ctx, "baseline", r.task.Check, r.tip, log)
+	ev, checkErr := r.check(ctx, "baseline", r.task.Check, r.tip, &log)
 	r.st.Baseline = false
 	output, err := io.ReadAll(io.NewSectionReader(log, 0, math.MaxInt64))
 	if err == nil {
@@ -549,8 +547,8 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if err != nil {
 		return "", err
 	}
-	defer cl.Close()
-	ev, checkErr := r.check(ctx, "task", r.task.Check, commit, cl)
+	defer func() { cl.Close() }() // it can be replaced
+	ev, checkErr := r.check(ctx, "task", r.task.Check, commit, &cl)
 	// The check runs the agent's code.
 	if err := r.unchanged(); err != nil {
 		return "", errors.Join(err, checkErr)
@@ -612,8 +610,8 @@ func (r *run) recheck(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer log.Close()
-	ev, checkErr := r.check(ctx, "task", r.task.Check, r.tip, log)
+	defer func() { log.Close() }() // it can be replaced
+	ev, checkErr := r.check(ctx, "task", r.task.Check, r.tip, &log)
 	if err := errors.Join(r.unchanged(), checkErr); err != nil {
 		// Running again only helps with a problem outside the branch.
 		if errors.Is(err, gate.ErrCheckout) && !errors.Is(err, gate.ErrEnvironment) {
@@ -639,8 +637,8 @@ func (r *run) finish(ctx context.Context) (Outcome, error) {
 	if err != nil {
 		return "", err
 	}
-	defer log.Close()
-	ev, checkErr := r.check(ctx, "goal", r.g.Check, r.tip, log)
+	defer func() { log.Close() }() // it can be replaced
+	ev, checkErr := r.check(ctx, "goal", r.g.Check, r.tip, &log)
 	// The goal check can have changed the settings before anything is believed.
 	changed := r.unchanged()
 	// The task stays done, however the goal check went.
@@ -744,7 +742,7 @@ func (r *run) watch(ctx context.Context, status store.Status) (_ context.Context
 		}
 	}
 	onEnd = func() {
-		if !r.sameApproval() {
+		if !r.s.SeeApproval().Same(r.saved) {
 			failed = r.void(failed)
 			cancel()
 		}
@@ -783,7 +781,7 @@ func (r *run) setup(ctx context.Context, dir string, log *os.File) error {
 // check runs gate.Check, recording its processes. Finished work stays accepted
 // while it runs, so that a kill cannot leave it stuck. A failure to save them is the
 // error, whatever the check did.
-func (r *run) check(ctx context.Context, kind, command, commit string, log *os.File) (store.Evidence, error) {
+func (r *run) check(ctx context.Context, kind, command, commit string, log **os.File) (store.Evidence, error) {
 	status := store.Verifying
 	if r.st.Status == store.Accepted {
 		status = store.Accepted

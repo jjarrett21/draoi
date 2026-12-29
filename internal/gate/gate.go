@@ -184,7 +184,7 @@ func names(files []string) string {
 type CheckSpec struct {
 	Kind, Command, Commit string
 	Timeout               time.Duration // for setup and for the command, separately
-	Log                   *os.File      // the command's output; setup's only if setup fails
+	Log                   **os.File     // the command's output; a new file at its path, with setup's, if setup fails
 	OnStart               func(pid int)
 	OnEnd                 func() // for setup and for the command; see proc.Cmd
 }
@@ -254,7 +254,11 @@ func Check(ctx context.Context, r gitx.Repo, g contract.Goal, cfg contract.Confi
 	cmdCtx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()
 	ev = store.Evidence{Command: s.Command, Commit: commit, ContractHash: hash, Kind: s.Kind, Start: time.Now().UTC()}
-	ev.ExitCode, err = proc.Run(cmdCtx, proc.Cmd{Dir: dir, Argv: proc.Shell(s.Command), Env: proc.Env(cfg.Env), Out: s.Log, OnStart: s.OnStart, OnEnd: s.OnEnd})
+	var log *os.File
+	if s.Log != nil {
+		log = *s.Log
+	}
+	ev.ExitCode, err = proc.Run(cmdCtx, proc.Cmd{Dir: dir, Argv: proc.Shell(s.Command), Env: proc.Env(cfg.Env), Out: log, OnStart: s.OnStart, OnEnd: s.OnEnd})
 	ev.End = time.Now().UTC()
 	switch {
 	case ctx.Err() != nil:
@@ -297,13 +301,38 @@ func checkSetup(ctx context.Context, r gitx.Repo, cfg contract.Config, dir strin
 	if err != nil && s.Log != nil {
 		_, cerr := out.Seek(0, io.SeekStart)
 		if cerr == nil {
-			_, cerr = io.Copy(s.Log, out)
+			cerr = replaceLog(s.Log, out)
 		}
 		if cerr != nil {
 			err = errors.Join(err, fmt.Errorf("copy the setup output: %w", cerr))
 		}
 	}
 	return err
+}
+
+// replaceLog puts a new file that holds src at the path of log. The old one is not
+// written to: setup could have moved it to where the approval is.
+func replaceLog(log **os.File, src io.Reader) error {
+	path := (*log).Name()
+	f, err := os.CreateTemp(filepath.Dir(path), ".draoi-tmp-*") // ignored by git
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(f, src)
+	if err == nil {
+		err = f.Chmod(0o644)
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return err
+	}
+	(*log).Close()
+	*log = f
+	return nil
 }
 
 // Baseline reports whether the check behaved as the task expects before any work.
