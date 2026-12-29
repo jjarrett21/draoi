@@ -96,9 +96,10 @@ type run struct {
 	confNote string            // that the personal config changed, or ""
 	note     string            // what an earlier run left that the report should mention
 
-	checks []checked
-	tries  []tried
-	why    string // what blocked the goal, or which limit was reached
+	checks    []checked
+	tries     []tried
+	artifacts []artifact
+	why       string // what blocked the goal, or which limit was reached
 }
 
 // Run loops the build agent, and then the takeover agent, on the approved task of
@@ -683,7 +684,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	// Once one of its own attempts has failed, that is the last failure. One whose failure
 	// was waived still leaves the work that the next starts from.
 	fresh := r.st.Takeover && r.st.Counted == 0 && r.st.LastCounted == 0
-	text := work{dogma: r.dogma, task: r.task, failure: r.st.LastFailure, findings: r.findings(fresh), takeover: fresh}.prompt()
+	text := work{dogma: r.dogma, task: r.task, requirements: covered(r.g, r.task), failure: r.st.LastFailure, findings: r.findings(fresh), takeover: fresh}.prompt()
 	if err := replace(filepath.Join(files, "prompt.md"), text); err != nil {
 		return "", err
 	}
@@ -1193,9 +1194,13 @@ func (r *run) check(ctx context.Context, kind, command, commit string, log **os.
 		status = store.Accepted
 	}
 	watched, onStart, onEnd, done := r.watch(ctx, status)
-	ev, err := gate.Check(watched, r.repo, r.g, r.cfg, gate.CheckSpec{
+	spec := gate.CheckSpec{
 		Kind: kind, Command: command, Commit: commit, Timeout: checkLimit(r.g), Log: log, OnStart: onStart, OnEnd: onEnd,
-	})
+	}
+	if kind == "task" {
+		spec.After = r.keepArtifacts
+	}
+	ev, err := gate.Check(watched, r.repo, r.g, r.cfg, spec)
 	if serr := done(err); serr != nil {
 		return store.Evidence{}, serr
 	}

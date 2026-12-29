@@ -90,6 +90,12 @@ func (r *run) report(outcome Outcome, failed error) error {
 		fmt.Fprintf(&b, "\n## Your personal config\n%s", r.confNote)
 	}
 
+	commit := ""
+	if outcome == Accepted {
+		commit = r.tip
+	}
+	r.reportRequirements(&b, commit)
+
 	b.WriteString("\n## Checks\n")
 	for _, c := range r.checks {
 		result := "failed"
@@ -112,6 +118,8 @@ func (r *run) report(outcome Outcome, failed error) error {
 	if len(r.checks) == 0 {
 		b.WriteString("None were run.\n")
 	}
+
+	r.reportArtifacts(&b)
 
 	fmt.Fprintf(&b, "\n## Attempts\nLast attempt number: %d. Failed since %s: %d.\n", r.st.LastNumber(), since(r.st), r.st.Counted)
 	if r.note != "" {

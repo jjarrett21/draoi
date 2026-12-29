@@ -910,7 +910,7 @@ func TestApprove_CompletesAnOldGitignore(t *testing.T) {
 	mustApprove(t, root)
 	want := old
 	for _, name := range []string{"review.json", "attempts/*/review.md", "attempts/*/review.log",
-		"attempts/*/goal.log", "attempts/*/finding-*.log"} {
+		"attempts/*/goal.log", "attempts/*/finding-*.log", "attempts/*/artifacts"} {
 		want += "/goals/*/tasks/*/" + name + "\n"
 	}
 	if got := git(t, root, "show", branch+":.draoi/.gitignore"); got != strings.TrimSpace(want) {
@@ -1278,5 +1278,29 @@ func TestApprove_PersonalNotCommitted(t *testing.T) {
 	second, err := opened(root).LoadApproval()
 	if err != nil || first.Hash != second.Hash || first.Setup == second.Setup {
 		t.Errorf("approvals %+v and %+v, %v", first, second, err)
+	}
+}
+
+func TestApprove_ShowsRisky(t *testing.T) {
+	t.Parallel()
+	const marked, warned = "\nRISKY: task t owns risky paths: src/auth/, src/pay.go\n", "WARNING: review is off"
+	for name, c := range map[string]struct {
+		risky, goal   string
+		marked, warns bool
+	}{
+		"review off": {`"src/auth/","src/pay.go","docs/"`, "review: off\n", true, true},
+		"review on":  {`"src/auth/","src/pay.go","docs/"`, "", true, false},
+		"not risky":  {`"docs/"`, "review: off\n", false, false},
+	} {
+		root, _ := newRepo(t)
+		write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":["true"],"risky":[`+c.risky+`]}`)
+		write(t, filepath.Join(root, goalPath), "---\ncheck: true\n"+c.goal+"---\nThe goal.\n")
+		out, err := approve(root, "n\n")
+		if !errors.Is(err, ErrDeclined) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Contains(out, marked) != c.marked || strings.Contains(out, warned) != c.warns {
+			t.Errorf("%s:\n%s", name, out)
+		}
 	}
 }

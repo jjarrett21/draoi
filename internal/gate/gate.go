@@ -187,6 +187,9 @@ type CheckSpec struct {
 	Log                   **os.File     // the command's output; a new file at its path, with setup's, if setup fails
 	OnStart               func(pid int)
 	OnEnd                 func() // for setup and for the command; see proc.Cmd
+	// Called with the worktree once the command has ended, unless ctx stopped it or it
+	// left processes behind.
+	After func(dir string)
 }
 
 // Check runs s.Command on a fresh worktree of s.Commit. A failing command is
@@ -272,6 +275,9 @@ func Check(ctx context.Context, r gitx.Repo, g contract.Goal, cfg contract.Confi
 		ev.TimedOut = true
 	case err != nil:
 		return broken("check "+s.Command, err)
+	}
+	if s.After != nil {
+		s.After(dir)
 	}
 	return ev, nil
 }

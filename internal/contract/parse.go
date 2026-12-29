@@ -22,7 +22,12 @@ import (
 type Task struct {
 	ID, Check, ExpectFailure, Baseline, NoProofReason, Body string
 	Proof, Owns, Reads, DependsOn                           []string
+	Covers                                                  []string // ids of the goal's requirements
+	Artifacts                                               []string // files the check leaves for the person to look at
 }
+
+// Requirement is one thing that must be true when the goal is done.
+type Requirement struct{ ID, Text string }
 
 type Goal struct {
 	ID, Check, Body string
@@ -33,6 +38,7 @@ type Goal struct {
 	GoalTimeout     time.Duration
 	BudgetUSD       float64
 	ReviewOff       bool
+	Requirements    []Requirement
 	Tasks           []Task
 }
 
@@ -40,9 +46,11 @@ type Config struct {
 	Agent        string   `json:"agent"`
 	Model        string   `json:"model,omitempty"`
 	Setup        string   `json:"setup"`
+	Check        string   `json:"check,omitempty"` // of a goal that has none
 	AllowedTools []string `json:"allowed_tools"`
 	Env          []string `json:"env"`
 	Protected    []string `json:"protected"`
+	Risky        []string `json:"risky"`
 	FakeScript   []string `json:"fake_script"`
 
 	// Named agents, and which has each role: see parseAgents.
@@ -70,7 +78,7 @@ func Load(root, goalID string) (Goal, Config, error) {
 	var errs []error
 	cfg, err := loadConfig(root)
 	errs = append(errs, err)
-	g, err := loadGoal(root, goalID)
+	g, err := loadGoal(root, goalID, cfg.Check)
 	errs = append(errs, err)
 
 	dir := path.Join(".draoi/goals", goalID, "tasks")
@@ -97,7 +105,7 @@ func Load(root, goalID string) (Goal, Config, error) {
 	case len(g.Tasks) > 1:
 		errs = append(errs, fmt.Errorf("%s: %d tasks: multi-task goals are not supported yet", dir, len(g.Tasks)))
 	}
-	errs = append(errs, validateProof(root, g), validateOnDisk(root, cfg, g))
+	errs = append(errs, validateCovers(g), validateRisky(cfg, g), validateProof(root, g), validateOnDisk(root, cfg, g))
 
 	if err := errors.Join(errs...); err != nil {
 		return Goal{}, Config{}, err
@@ -119,7 +127,7 @@ func loadConfig(root string) (Config, error) {
 	var errs []error
 	for _, k := range sortedKeys(raw) {
 		switch k {
-		case "agent", "agents", "roles", "model", "setup", "allowed_tools", "env", "protected", "fake_script":
+		case "agent", "agents", "roles", "model", "setup", "check", "allowed_tools", "env", "protected", "risky", "fake_script":
 		default:
 			errs = append(errs, fmt.Errorf("unknown key %q", k))
 		}
@@ -129,6 +137,9 @@ func loadConfig(root string) (Config, error) {
 	} else {
 		if _, ok := raw["model"]; ok {
 			errs = append(errs, validateArgument(`"model"`, c.Model)...)
+		}
+		if _, ok := raw["check"]; ok && strings.TrimSpace(c.Check) == "" {
+			errs = append(errs, errors.New(`"check" must not be empty`))
 		}
 		if _, ok := raw["agent"]; !ok {
 			for _, key := range []string{"model", "allowed_tools", "fake_script"} {
@@ -149,7 +160,8 @@ func loadConfig(root string) (Config, error) {
 	return c, inFile(configFile, errs)
 }
 
-func loadGoal(root, id string) (Goal, error) {
+// loadGoal gives a goal without a check of its own defaultCheck.
+func loadGoal(root, id, defaultCheck string) (Goal, error) {
 	g := Goal{ID: id, Attempts: 3, AttemptTimeout: 30 * time.Minute, CheckTimeout: 10 * time.Minute, GoalTimeout: 180 * time.Minute}
 	file := goalFile(id)
 	f, err := readFrontmatter(root, file)
@@ -157,7 +169,14 @@ func loadGoal(root, id string) (Goal, error) {
 		return g, err
 	}
 	g.Body = f.body
-	g.Check = f.scalar("check")
+	g.Check = defaultCheck
+	if f.has("check") {
+		g.Check = f.scalar("check")
+	}
+	for _, item := range f.list("requirements") {
+		id, text, _ := strings.Cut(item, ":")
+		g.Requirements = append(g.Requirements, Requirement{strings.TrimSpace(id), strings.TrimSpace(text)})
+	}
 	g.Proof = f.list("proof")
 	if v, ok := f.number("attempts"); ok {
 		g.Attempts = v
@@ -212,6 +231,8 @@ func loadTask(root, goal, id string) (Task, error) {
 	t.Owns = f.list("owns")
 	t.Reads = f.list("reads")
 	t.DependsOn = f.list("depends_on")
+	t.Covers = f.list("covers")
+	t.Artifacts = f.list("artifacts")
 	return t, inFile(file, append(f.finish(), validateTask(t)...))
 }
 

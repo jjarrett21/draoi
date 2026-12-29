@@ -22,17 +22,19 @@ const (
 // work is one attempt at a task, as its worker is told of it. dogma and task come
 // from the verified copy of the contract.
 type work struct {
-	dogma    []byte
-	task     contract.Task
-	failure  string // the last failed attempt, or ""
-	findings []store.Finding
-	takeover bool
+	dogma        []byte
+	task         contract.Task
+	requirements []string // those the task covers
+	failure      string   // the last failed attempt, or ""
+	findings     []store.Finding
+	takeover     bool
 }
 
 func (w work) prompt() string {
 	var b strings.Builder
 	writeDogma(&b, w.dogma)
 	fmt.Fprintf(&b, "%s\n", w.task.Body)
+	writeList(&b, "Requirements this task covers", w.requirements)
 	writeList(&b, "Paths you own: change nothing else", w.task.Owns)
 	writeList(&b, "Proof files (read-only)", w.task.Proof)
 	writeList(&b, "Read these", w.task.Reads)
@@ -85,6 +87,7 @@ Another agent made a change. Find what is wrong with it; do not fix it. Your onl
 `)
 	fmt.Fprintf(&b, "\n## The goal\n%s\n", g.Body)
 	fmt.Fprintf(&b, "\n## The task\n%s\n", t.Body)
+	writeList(&b, "Requirements the task covers", covered(g, t))
 	writeList(&b, "Paths the change may touch", t.Owns)
 	writeList(&b, "Proof files, which it may not touch", t.Proof)
 	fmt.Fprintf(&b, "\n## The check\n%s", block([]byte(t.Check)))
@@ -154,12 +157,12 @@ func writeDogma(b *strings.Builder, dogma []byte) {
 	}
 }
 
-func writeList(b *strings.Builder, heading string, paths []string) {
-	if len(paths) == 0 {
+func writeList(b *strings.Builder, heading string, items []string) {
+	if len(items) == 0 {
 		return
 	}
 	fmt.Fprintf(b, "\n## %s\n", heading)
-	for _, p := range paths {
+	for _, p := range items {
 		fmt.Fprintf(b, "- %s\n", name(p))
 	}
 }

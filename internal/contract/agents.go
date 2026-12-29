@@ -181,8 +181,8 @@ func (p Personal) Again() (Personal, error) {
 
 // shapes says what the value of a key has to be.
 var shapes = map[string]string{
-	"agent": "a name", "model": "a name", "use": kindNames, "setup": "a command",
-	"command": `a list such as ["tool", "--flag"]`, "env": "a list of names", "protected": "a list of paths",
+	"agent": "a name", "model": "a name", "use": kindNames, "setup": "a command", "check": "a command",
+	"command": `a list such as ["tool", "--flag"]`, "env": "a list of names", "protected": "a list of paths", "risky": "a list of paths",
 	"allowed_tools": "a list of permission rules", "fake_script": "a list of shell commands",
 	"agents": `an object such as {"mine": {"use": "claude"}}`, "roles": `an object such as {"build": "claude"}`,
 }

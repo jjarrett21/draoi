@@ -468,3 +468,142 @@ func TestLoad_DemoProject(t *testing.T) {
 		t.Errorf("goal %+v, config %+v, %v", g, c, err)
 	}
 }
+
+func TestLoad_Requirements(t *testing.T) {
+	const covers, two = "covers:\n  - R1\n  - R2\n", "requirements:\n  - R1: The session survives a refresh: always\n  - R2: Sign out works\n"
+	for name, tc := range map[string]struct{ requirements, covers, want string }{
+		"valid":              {two, covers, ""},
+		"none at all":        {"", "", ""},
+		"uncovered":          {two, "covers:\n  - R1\n", `no task covers requirement "R2"`},
+		"nothing covered":    {two, "", `no task covers requirement "R1"`},
+		"unknown id":         {two, covers + "  - R3\n", `"R3"`},
+		"duplicate":          {two + "  - R1: Again\n", covers, "more than once"},
+		"zero":               {two + "  - R0: No\n", covers, `"R0: No"`},
+		"leading zero":       {two + "  - R01: No\n", covers, `"R01: No"`},
+		"other letter":       {two + "  - X1: No\n", covers, `"X1: No"`},
+		"no text":            {two + "  - R3:\n", covers + "  - R3\n", `"R3: "`},
+		"no colon":           {two + "  - R3 no\n", covers, `"R3 no"`},
+		"covers without any": {"", covers, `GOAL.md has no "requirements"`},
+	} {
+		root := repo(t)
+		write(t, root, goalPath, strings.Replace(goodGoal, "---\n", "---\n"+tc.requirements, 1))
+		write(t, root, taskPath, strings.Replace(goodTask, "---\n", "---\n"+tc.covers, 1))
+		g, _, err := Load(root, "g")
+		if tc.want != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s: error = %v, want it to contain %q", name, err, tc.want)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		var want []Requirement
+		var ids []string
+		if tc.requirements != "" {
+			want = []Requirement{{"R1", "The session survives a refresh: always"}, {"R2", "Sign out works"}}
+			ids = []string{"R1", "R2"}
+		}
+		if !reflect.DeepEqual(g.Requirements, want) || !reflect.DeepEqual(g.Tasks[0].Covers, ids) {
+			t.Errorf("%s: requirements %+v, covers %v", name, g.Requirements, g.Tasks[0].Covers)
+		}
+	}
+}
+
+func TestLoad_DefaultCheck(t *testing.T) {
+	const without = "---\n---\nShip login.\n"
+	for name, tc := range map[string]struct{ config, goal, want, err string }{
+		"goal wins":       {`{"agent":"claude","check":"make all"}`, goodGoal, "go test ./...", ""},
+		"config fills in": {`{"agent":"claude","check":"make all"}`, without, "make all", ""},
+		"neither":         {goodConfig, without, "", `missing "check"`},
+		"empty in goal":   {`{"agent":"claude","check":"make all"}`, "---\ncheck:\n---\n", "", `missing "check"`},
+		"blank in config": {`{"agent":"claude","check":" "}`, goodGoal, "", `"check" must not be empty`},
+		"wrong type":      {`{"agent":"claude","check":1}`, goodGoal, "", `"check" must be a command`},
+	} {
+		root := repo(t)
+		write(t, root, configPath, tc.config)
+		write(t, root, goalPath, tc.goal)
+		g, _, err := Load(root, "g")
+		if tc.err != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.err) {
+				t.Errorf("%s: error = %v, want it to contain %q", name, err, tc.err)
+			}
+		} else if err != nil || g.Check != tc.want {
+			t.Errorf("%s: check %q, %v; want %q", name, g.Check, err, tc.want)
+		}
+	}
+}
+
+func TestIsRisky(t *testing.T) {
+	for _, tc := range []struct {
+		risky, owned string
+		want         bool
+	}{
+		{"src/auth/", "src/", true},
+		{"src/", "src/auth/", true},
+		{"src/", "src/auth/login.go", true},
+		{"src/auth/login.go", "src/", true},
+		{"src/pay.go", "src/pay.go", true},
+		{"src/pay.go", "src/pay.gox", false},
+		{"src/auth/", "src/auth2/", false},
+		{"src/auth/", "src/auth.go", false},
+	} {
+		c, task := Config{Risky: []string{"other/", tc.risky}}, Task{Owns: []string{"docs/", tc.owned}}
+		if got := c.IsRisky(task); got != tc.want {
+			t.Errorf("risky %q, owned %q: %v", tc.risky, tc.owned, got)
+		}
+	}
+	if (Config{}).IsRisky(Task{Owns: []string{"src/"}}) {
+		t.Error("risky without any risky path")
+	}
+}
+
+func TestLoad_RiskyNeedsProof(t *testing.T) {
+	const listed = "proof:\n  - login/login_test.go\n"
+	for name, tc := range map[string]struct{ risky, proof, want string }{
+		"proof":             {"login/", listed, ""},
+		"reason":            {"login/", "no_proof_reason: docs only\n", `"no_proof_reason" is not enough`},
+		"proof and reason":  {"login/", listed + "no_proof_reason: docs only\n", `"no_proof_reason" is not enough`},
+		"reason, not risky": {"pay/", "no_proof_reason: docs only\n", ""},
+		"glob":              {"*.go", listed, "globs are not supported"},
+		"folder without /":  {"login", listed, "end with /"},
+	} {
+		root := repo(t)
+		write(t, root, configPath, `{"agent":"claude","risky":["`+tc.risky+`"]}`)
+		write(t, root, taskPath, strings.Replace(goodTask, listed, tc.proof, 1))
+		if _, _, err := Load(root, "g"); tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: error = %v, want %q", name, err, tc.want)
+		}
+	}
+}
+
+func TestLoad_Artifacts(t *testing.T) {
+	for name, tc := range map[string]struct{ artifacts, want string }{
+		"files":     {"  - shots/a.png\n  - b.png\n", ""},
+		"20 files":  {strings.Repeat("  - b.png\n", 20), ""},
+		"21 files":  {strings.Repeat("  - b.png\n", 21), "at most 20"},
+		"folder":    {"  - shots/\n", "must be a file"},
+		"outside":   {"  - ../a.png\n", "inside the repo"},
+		"with glob": {"  - shots/*.png\n", "globs are not supported"},
+	} {
+		root := repo(t)
+		write(t, root, taskPath, strings.Replace(goodTask, "---\n", "---\nartifacts:\n"+tc.artifacts, 1))
+		g, _, err := Load(root, "g")
+		if tc.want != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s: error = %v, want %q", name, err, tc.want)
+			}
+		} else if err != nil || len(g.Tasks[0].Artifacts) != strings.Count(tc.artifacts, "\n") {
+			t.Errorf("%s: %+v, %v", name, g.Tasks, err)
+		}
+	}
+}
+
+func TestPersonal_RefusesRiskyAndCheck(t *testing.T) {
+	for key, value := range map[string]string{"risky": `["src/"]`, "check": `"make"`} {
+		if _, err := personalOf(t, `{"agent":"claude","`+key+`":`+value+`}`); err == nil || !strings.Contains(err.Error(), `"`+key+`" cannot be set here`) {
+			t.Errorf("%s: %v", key, err)
+		}
+	}
+}

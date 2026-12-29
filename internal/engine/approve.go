@@ -666,6 +666,13 @@ func show(out io.Writer, g contract.Goal, cfg contract.Config, setup contract.Se
 	fmt.Fprintf(out, "\nLimits: attempts %d, then %d more for the takeover, %s per attempt, %s per check, %s for the goal, budget %s\n",
 		g.Attempts, g.Attempts, g.AttemptTimeout, g.CheckTimeout, g.GoalTimeout, budget)
 
+	if risky := cfg.RiskyPaths(task); len(risky) > 0 {
+		fmt.Fprintf(out, "\nRISKY: task %s owns risky paths: %s\n", task.ID, names(risky))
+		if g.ReviewOff {
+			fmt.Fprintln(out, "WARNING: review is off in GOAL.md, so no second agent looks for what the checks miss in this risky work. Turn it on, or read every line of the change yourself before you merge it.")
+		}
+	}
+
 	dirty = slices.DeleteFunc(dirty, func(p string) bool {
 		return slices.Contains(removed, p) || slices.ContainsFunc(files, func(f file) bool { return f.path == p })
 	})

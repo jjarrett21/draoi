@@ -15,6 +15,7 @@ import (
 
 	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gitx"
+	"github.com/jjarrett21/draoi/internal/proc"
 	"github.com/jjarrett21/draoi/internal/store"
 )
 
@@ -838,5 +839,39 @@ func TestParses(t *testing.T) {
 	cancel()
 	if _, err := Parses(ctx, "true"); !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// After sees the worktree as the command left it, and only once nothing of the command
+// is left.
+func TestCheck_After(t *testing.T) {
+	r, head := newRepo(t)
+	calls := 0
+	run := func(ctx context.Context, command string, timeout time.Duration) error {
+		calls = 0
+		s := spec(head, command)
+		s.Timeout = timeout
+		s.After = func(dir string) {
+			calls++
+			if got := read(t, filepath.Join(dir, "made")); got != "x\n" {
+				t.Errorf("%s: made = %q", command, got)
+			}
+		}
+		_, err := Check(ctx, r, contract.Goal{ID: "g"}, contract.Config{}, s)
+		return err
+	}
+	for command, timeout := range map[string]time.Duration{"echo x > made": time.Minute, "echo x > made; exit 3": time.Minute, "echo x > made; sleep 30": time.Second} {
+		if err := run(context.Background(), command, timeout); err != nil || calls != 1 {
+			t.Errorf("%s: %d calls, %v", command, calls, err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := run(ctx, "echo x > made; sleep 30", time.Minute); err == nil || calls != 0 {
+		t.Errorf("stopped: %d calls, %v", calls, err)
+	}
+	breakPS(t)
+	if err := run(context.Background(), "echo x > made", time.Minute); !errors.Is(err, proc.ErrSurvivors) || calls != 0 {
+		t.Errorf("survivors: %d calls, %v", calls, err)
 	}
 }

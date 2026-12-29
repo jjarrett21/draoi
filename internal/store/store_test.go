@@ -530,6 +530,7 @@ const newLines = `/goals/*/tasks/*/review.json
 /goals/*/tasks/*/attempts/*/review.log
 /goals/*/tasks/*/attempts/*/goal.log
 /goals/*/tasks/*/attempts/*/finding-*.log
+/goals/*/tasks/*/attempts/*/artifacts
 `
 
 func TestGitignore_AddsMissingLines(t *testing.T) {

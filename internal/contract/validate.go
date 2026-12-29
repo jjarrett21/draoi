@@ -17,8 +17,9 @@ import (
 )
 
 var (
-	validName = regexp.MustCompile(`^[a-z0-9-]+$`).MatchString
-	validEnv  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`).MatchString
+	validName        = regexp.MustCompile(`^[a-z0-9-]+$`).MatchString
+	validRequirement = regexp.MustCompile(`^R[1-9][0-9]*$`).MatchString
+	validEnv         = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`).MatchString
 )
 
 // ValidName reports whether s may name a goal or task, and so be used in a path.
@@ -32,6 +33,20 @@ func Covers(patterns []string, path string) bool {
 		return p == path || strings.HasSuffix(p, "/") && (strings.HasPrefix(path, p) || p == path+"/")
 	})
 }
+
+// RiskyPaths returns the risky paths that t owns, all or in part.
+func (c Config) RiskyPaths(t Task) []string {
+	var owned []string
+	for _, p := range c.Risky {
+		if Covers(t.Owns, p) || slices.ContainsFunc(t.Owns, func(o string) bool { return Covers([]string{p}, o) }) {
+			owned = append(owned, p)
+		}
+	}
+	return owned
+}
+
+// IsRisky reports whether t owns a risky path.
+func (c Config) IsRisky(t Task) bool { return len(c.RiskyPaths(t)) > 0 }
 
 // ProofFiles returns the goal's and tasks' proof files, sorted and unique.
 func (g Goal) ProofFiles() []string {
@@ -50,7 +65,8 @@ func validateConfig(c Config) []error {
 	}
 	errs = append(errs, validateEnv(c.Env)...)
 	errs = append(errs, validateTools(c.AllowedTools)...)
-	return append(errs, validatePaths("protected", c.Protected)...)
+	errs = append(errs, validatePaths("protected", c.Protected)...)
+	return append(errs, validatePaths("risky", c.Risky)...)
 }
 
 func validateEnv(names []string) []error {
@@ -103,8 +119,20 @@ func validateGoal(g Goal) []error {
 	if !(g.BudgetUSD >= 0 && g.BudgetUSD <= math.MaxFloat64) {
 		errs = append(errs, errors.New(`"budget_usd" must be 0 or a positive number`))
 	}
+	seen := map[string]bool{}
+	for _, q := range g.Requirements {
+		if !validRequirement(q.ID) || q.Text == "" {
+			errs = append(errs, fmt.Errorf(`"requirements" item %q must look like "R1: what has to be true"`, q.ID+": "+q.Text))
+		} else if seen[q.ID] {
+			errs = append(errs, fmt.Errorf("requirement %q appears more than once", q.ID))
+		}
+		seen[q.ID] = true
+	}
 	return append(errs, validatePaths("proof", g.Proof)...)
 }
+
+// maxArtifacts is how many artifacts a task may list.
+const maxArtifacts = 20
 
 func validateTask(t Task) []error {
 	var errs []error
@@ -132,6 +160,15 @@ func validateTask(t Task) []error {
 	if len(t.DependsOn) > 0 {
 		errs = append(errs, errors.New(`"depends_on" is not supported yet`))
 	}
+	if len(t.Artifacts) > maxArtifacts {
+		errs = append(errs, fmt.Errorf(`"artifacts" lists %d files, at most %d are kept`, len(t.Artifacts), maxArtifacts))
+	}
+	for _, p := range t.Artifacts {
+		if strings.HasSuffix(p, "/") {
+			errs = append(errs, fmt.Errorf(`"artifacts" path %q must be a file, not a folder`, p))
+		}
+	}
+	errs = append(errs, validatePaths("artifacts", t.Artifacts)...)
 	errs = append(errs, validatePaths("proof", t.Proof)...)
 	errs = append(errs, validatePaths("owns", t.Owns)...)
 	return append(errs, validatePaths("reads", t.Reads)...)
@@ -150,6 +187,38 @@ func validatePaths(key string, paths []string) []error {
 		}
 	}
 	return errs
+}
+
+// validateCovers requires the tasks to cover the goal's requirements, and nothing else.
+func validateCovers(g Goal) error {
+	var errs []error
+	for _, t := range g.Tasks {
+		if len(t.Covers) > 0 && len(g.Requirements) == 0 {
+			errs = append(errs, fmt.Errorf(`task %q has "covers", but GOAL.md has no "requirements"`, t.ID))
+			continue
+		}
+		for _, id := range t.Covers {
+			if !slices.ContainsFunc(g.Requirements, func(q Requirement) bool { return q.ID == id }) {
+				errs = append(errs, fmt.Errorf("task %q covers %q, which is not a requirement in GOAL.md", t.ID, id))
+			}
+		}
+	}
+	for _, q := range g.Requirements {
+		if !slices.ContainsFunc(g.Tasks, func(t Task) bool { return slices.Contains(t.Covers, q.ID) }) {
+			errs = append(errs, fmt.Errorf("no task covers requirement %q", q.ID))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func validateRisky(c Config, g Goal) error {
+	var errs []error
+	for _, t := range g.Tasks {
+		if c.IsRisky(t) && (len(t.Proof) == 0 || t.NoProofReason != "") {
+			errs = append(errs, fmt.Errorf(`task %q owns risky paths (%q), so it needs "proof" files: "no_proof_reason" is not enough`, t.ID, c.RiskyPaths(t)))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // validateProof checks the proof files on disk and that no task owns one.
@@ -179,7 +248,7 @@ func validateProof(root string, g Goal) error {
 	return errors.Join(errs...)
 }
 
-// validateOnDisk rejects owns, reads and protected paths that would not match what
+// validateOnDisk rejects owns, reads, protected and risky paths that would not match what
 // git reports: a different case, or a trailing / that disagrees with what is there.
 // Missing paths are fine.
 func validateOnDisk(root string, c Config, g Goal) error {
@@ -209,6 +278,7 @@ func validateOnDisk(root string, c Config, g Goal) error {
 		}
 	}
 	check("protected", c.Protected)
+	check("risky", c.Risky)
 	for _, t := range g.Tasks {
 		check("owns", t.Owns)
 		check("reads", t.Reads)
