@@ -29,14 +29,14 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 	if err != nil {
 		return false, err
 	}
-	restore, err := remember(s, g)
+	// Before any checkout, which can run a filter that an agent wrote.
+	ctx, seal := newGuard(ctx, s, goalID)
+	defer seal.cancel()
+	restore, err := remember(s, g, seal.want)
 	if err != nil {
 		return false, err
 	}
-	// Before any checkout, which can run a filter that an agent wrote.
-	ctx, seal := newGuard(ctx, s, goalID)
 	defer warnSettings(repo, out)()
-	defer seal.cancel()
 	defer func() {
 		if err = seal.leave(err); err != nil {
 			passed = false
@@ -98,11 +98,12 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 }
 
 // remember returns a function that puts the saved state and record back as they
-// are now.
-func remember(s *store.Store, g contract.Goal) (func() error, error) {
-	rec, err := s.LoadRecord()
-	if err != nil {
-		return nil, err
+// are now. Without an approval there is nothing for the record to protect, so one
+// that cannot be read is an error only when it has to be put back.
+func remember(s *store.Store, g contract.Goal, approval store.Seen) (func() error, error) {
+	rec, recErr := s.LoadRecord()
+	if recErr != nil && !approval.Same(store.Seen{}) {
+		return nil, recErr
 	}
 	task := g.Tasks[0].ID
 	st, stErr := s.LoadTask(task)
@@ -110,7 +111,10 @@ func remember(s *store.Store, g contract.Goal) (func() error, error) {
 		unlock, err := s.Lock()
 		if err == nil {
 			defer unlock()
-			err = errors.Join(s.SaveRecord(rec), stErr)
+			err = errors.Join(recErr, stErr)
+			if recErr == nil {
+				err = errors.Join(err, s.SaveRecord(rec))
+			}
 			if stErr == nil {
 				err = errors.Join(err, s.SaveTask(task, st))
 			}

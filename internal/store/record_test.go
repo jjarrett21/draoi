@@ -188,3 +188,69 @@ func TestStateDir_RelativeXDGIgnored(t *testing.T) {
 		}
 	}
 }
+
+// Only what keeps a record needs a place for it.
+func TestStateDir_Unusable(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file")
+	write(t, file, "")
+	for name, home := range map[string]string{"no home": "", "a home that cannot be entered": file} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", "")
+			t.Setenv("HOME", home)
+			root := t.TempDir()
+			s := opened(t, root, root)
+			if err := s.SaveApproval(Approval{Hash: "h"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.LoadTask("t"); err != nil {
+				t.Error(err)
+			}
+			_, load := s.LoadRecord()
+			_, lock := s.Lock()
+			for what, err := range map[string]error{"load": load, "save": s.SaveRecord(Record{}), "lock": lock} {
+				if err == nil || !strings.Contains(err.Error(), "XDG_STATE_HOME") {
+					t.Errorf("%s: %v", what, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLock_RecordsFolderReadOnly(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can write anywhere")
+	}
+	s := open(t.TempDir())
+	if err := os.MkdirAll(s.records, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Lock(); err == nil || !strings.Contains(err.Error(), "XDG_STATE_HOME") {
+		t.Error(err)
+	}
+}
+
+// A path need not be UTF-8 on Linux, and JSON holds nothing else.
+func TestRecord_PathsNotUTF8(t *testing.T) {
+	const a, b = "/a\xff", "/a\xfe"
+	s := open(t.TempDir())
+	s.repo = a
+	want := map[string]Head{PathKey(a): {Commit: "ha"}, PathKey(b): {Commit: "hb"}, PathKey("/a\ufffd"): {Commit: "hc"}}
+	if len(want) != 3 {
+		t.Fatalf("keys collide: %v", want)
+	}
+	if err := s.SaveRecord(Record{Tip: "c1", Heads: want}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.LoadRecord(); err != nil || r.Tip != "c1" || !reflect.DeepEqual(r.Heads, want) {
+		t.Errorf("%+v, %v; want heads %v", r, err, want)
+	}
+	for _, other := range []string{b, "/a\ufffd", `/a\xff`} {
+		s.repo = other
+		if r, err := s.LoadRecord(); err == nil {
+			t.Errorf("%q reads the record of %q: %+v", other, a, r)
+		}
+	}
+	if got := PathKey("/caf\u00e9 x"); got != "/caf\u00e9 x" {
+		t.Errorf("a plain path became %s", got)
+	}
+}

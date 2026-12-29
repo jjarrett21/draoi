@@ -104,21 +104,20 @@ const gitignore = tmpPrefix + `*
 type Store struct {
 	root, goal, dir string
 	repo, records   string // the common git folder, and where its records are kept
+	noState         error  // why there is no place for records
 }
 
 // Open returns the store of a goal in the checkout root of the repo whose common
-// git folder is commonDir. It creates nothing.
+// git folder is commonDir. It creates nothing, and only what needs the state
+// folder fails without one.
 func Open(root, commonDir, goalID string) (*Store, error) {
 	repo, err := filepath.EvalSymlinks(commonDir)
 	if err != nil {
 		return nil, err
 	}
-	state, err := StateDir()
-	if err != nil {
-		return nil, err
-	}
+	state, noState := StateDir()
 	sum := sha256.Sum256([]byte(repo))
-	s := &Store{root: root, repo: repo, records: filepath.Join(state, hex.EncodeToString(sum[:8]))}
+	s := &Store{root: root, repo: repo, records: filepath.Join(state, hex.EncodeToString(sum[:8])), noState: noState}
 	return s.Goal(goalID), nil
 }
 
@@ -143,8 +142,12 @@ func (s *Store) Lock() (unlock func(), err error) {
 		return nil, err
 	}
 	var everywhere func()
-	if err = os.MkdirAll(s.records, 0o700); err == nil {
+	if err = s.makeRecords(); err == nil {
 		everywhere, err = s.flock(filepath.Join(s.records, s.goal+".lock"), 0o600)
+		var access *fs.PathError
+		if errors.As(err, &access) {
+			err = unusable(err)
+		}
 	}
 	if err != nil {
 		here()

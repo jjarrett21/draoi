@@ -11,6 +11,9 @@ echo "Building draoi ..."
 # A build cache in the demo folder, so that yours is not written to.
 (cd "$here/.." && GOCACHE="$work/gocache" go build -o "$work/draoi" ./cmd/draoi)
 
+# Draoi's record of the demo goes there too.
+export XDG_STATE_HOME="$work/state"
+
 cp -R "$here/project" "$work/project"
 cd "$work/project"
 git init -q

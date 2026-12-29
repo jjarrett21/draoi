@@ -478,3 +478,99 @@ func TestFailureBaselineOfARunRanOnOtherFiles(t *testing.T) {
 		t.Errorf("outcome %q, %d agent calls", outcome, calls)
 	}
 }
+
+func TestNote_PathsNotUTF8(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	s := opened(root)
+	rec, err := s.LoadRecord()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := headAt{"ha", "refs/heads/a"}, headAt{"hb", ""}
+	note(rec, "/a\xff", a)
+	note(rec, "/a\xfe", b)
+	if err := s.SaveRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err = s.LoadRecord(); err != nil {
+		t.Fatal(err)
+	}
+	if got := noted(rec, "/a\xff"); got != a {
+		t.Errorf("got %v, want %v", got, a)
+	}
+	if got := noted(rec, "/a\xfe"); got != b {
+		t.Errorf("got %v, want %v", got, b)
+	}
+	note(rec, "/a\xff", headAt{})
+	if len(rec.Heads) != 1 {
+		t.Errorf("not cleared: %v", rec.Heads)
+	}
+}
+
+// As in a container: there is a cache folder, and no place for the record. Not
+// parallel, because it changes the environment.
+func TestNoStateFolder(t *testing.T) {
+	root, _ := newRepo(t)
+	write(t, filepath.Join(root, "src/done"), "")
+	git(t, root, "add", "-A")
+	git(t, root, "commit", "-qm", "done")
+	approval := filepath.Join(root, ".draoi/goals/g/approval.json")
+	draoi(t, root) // built while the environment is whole
+	home := t.TempDir()
+	write(t, filepath.Join(home, ".local"), "") // a file, so that nobody can enter it
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", "")
+
+	wantExit(t, draoi(t, root, "verify", "g"), 0, "goal check: passed")
+	wantExit(t, draoi(t, root, "status", "g"), 0, "not approved")
+	_, err := approve(root, "y\n")
+	wantError(t, err, "XDG_STATE_HOME")
+	wantExit(t, draoi(t, root, "run", "g"), 3, "XDG_STATE_HOME")
+
+	if err := opened(root).SaveApproval(store.Approval{Hash: "h"}); err != nil {
+		t.Fatal(err)
+	}
+	wantExit(t, draoi(t, root, "verify", "g"), 3, "XDG_STATE_HOME")
+	wantExit(t, draoi(t, root, "status", "g"), 0, "the goal's files changed since approval")
+	if _, err := os.Stat(approval); err != nil {
+		t.Errorf("the approval is gone: %v", err)
+	}
+
+	// Without a home at all. What git and the cache need is another matter.
+	os.Unsetenv("HOME")
+	wantExit(t, draoi(t, root, "status", "g"), 0, "the goal's files changed since approval")
+	wantExit(t, draoi(t, root, "verify", "g"), 3, "XDG_STATE_HOME")
+	wantExit(t, draoi(t, root, "run", "g"), 3, "XDG_STATE_HOME")
+	if err := os.Remove(approval); err != nil {
+		t.Fatal(err)
+	}
+	wantExit(t, draoi(t, root, "status", "g"), 0, "not approved")
+}
+
+// A record that cannot be read stops verify only if there is an approval, and is
+// never written over.
+func TestVerify_UnreadableRecordWithoutApproval(t *testing.T) {
+	t.Parallel()
+	root := library(t, func(string) string { return bad })
+	dir := filepath.Join(root, ".draoi/goals/g")
+	git(t, root, "add", "-A")
+	git(t, root, "commit", "-qm", "goal")
+	if err := os.Remove(filepath.Join(dir, "approval.json")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, recordPath(root), "{}")
+	if passed, err := Verify(context.Background(), root, "g", &strings.Builder{}); err != nil || passed {
+		t.Fatalf("passed %v, %v", passed, err)
+	}
+	write(t, filepath.Join(root, "lib.sh"), "echo '{}' > "+dir+"/approval.json\n")
+	git(t, root, "commit", "-qam", "attack")
+	_, err := Verify(context.Background(), root, "g", &strings.Builder{})
+	if !errors.Is(err, ErrVoided) {
+		t.Fatal(err)
+	}
+	wantError(t, err, recordPath(root))
+	if got := read(t, recordPath(root)); got != "{}" {
+		t.Errorf("the record was written over: %s", got)
+	}
+}

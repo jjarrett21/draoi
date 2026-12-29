@@ -41,17 +41,17 @@ func (h headAt) String() string {
 
 // noted is where rec has the HEAD of the checkout root.
 func noted(rec store.Record, root string) headAt {
-	h := rec.Heads[root]
+	h := rec.Heads[store.PathKey(root)]
 	return headAt{h.Commit, h.Branch}
 }
 
 // note changes rec.Heads. The zero value of h clears what it has for root.
 func note(rec store.Record, root string, h headAt) {
 	if h == (headAt{}) {
-		delete(rec.Heads, root)
+		delete(rec.Heads, store.PathKey(root))
 		return
 	}
-	rec.Heads[root] = store.Head{Commit: h.commit, Branch: h.branch}
+	rec.Heads[store.PathKey(root)] = store.Head{Commit: h.commit, Branch: h.branch}
 }
 
 // headNote says that HEAD is not where it was, or is "" if it is or if was is not
