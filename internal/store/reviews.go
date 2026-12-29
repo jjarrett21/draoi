@@ -31,7 +31,7 @@ type Review struct {
 	Takeover     bool      `json:"takeover"`
 	Done         bool      `json:"done"` // a valid findings file was read
 	Findings     []Finding `json:"findings"`
-	Still        []string  `json:"still"` // ids of earlier findings whose scripts failed on this commit
+	Still        []string  `json:"still"` // ids of earlier findings that keep this commit from a review
 }
 
 type Waiver struct {

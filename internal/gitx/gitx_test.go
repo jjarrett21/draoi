@@ -656,6 +656,65 @@ func TestDiff(t *testing.T) {
 	}
 }
 
+// Whatever an agent left at a ref, it is put back, and nothing a link names is touched.
+func TestPutBack(t *testing.T) {
+	const ref = "refs/draoi/g/t/1"
+	outside := t.TempDir()
+	write(t, filepath.Join(outside, "1/mine"), "mine")
+	for name, spoil := range map[string]func(r Repo, path string){
+		"moved": func(r Repo, _ string) {
+			git(t, r.Root, "update-ref", ref, git(t, r.Root, "commit-tree", "-m", "x", "HEAD^{tree}"))
+		},
+		"deleted":  func(r Repo, _ string) { git(t, r.Root, "update-ref", "-d", ref) },
+		"symbolic": func(r Repo, _ string) { git(t, r.Root, "symbolic-ref", ref, "refs/heads/other") },
+		"locked":   func(_ Repo, path string) { write(t, path+".lock", "") },
+		"folder": func(r Repo, _ string) {
+			git(t, r.Root, "update-ref", "-d", ref)
+			git(t, r.Root, "update-ref", ref+"/x", "HEAD")
+			git(t, r.Root, "pack-refs", "--all")
+		},
+		"pipe": func(_ Repo, path string) {
+			os.Remove(path)
+			if err := syscall.Mkfifo(path, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"link": func(_ Repo, path string) {
+			os.Remove(path)
+			if err := os.Symlink(filepath.Join(outside, "1"), path); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRepo(t)
+			commit := head(t, r)
+			git(t, r.Root, "update-ref", ref, commit)
+			spoil(r, filepath.Join(r.Root, ".git", ref))
+			if err := r.PutBack(ref, commit); err != nil {
+				t.Fatal(err)
+			}
+			refs, err := r.Refs("refs/draoi/g/t")
+			if err != nil || len(refs) != 1 || refs[ref] != commit {
+				t.Errorf("refs %v, %v", refs, err)
+			}
+		})
+	}
+	t.Run("parent is a link", func(t *testing.T) {
+		r := newRepo(t)
+		parent := filepath.Join(r.Root, ".git/refs/draoi/g/t")
+		if err := errors.Join(os.MkdirAll(filepath.Dir(parent), 0o755), os.Symlink(outside, parent)); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.PutBack(ref, head(t, r)); err == nil {
+			t.Error("no error")
+		}
+	})
+	if b, err := os.ReadFile(filepath.Join(outside, "1/mine")); err != nil || string(b) != "mine" {
+		t.Errorf("outside: %q, %v", b, err)
+	}
+}
+
 func TestCommitAll_AgentCommitted(t *testing.T) {
 	r := newRepo(t)
 	from := head(t, r)

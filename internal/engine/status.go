@@ -138,8 +138,8 @@ func (r *run) standing() (status, next string, err error) {
 	}
 	switch r.st.Status {
 	case store.Running, store.Verifying:
-		if r.st.Status == store.Verifying && !r.g.ReviewOff && limit != "" { // nothing is left for a reviewer
-			return fmt.Sprintf("attempt %d is not finished, out of budget: %s is reached", r.st.Attempt, limit), raise(limit, r.g.ID), nil
+		if r.st.Status == store.Verifying && !r.g.ReviewOff && limit != "" && r.waits() {
+			return fmt.Sprintf("attempt %d waits for its review, out of budget: %s is reached", r.st.Attempt, limit), r.raise(limit, true), nil
 		}
 		return "possibly interrupted during " + during, run, nil
 	case store.Blocked:
@@ -176,14 +176,29 @@ func (r *run) standing() (status, next string, err error) {
 	case tip != r.approval.BaseCommit:
 		return "pending, but branch draoi/" + r.g.ID + " is not at the approved commit", approve, nil
 	case limit != "":
-		return "pending, out of budget: " + limit + " is reached", raise(limit, r.g.ID), nil
+		return "pending, out of budget: " + limit + " is reached", r.raise(limit, false), nil
 	}
 	return "pending", run, nil
 }
 
-// raise is what to do once a limit is reached.
-func raise(limit, goalID string) string {
-	return fmt.Sprintf("raise %s in GOAL.md, then run \"draoi approve %s\" to continue", limit, goalID)
+// waits reports whether the saved evidence shows the last attempt passing its check.
+func (r *run) waits() bool {
+	commit, err := r.repo.Resolve(r.attemptRef(r.st.Attempt))
+	if err != nil {
+		return false
+	}
+	ev, err := r.s.LoadEvidence(r.task.ID, r.st.Attempt)
+	return err == nil && ev.Kind == "task" && ev.Proves(commit, r.approval.Hash)
+}
+
+// raise is what to do once a limit is reached. waiting is whether the last attempt
+// passed its check, and so lacks only its review.
+func (r *run) raise(limit string, waiting bool) string {
+	s := fmt.Sprintf("raise %s in GOAL.md, then run \"draoi approve %s\"", limit, r.g.ID)
+	if !waiting {
+		return s + " to continue"
+	}
+	return s + fmt.Sprintf(", which starts again from the approved work. Attempt %d passed its check and waits for its review; approving leaves its commit at %s and does not use it", r.st.Attempt, r.attemptRef(r.st.Attempt))
 }
 
 const unenforced = ": the budget could not be enforced, because an attempt did not report its cost"

@@ -56,7 +56,7 @@ func (r *run) report(outcome Outcome, failed error) error {
 	case outcome == Blocked:
 		next = r.retry()
 	case outcome == OutOfBudget:
-		next = raise(r.limit, r.g.ID)
+		next = r.raise(r.limit, r.proven)
 	}
 
 	var b strings.Builder
@@ -72,6 +72,13 @@ func (r *run) report(outcome Outcome, failed error) error {
 		b.WriteString("\n## Other goals\n")
 		for _, w := range r.warnings {
 			fmt.Fprintf(&b, "- %s\n", w)
+		}
+	}
+
+	if len(r.refNotes) > 0 {
+		b.WriteString("\n## Refs of attempts\n")
+		for _, n := range r.refNotes {
+			fmt.Fprintf(&b, "- %s\n", n)
 		}
 	}
 

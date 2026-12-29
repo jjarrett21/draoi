@@ -35,24 +35,22 @@ func (r *run) stopped(err error) (Outcome, error) {
 	return "", err
 }
 
-// superseded reports whether the commit of review i was reviewed again later.
-func superseded(rs store.Reviews, i int) bool {
-	return slices.ContainsFunc(rs.List[i+1:], func(later store.Review) bool { return later.Done && later.Commit == rs.List[i].Commit })
+// standing is every blocking finding of rv that nobody waived.
+func standing(rs store.Reviews, rv store.Review) []store.Finding {
+	var found []store.Finding
+	for _, f := range rv.Findings {
+		if _, waived := rs.Waived[f.ID]; f.Blocking() && !waived {
+			found = append(found, f)
+		}
+	}
+	return found
 }
 
-// unresolved is every blocking finding that nobody waived. Of the reviews of one
-// commit only the last counts.
+// unresolved is every blocking finding that nobody waived.
 func unresolved(rs store.Reviews) []store.Finding {
 	var found []store.Finding
-	for i, rv := range rs.List {
-		if superseded(rs, i) {
-			continue
-		}
-		for _, f := range rv.Findings {
-			if _, waived := rs.Waived[f.ID]; f.Blocking() && !waived {
-				found = append(found, f)
-			}
-		}
+	for _, rv := range rs.List {
+		found = append(found, standing(rs, rv)...)
 	}
 	return found
 }
@@ -67,7 +65,7 @@ func pick(found []store.Finding, ids []string) []store.Finding {
 func settled(rs store.Reviews, commit string) int {
 	for i := len(rs.List) - 1; i >= 0; i-- {
 		if rv := rs.List[i]; rv.Commit == commit {
-			if rv.Done && len(rv.Still) == 0 && len(unresolved(store.Reviews{List: []store.Review{rv}, Waived: rs.Waived})) == 0 {
+			if rv.Done && len(rv.Still) == 0 && len(standing(rs, rv)) == 0 {
 				return i
 			}
 			break
@@ -90,9 +88,6 @@ func fate(rs store.Reviews, i int, f store.Finding) string {
 				return "found again as " + name(again.ID)
 			}
 		}
-		if later.Commit == rs.List[i].Commit {
-			return "dropped, since another review of the same work did not find it"
-		}
 		return "fixed"
 	}
 	return "open"
@@ -111,20 +106,22 @@ func (r *run) noReview() string {
 	return fmt.Sprintf("branch draoi/%s has no review on record that lets it be accepted", r.g.ID)
 }
 
-// findings is what the next worker is told of: what the last failed attempt was
-// refused for, or on a fresh start everything since approval.
+// findings is what the next worker is told of: what the last finished review found,
+// with what kept later work from one, or on a fresh start everything since approval.
 func (r *run) findings(fresh bool) []store.Finding {
 	all := unresolved(r.reviews)
 	if fresh {
 		return all
 	}
 	var ids []string
-	for _, rv := range r.reviews.List {
-		if rv.Attempt == r.st.LastCounted {
-			for _, f := range rv.Findings {
-				ids = append(ids, f.ID)
-			}
-			ids = append(ids, rv.Still...)
+	for i := len(r.reviews.List) - 1; i >= 0; i-- {
+		rv := r.reviews.List[i]
+		for _, f := range rv.Findings {
+			ids = append(ids, f.ID)
+		}
+		ids = append(ids, rv.Still...)
+		if rv.Done {
+			break
 		}
 	}
 	return pick(all, ids)
@@ -148,6 +145,35 @@ func (r *run) refuse(why string, found []store.Finding) verdict {
 	return verdict{why: why + ": " + strings.Join(list, ", "), findings: strings.Join(slices.Compact(entries), "\n")}
 }
 
+// refused is the verdict on work that is the same as some that a review refused, so
+// that asking again until a review finds nothing gets nowhere.
+func (r *run) refused(n int, commit, tree string) (verdict, bool, error) {
+	for _, rv := range r.reviews.List {
+		found := standing(r.reviews, rv)
+		if !rv.Done || len(found) == 0 || r.trees[rv.Commit] != tree {
+			continue
+		}
+		if rv.Attempt == n { // the run was stopped before it could count the failure
+			return r.refuse("the review found problems that block the work", found), true, nil
+		}
+		v := r.refuse(fmt.Sprintf("the same work as attempt %d, which a review refused", rv.Attempt), found)
+		if r.tip == commit {
+			return v, true, nil
+		}
+		var ids []string
+		for _, f := range found {
+			ids = append(ids, f.ID)
+		}
+		return v, true, r.record(store.Review{Attempt: n, Commit: commit, ContractHash: r.approval.Hash, Takeover: r.st.Takeover, Still: ids})
+	}
+	return verdict{}, false, nil
+}
+
+// over is the error for work that passed its check when a limit ended the run.
+func (r *run) over(n int, limit, why string) error {
+	return overLimit{limit, fmt.Sprintf("%s. Attempt %d passed its check but its review is not finished. Its work is kept as %s", why, n, r.attemptRef(n))}
+}
+
 // scripts runs the scripts that showed a bug in the work of earlier attempts on
 // attempt n's commit. still has the ids of those that do not pass, and log is that
 // of the first, for the caller to close.
@@ -157,6 +183,11 @@ func (r *run) scripts(ctx context.Context, n int, commit string) (still []string
 	for _, f := range unresolved(earlier) {
 		if !f.Shown {
 			continue
+		}
+		// Work that the branch holds is only judged again: it needs no more budget.
+		if limit, why := r.spent(); limit != "" && r.tip != commit {
+			log.Close()
+			return nil, nil, r.over(n, limit, why)
 		}
 		_, v, err := r.script(ctx, n, commit, f)
 		if err != nil {
@@ -207,6 +238,15 @@ func (r *run) review(ctx context.Context, n int, commit string) (store.Review, e
 		if !f.Blocking() || f.Script == "" {
 			continue
 		}
+		if limit, why := r.spent(); limit != "" {
+			return store.Review{}, r.over(n, limit, why)
+		}
+		// One that cannot be read would fail for ever, whatever the work is.
+		if ok, err := gate.Parses(ctx, f.Script); err != nil {
+			return store.Review{}, err
+		} else if !ok {
+			continue
+		}
 		ev, v, err := r.script(ctx, n, commit, *f)
 		if err != nil {
 			return store.Review{}, err
@@ -221,12 +261,9 @@ func (r *run) review(ctx context.Context, n int, commit string) (store.Review, e
 // inspect starts the review agent once, in a worktree of its own, and returns what it
 // found, or why that is not a review. Nothing else it leaves is used.
 func (r *run) inspect(ctx context.Context, n int, commit, path string) (found []store.Finding, why string, err error) {
-	over := func(limit, why string) error {
-		return overLimit{limit, fmt.Sprintf("%s. Attempt %d passed its checks but has no review yet. Its work is kept as %s", why, n, r.attemptRef(n))}
-	}
 	// Before the agent starts: to it, no money left would read as no limit.
 	if limit, why := r.spent(); limit != "" {
-		return nil, "", over(limit, why)
+		return nil, "", r.over(n, limit, why)
 	}
 	dir, remove, err := r.repo.AddWorktree(commit)
 	if err != nil {
@@ -260,7 +297,7 @@ func (r *run) inspect(ctx context.Context, n int, commit, path string) (found []
 	case err != nil:
 		return nil, "", err
 	case end.limit != "":
-		return nil, "", over(end.limit, end.why)
+		return nil, "", r.over(n, end.limit, end.why)
 	case end.timedOut > 0:
 		return nil, fmt.Sprintf("it timed out after %s", end.timedOut), nil
 	case end.failed != nil:
@@ -328,7 +365,7 @@ func (r *run) reportReviews(b *strings.Builder) {
 	for i, rv := range r.reviews.List {
 		fmt.Fprintf(b, "\nAttempt %d, commit %s: ", rv.Attempt, name(rv.Commit))
 		if !rv.Done {
-			fmt.Fprintf(b, "not reviewed, because the scripts of these findings still failed on it: %s\n", names(rv.Still))
+			fmt.Fprintf(b, "not reviewed, because these findings still stand: %s\n", names(rv.Still))
 			continue
 		}
 		fmt.Fprintf(b, "reviewed by %s, findings: %d\n", name(rv.By), len(rv.Findings))

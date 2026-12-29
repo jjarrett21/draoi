@@ -78,18 +78,22 @@ type run struct {
 	began    time.Time
 	before   float64 // seconds spent before this run
 
-	moved    bool           // the goal branch holds passing work: the task is not pending again
-	proven   bool           // an attempt's commit passed its check and failed no gate since: the task is not pending again
-	goalEv   store.Evidence // of the goal check that gates ran last
-	checkLog *os.File       // of the task check, while gates run
-	held     bool           // the goal branch holds work that passed the task check
-	judging  bool           // a resume is judging an attempt that approving would drop
-	dir      string         // the current attempt's worktree, which may be gone
-	limit    string         // the GOAL.md limit that ended the run
-	recorded bool           // where HEAD was is in rec
-	headNote string         // that HEAD moved, or ""
-	confNote string         // that the personal config changed, or ""
-	note     string         // what an earlier run left that the report should mention
+	moved    bool              // the goal branch holds passing work: the task is not pending again
+	proven   bool              // an attempt's commit passed its check and failed no gate since: the task is not pending again
+	taskEv   store.Evidence    // as gates saved it last
+	goalEv   store.Evidence    // of the last goal check that passed
+	commits  map[int]string    // of each attempt: an agent can change its ref
+	trees    map[string]string // of each reviewed commit
+	refNotes []string          // refs of attempts that something changed
+	checkLog *os.File          // of the task check, while gates run
+	held     bool              // the goal branch holds work that passed the task check
+	judging  bool              // a resume is judging an attempt that approving would drop
+	dir      string            // the current attempt's worktree, which may be gone
+	limit    string            // the GOAL.md limit that ended the run
+	recorded bool              // where HEAD was is in rec
+	headNote string            // that HEAD moved, or ""
+	confNote string            // that the personal config changed, or ""
+	note     string            // what an earlier run left that the report should mention
 
 	checks []checked
 	tries  []tried
@@ -178,6 +182,9 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 				err = errors.Join(err, stray)
 			}
 		}
+		if kerr := r.keep(); kerr != nil {
+			outcome, err = "", errors.Join(err, kerr)
+		}
 		if r.confNote = configNote(r.config, "this run"); r.confNote != "" {
 			fmt.Fprintf(r.out, "warning: %s", r.confNote)
 		}
@@ -199,6 +206,71 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 		}
 	}
 	return outcome, err
+}
+
+// keep writes back from memory what agents and checks can have changed: the refs of
+// attempts and, for work that passed its check, the evidence that resume needs.
+func (r *run) keep() error {
+	r.keepRefs()
+	if !r.proven {
+		return nil
+	}
+	err := r.s.SaveEvidence(r.task.ID, r.st.Attempt, r.taskEv)
+	if r.goalEv.Proves(r.taskEv.Commit, r.approval.Hash) {
+		err = errors.Join(err, r.s.SaveGoalEvidence(r.goalEv))
+	}
+	return err
+}
+
+func (r *run) keepRefs() {
+	now, listed := r.repo.Refs(r.attemptRefs())
+	numbers := make([]int, 0, len(r.commits))
+	for n := range r.commits {
+		numbers = append(numbers, n)
+	}
+	slices.Sort(numbers)
+	for _, n := range numbers {
+		ref, commit := r.attemptRef(n), r.commits[n]
+		at := now[ref]
+		if listed != nil {
+			at, _ = r.repo.Resolve(ref)
+		}
+		if at == commit {
+			continue
+		}
+		note := fmt.Sprintf("something changed or deleted %s during this run. It is back at %s, the commit of attempt %d.", ref, commit, n)
+		if err := r.repo.PutBack(ref, commit); err != nil {
+			note = fmt.Sprintf("something changed or deleted %s during this run, and it could not be put back at %s, the commit of attempt %d: %s", ref, commit, n, name(err.Error()))
+		}
+		r.refNotes = append(r.refNotes, note)
+		fmt.Fprintf(r.out, "warning: %s\n", note)
+	}
+}
+
+// remember reads, before anything runs, the commit of each attempt and the tree of
+// each commit that a review refused.
+func (r *run) remember() error {
+	refs, err := r.repo.Refs(r.attemptRefs())
+	if err != nil {
+		return err
+	}
+	r.commits, r.trees = map[int]string{}, map[string]string{}
+	for ref, commit := range refs {
+		if n, err := strconv.Atoi(strings.TrimPrefix(ref, r.attemptRefs()+"/")); err == nil && n > 0 && r.attemptRef(n) == ref {
+			r.commits[n] = commit
+		}
+	}
+	if r.st.Status == store.Accepted {
+		return nil // nothing is judged against them
+	}
+	for _, rv := range r.reviews.List {
+		if rv.Done && len(standing(r.reviews, rv)) > 0 {
+			if r.trees[rv.Commit], err = r.repo.Tree(rv.Commit); err != nil {
+				return needsApproval{fmt.Errorf("the reviewed commit of attempt %d cannot be read: %w: run \"draoi approve %s\"", rv.Attempt, err, r.g.ID)}
+			}
+		}
+	}
+	return nil
 }
 
 // intact reports whether the goal branch is where this run left it and the
@@ -317,6 +389,9 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		r.note = "The baseline check of an earlier run was interrupted."
 		fmt.Fprintln(r.out, r.note)
 		r.st.Status, r.st.Baseline = store.Pending, false
+	}
+	if err := r.remember(); err != nil {
+		return "", err
 	}
 	switch r.st.Status {
 	case store.Running, store.Verifying:
@@ -480,9 +555,9 @@ func (r *run) baseline(ctx context.Context) error {
 	return nil
 }
 
-func (r *run) attemptRef(n int) string {
-	return "refs/draoi/" + r.g.ID + "/" + r.task.ID + "/" + strconv.Itoa(n)
-}
+func (r *run) attemptRefs() string { return "refs/draoi/" + r.g.ID + "/" + r.task.ID }
+
+func (r *run) attemptRef(n int) string { return r.attemptRefs() + "/" + strconv.Itoa(n) }
 
 // attempt runs the agent once and judges what it left. Neither an outcome nor
 // an error means another attempt is due.
@@ -517,12 +592,8 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	start := r.tip
 	// Only a counted attempt's commit: a stopped one may not even set up.
 	if r.st.LastCounted > 0 && !r.st.RestartClean {
-		commit, err := r.repo.Resolve(r.attemptRef(r.st.LastCounted))
-		switch {
-		case err == nil:
+		if commit := r.commits[r.st.LastCounted]; commit != "" { // one lost earlier leaves the goal branch
 			start = commit
-		case !errors.Is(err, gitx.ErrNoRef): // a lost ref leaves the goal branch
-			return "", err
 		}
 	}
 	dir, remove, err := r.repo.AddWorktree(start)
@@ -581,6 +652,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if err != nil {
 		return r.fail(verdict{why: "the work could not be committed: " + err.Error(), clean: true}, "", false)
 	}
+	r.commits[n] = commit
 	if err := r.repo.MoveRef(r.attemptRef(n), commit, ""); err != nil {
 		return "", err
 	}
@@ -699,6 +771,9 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 	if changed == 0 {
 		return verdict{why: "no changes"}, nil
 	}
+	if v, refused, err := r.refused(n, commit, tree); refused || err != nil {
+		return v, err
+	}
 	dir := r.s.AttemptDir(r.task.ID, n)
 	ev, v, err := r.judge(ctx, "task", "task check", r.task.Check, commit, filepath.Join(dir, "check.log"))
 	if err != nil {
@@ -706,6 +781,7 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 	}
 	// A failure does not replace what shows why Draoi moved the branch to commit.
 	if ev.Commit != "" && (v.why == "" || r.tip != commit) {
+		r.taskEv = ev
 		if err := r.s.SaveEvidence(r.task.ID, n, ev); err != nil {
 			v.log.Close()
 			return verdict{}, err
@@ -734,8 +810,12 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 			return v, err
 		}
 	}
-	if r.goalEv, v, err = r.judge(ctx, "goal", "goal check", r.g.Check, commit, filepath.Join(dir, "goal.log")); v.why != "" {
+	ev, v, err = r.judge(ctx, "goal", "goal check", r.g.Check, commit, filepath.Join(dir, "goal.log"))
+	switch {
+	case v.why != "":
 		r.proven = false
+	case err == nil: // a check that changed the settings proves nothing
+		r.goalEv = ev
 	}
 	// resume has seen to it that work which the branch holds has a review.
 	if err != nil || v.why != "" || r.g.ReviewOff || r.tip == commit {
@@ -746,7 +826,8 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 	if err != nil {
 		return verdict{}, err
 	}
-	if found := unresolved(store.Reviews{List: []store.Review{rv}, Waived: r.reviews.Waived}); len(found) > 0 {
+	if found := standing(r.reviews, rv); len(found) > 0 {
+		r.trees[commit] = tree
 		return r.refuse("the review found problems that block the work", found), nil
 	}
 	return verdict{}, nil
@@ -900,6 +981,7 @@ func common(a, b string) bool {
 // row got nowhere, the takeover agent gets the task, and if it had it, the task is
 // blocked. Timeouts all read alike, so only their trees are compared.
 func (r *run) fail(v verdict, tree string, timedOut bool) (Outcome, error) {
+	r.keepRefs() // before the state says that the next attempt starts from one
 	reason, log := Visible(v.why), v.log
 	var output, sum string
 	var whole *io.SectionReader

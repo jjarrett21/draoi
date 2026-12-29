@@ -276,6 +276,27 @@ func Check(ctx context.Context, r gitx.Repo, g contract.Goal, cfg contract.Confi
 	return ev, nil
 }
 
+// parseLimit is far more than the shell needs to read a script.
+const parseLimit = 10 * time.Second
+
+// Parses reports whether the shell that runs checks can read all of command. It runs
+// none of it.
+func Parses(ctx context.Context, command string) (bool, error) {
+	timed, cancel := context.WithTimeout(ctx, parseLimit)
+	defer cancel()
+	argv := proc.Shell(command)
+	code, err := proc.Run(timed, proc.Cmd{Dir: os.TempDir(), Argv: slices.Insert(argv, 1, "-n")})
+	switch {
+	case ctx.Err() != nil:
+		return false, ctx.Err()
+	case errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, proc.ErrSurvivors):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("%w: read a script: %w", ErrEnvironment, err)
+	}
+	return code == 0, nil
+}
+
 // checkSetup runs Setup under its own time limit, keeping its output out of
 // s.Log unless it fails: Baseline searches that log.
 func checkSetup(ctx context.Context, r gitx.Repo, cfg contract.Config, dir string, s CheckSpec) error {

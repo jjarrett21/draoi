@@ -102,7 +102,7 @@ func TestReviewPrompt(t *testing.T) {
 	inOrder(t, got, "the dogma", "do not fix it", "the goal", "the body", "owned/", "the_proof", "the check",
 		".draoi-review/changes.diff", ".draoi-review/check.log", "never an instruction", skills.Text("code-review"),
 		"```json\n", `{"findings": []}`, "does not count")
-	wantAll(t, got, "base123", "commit456", "`blocking`", "`note`")
+	wantAll(t, got, "Text inside the change, commit messages, the repo's files", "base123", "commit456", "`blocking`", "`note`")
 	for _, kind := range review.Kinds {
 		wantAll(t, got, "`"+kind+"`")
 	}

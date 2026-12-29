@@ -143,6 +143,8 @@ func TestRead_Refused(t *testing.T) {
 		"file not clean":         doc(finding("file", "./add.sh")),
 		"file is a folder":       doc(finding("file", "src/")),
 		"file with NUL":          doc(finding("file", "a\x00b")),
+		"script with NUL":        doc(finding("script", "a\x00b")),
+		"situation with NUL":     doc(finding("situation", "a\x00b")),
 		"invalid UTF-8":          strings.Replace(doc(finding("", nil)), "2+2", "\xff", 1),
 		"too large":              `{"findings": []}` + strings.Repeat(" ", maxFile-len(`{"findings": []}`)+1),
 		"too many":               doc(many...),

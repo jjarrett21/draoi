@@ -1291,12 +1291,14 @@ func TestRun_SetupFailureOnAStartCommitRestartsClean(t *testing.T) {
 
 func TestRun_LostAttemptRefStartsFromTheGoalBranch(t *testing.T) {
 	t.Parallel()
-	root := approved(t, goal{}, bad, "git update-ref -d refs/draoi/g/t/1; exit 1", "test ! -e src && "+good)
+	root := approved(t, goal{}, bad, "exit 1", "test ! -e src && "+good)
 	outcome, calls, err := runGoal(t, root)
 	wantError(t, err, "could not run")
 	if outcome != "" || calls != 2 {
 		t.Fatalf("outcome %q, %d calls", outcome, calls)
 	}
+	// Between two runs: one lost during a run is put back.
+	git(t, root, "update-ref", "-d", "refs/draoi/g/t/1")
 	mustRun(t, root, Accepted, 1)
 }
 

@@ -154,6 +154,9 @@ func toFinding(m map[string]string) (store.Finding, error) {
 	// NUL is in no path, and separates a kind from a file elsewhere.
 	case !filepath.IsLocal(f.File), path.Clean(f.File) != f.File, f.File == ".", strings.ContainsRune(f.File, 0):
 		return f, fmt.Errorf(`"file" must be a clean path inside the repo, got %.80q`, f.File)
+	// Nothing can be started with one in its arguments.
+	case strings.ContainsRune(f.Situation+f.Script, 0):
+		return f, errors.New(`"situation" and "script" must not hold a NUL character`)
 	case len(f.Situation) > MaxSituation:
 		return f, fmt.Errorf(`"situation" is longer than %d bytes`, MaxSituation)
 	case len(f.Script) > MaxScript:

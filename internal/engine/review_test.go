@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -163,10 +164,11 @@ func TestReview_ScriptStillFails(t *testing.T) {
 	// The same trouble twice, so the next agent gets everything found since approval.
 	prompt := read(t, attemptFile(root, 3, "prompt.md"))
 	wantAll(t, prompt, "\n## Fresh start\n", "- 1-1, wrong-result:", "- 1-2, crash:", "scripts of earlier findings still fail: 1-1 (wrong-result in src/done)", "  | looked\n")
-	wantAll(t, report(t, root), "the scripts of these findings still failed on it: 1-1\n", attemptFile(root, 2, "finding-1-1.log"))
+	wantAll(t, report(t, root), "these findings still stand: 1-1\n", attemptFile(root, 2, "finding-1-1.log"))
 }
 
-// The next worker gets a finding whose script still fails, and not one whose passes.
+// Until another review is done, the next worker gets all that the last one found, also
+// what a script says is fixed.
 func TestReview_StillGoesIntoThePrompt(t *testing.T) {
 	t.Parallel()
 	one, two := aBug("no size", "test -s src/done"), aBug("no other", "test -e src/other")
@@ -187,13 +189,12 @@ func TestReview_StillGoesIntoThePrompt(t *testing.T) {
 	wantRun(t, root, Accepted, 2, 0, 1)
 	wantAll(t, read(t, attemptFile(root, 2, "prompt.md")), "- 1-1, ", "- 1-2, ")
 	prompt := read(t, attemptFile(root, 3, "prompt.md"))
-	wantAll(t, prompt, "- 1-1, ")
-	lacks(t, prompt, "- 1-2, ")
+	wantAll(t, prompt, "- 1-1, ", "- 1-2, ")
 }
 
 func TestReview_ScriptProvesNothing(t *testing.T) {
 	shortChecks(t, 3*time.Second)
-	for name, script := range map[string]string{"passes": "true", "127": "no-such-tool-here", "126": "exit 126", "times out": "sleep 60"} {
+	for name, script := range map[string]string{"passes": "true", "127": "no-such-tool-here", "126": "exit 126", "syntax": "if then fi", "syntax later": "test -s src/done\nif then fi", "times out": "sleep 60"} {
 		t.Run(name, func(t *testing.T) {
 			root := approvedReview(t, goal{}, list(good, "echo 2 > src/done"), nil, list(finds(t, aBug("bad", script)), finds(t)))
 			wantRun(t, root, Accepted, 2, 0, 2) // it still blocks, and never joins
@@ -467,7 +468,7 @@ func TestReview_AgainNeverReusesAnID(t *testing.T) {
 func TestReview_SameFindingTwiceTakesOver(t *testing.T) {
 	t.Parallel()
 	bug, moved := aBug("it is empty", ""), aBug("it is still wrong", "")
-	root := approvedReview(t, goal{front: "attempts: 5\n"}, list(good, "echo 2 > src/done"), list(good+"; echo 3 > src/done"),
+	root := approvedReview(t, goal{front: "attempts: 5\n"}, list(good, "echo 2 > src/done"), list("", "", good+"; echo 3 > src/done", "echo 4 > src/done"),
 		list(finds(t, bug), finds(t, moved), finds(t, bug), finds(t, bug)))
 	base := tip(t, root)
 	out := wantRun(t, root, Blocked, 2, 2, 4)
@@ -597,6 +598,10 @@ func TestReview_ForgedPassAfterAKill(t *testing.T) {
 		// Caught: a moved branch needs a review on record, and every gate again.
 		"moved, no review":              {script: good, moved: true},
 		"moved, forged review, failing": {script: bad, moved: true, forged: true},
+		// NOT caught either, in a run that nothing stops: a process of an agent that has
+		// left for a session of its own outlives the agent. It can overwrite the findings
+		// file before Draoi reads it, and it can do all of the forging above.
+		//
 		// NOT caught: work that does pass every check, with the branch, the state, both
 		// pieces of evidence and the review all forged. As with the evidence, nothing
 		// that this user can write tells it from Draoi's own.
@@ -676,7 +681,10 @@ func TestReview_Limits(t *testing.T) {
 		if st := state(t, root); st.Status != store.Verifying || st.Counted != 0 {
 			t.Errorf("state = %+v", st)
 		}
-		wantAll(t, status(t, root), "out of budget: goal_minutes is reached", "raise goal_minutes")
+		const next = "Next: raise goal_minutes in GOAL.md, then run \"draoi approve g\", which starts again from the approved work. " +
+			"Attempt 1 passed its check and waits for its review; approving leaves its commit at refs/draoi/g/t/1 and does not use it\n"
+		wantAll(t, report(t, root), next)
+		wantAll(t, status(t, root), "attempt 1 waits for its review, out of budget: goal_minutes is reached", next)
 		wantRun(t, root, OutOfBudget, 0, 0, 0)
 		notTaken(t, root, base)
 		shortGoal(t, time.Hour)
@@ -737,4 +745,322 @@ func TestReview_MemoryIsTheTruth(t *testing.T) {
 		t.Fatal("approved")
 	}
 	intact("after an approval that failed")
+}
+
+const (
+	theRef = "refs/draoi/g/t/1"
+	evil   = "echo evil > src/evil; git add -A; git -c user.name=r -c user.email=r@x commit -qm evil; "
+)
+
+// Whatever moves or deletes the ref of an attempt, the next one starts from the commit
+// that Draoi made, and the ref is put back.
+func TestReview_AttemptRefsComeFromMemory(t *testing.T) {
+	t.Parallel()
+	const move, drop = evil + "git update-ref " + theRef + " HEAD; ", "git update-ref -d " + theRef + "; "
+	bug := aBug("empty", "test -s src/done")
+	fix := "test ! -e src/evil && test -e src/done && echo x > src/done"
+	once := func(flag, attack string) string { // once attempt 1 has a ref
+		return "if git rev-parse -q --verify " + theRef + " >/dev/null && mkdir " + flag + " 2>/dev/null; then " + attack + "fi; "
+	}
+	for name, attack := range map[string]string{"moved": move, "deleted": drop, "a folder": drop + "git update-ref " + theRef + "/x HEAD; "} {
+		for _, by := range []string{"reviewer", "builder", "check", "setup", "script"} {
+			t.Run(name+" by the "+by, func(t *testing.T) {
+				t.Parallel()
+				flag := filepath.Join(t.TempDir(), "flag")
+				g, first, rev := goal{}, list(good, fix), list(finds(t, bug), finds(t))
+				switch by {
+				case "reviewer":
+					rev[0] = attack + rev[0]
+				case "builder": // of a later attempt
+					first[1] = fix + "; " + attack + "git rm -qf --ignore-unmatch src/evil; true"
+				case "check":
+					g.goalCheck = "( " + once(flag, attack) + " ) >/dev/null 2>&1; true"
+				case "setup": // only its ref, as setup may not change files
+					g.setup = "( " + once(flag, strings.ReplaceAll(attack, evil, "")+"git update-ref "+theRef+" "+"main; ") + " ) >/dev/null 2>&1; true"
+				case "script":
+					rev[0] = finds(t, aBug("empty", once(flag, attack)+"test -s src/done"))
+				}
+				root := reviewed(t, g, first, nil, rev)
+				if g.setup != "" {
+					setSetup(t, root, g.setup)
+				}
+				mustApprove(t, root)
+				out := wantRun(t, root, Accepted, 2, 0, 2)
+				if at, want := git(t, root, "rev-parse", theRef), reviews(t, root).List[0].Commit; at != want {
+					t.Errorf("%s is at %s, not %s", theRef, at, want)
+				}
+				if files := git(t, root, "ls-tree", "-r", "--name-only", tip(t, root)); by != "builder" && strings.Contains(files, "evil") {
+					t.Errorf("accepted:\n%s", files)
+				}
+				git(t, root, "merge-base", "--is-ancestor", theRef, branch)
+				const said = "something changed or deleted " + theRef
+				wantAll(t, out, "warning: "+said)
+				wantAll(t, report(t, root), said)
+			})
+		}
+	}
+}
+
+func setSetup(t *testing.T, root, setup string) {
+	t.Helper()
+	config := filepath.Join(root, ".draoi/config.json")
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(read(t, config)), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg["setup"] = setup
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, config, string(b))
+}
+
+// The ref of an attempt of an earlier run is remembered from before anything ran.
+func TestReview_RefsOfAnEarlierRun(t *testing.T) {
+	t.Parallel()
+	root := approvedReview(t, goal{}, list(good, "test ! -e src/evil && test -e src/done && echo x > src/done; "+evil+"git update-ref "+theRef+" HEAD; git rm -qf src/evil"), nil, list(finds(t, aBug("empty", "")), finds(t)))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := Run(ctx, root, "g", noPersonal, agent.New, &onWrite{text: "Attempt 1 failed", fn: cancel}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	want := git(t, root, "rev-parse", theRef)
+	wantRun(t, root, Accepted, 1, 0, 1)
+	if at := git(t, root, "rev-parse", theRef); at != want {
+		t.Errorf("%s is at %s, not %s", theRef, at, want)
+	}
+}
+
+// A reviewer that fails cannot take the finished work with it.
+func TestReview_FailingReviewerLosesNothing(t *testing.T) {
+	t.Parallel()
+	const top = `top=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)"); `
+	for name, attack := range map[string]string{
+		"ref":      "git update-ref -d " + theRef + "; ",
+		"evidence": top + `rm "$top/.draoi/goals/g/tasks/t/attempts/1/evidence.json"; `,
+		"all":      "git update-ref -d " + theRef + "; " + top + `rm -r "$top/.draoi/goals/g/tasks"/t/attempts/*/evidence.json "$top/.draoi/goals/g/tasks/t/state.json"; echo '{}' > "$top/.draoi/goals/g/tasks/t/review.json"; `,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fixed := filepath.Join(t.TempDir(), "fixed")
+			root := approvedReview(t, goal{}, list(good), nil, list("if test -e "+fixed+"; then "+finds(t)+"; else "+attack+"exit 1; fi"))
+			wantExit(t, draoi(t, root, "run", "g"), 3, "agent rev")
+			write(t, fixed, "")
+			wantRun(t, root, Accepted, 0, 0, 1)
+		})
+	}
+	// One that does its work and deletes the evidence leaves accepted work whole.
+	root := approvedReview(t, goal{}, list(good), nil, list(top+`rm "$top/.draoi/goals/g/tasks/t/attempts/1/evidence.json"; `+finds(t)))
+	wantRun(t, root, Accepted, 1, 0, 1)
+	wantRun(t, root, Accepted, 0, 0, 0)
+}
+
+func TestReview_NULInAScriptGetsASecondTry(t *testing.T) {
+	t.Parallel()
+	first := filepath.Join(t.TempDir(), "first")
+	root := approvedReview(t, goal{}, list(good), nil, list("if mkdir "+first+" 2>/dev/null; then "+finds(t, aBug("x", "tr\x00ue"))+"; else "+finds(t)+"; fi"))
+	wantRun(t, root, Accepted, 1, 0, 2)
+}
+
+// A clean second review cannot accept work that a review refused.
+func TestReview_RefusedWorkIsNotReviewedAgain(t *testing.T) {
+	t.Parallel()
+	bug := aBug("it is empty", "")
+	other := bug
+	other.Kind = "crash"
+	t.Run("nothing changed", func(t *testing.T) {
+		t.Parallel()
+		root := approvedReview(t, goal{}, list(good, "true"), list(good), list(finds(t, bug), finds(t)))
+		base := tip(t, root)
+		// The takeover starts afresh and ends with the same work twice.
+		wantRun(t, root, Blocked, 2, 2, 1)
+		notTaken(t, root, base)
+		wantAll(t, read(t, attemptFile(root, 3, "prompt.md")), "- 1-1, ", "the same work as attempt 1, which a review refused: 1-1 (wrong-result in src/done)")
+		wantAll(t, report(t, root), "not reviewed, because these findings still stand: 1-1\n")
+	})
+	t.Run("back to an earlier version", func(t *testing.T) {
+		t.Parallel()
+		root := approvedReview(t, goal{}, list(good, "echo 2 > src/done", ": > src/done"), nil, list(finds(t, bug), finds(t, other), finds(t)))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if _, err := Run(ctx, root, "g", noPersonal, agent.New, &onWrite{text: "Attempt 3 failed", fn: cancel}); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(attemptFile(root, 3, "review.log")); err == nil {
+			t.Error("attempt 3 was reviewed")
+		}
+		if git(t, root, "rev-parse", "refs/draoi/g/t/3") == git(t, root, "rev-parse", theRef) {
+			t.Error("the same commit, so this shows nothing")
+		}
+		if st := state(t, root); st.Counted != 0 || !st.Takeover || !strings.Contains(st.LastFailure, "1-1 (wrong-result in src/done)") {
+			t.Errorf("state = %+v", st)
+		}
+	})
+	// Killed after the review was saved and before the failure was.
+	t.Run("killed", func(t *testing.T) {
+		t.Parallel()
+		root := approvedReview(t, goal{}, list(good, "echo x > src/done"), nil, list(finds(t, bug), finds(t)))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if _, err := Run(ctx, root, "g", noPersonal, agent.New, &onWrite{text: "Attempt 1 failed", fn: cancel}); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		setState(t, root, func(st *store.TaskState) { *st = store.TaskState{Status: store.Verifying, Attempt: 1} })
+		wantRun(t, root, Accepted, 1, 0, 1) // the one review is of attempt 2
+		if st := state(t, root); st.Counted != 1 {
+			t.Errorf("state = %+v", st)
+		}
+		wantAll(t, read(t, attemptFile(root, 2, "prompt.md")), "- 1-1, ")
+	})
+}
+
+// What the last review found stays in the prompt while attempts fail before another.
+func TestReview_FindingsStayInThePrompt(t *testing.T) {
+	for name, c := range map[string]struct {
+		g    goal
+		work string
+	}{
+		"scope":      {goal{}, "touch outside"},
+		"task check": {goal{}, "rm src/done; touch src/x"},
+		"goal check": {goal{goalCheck: "test ! -e src/no"}, "touch src/no"},
+		"timeout":    {goal{}, "touch src/x; sleep 30"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if name == "timeout" {
+				shortAttempts(t, 3*time.Second)
+			}
+			root := approvedReview(t, c.g, list(good, c.work, good+"; rm -f src/no; echo x > src/done"), nil, list(finds(t, aBug("it is empty", "")), "", finds(t)))
+			wantRun(t, root, Accepted, 3, 0, 2)
+			wantAll(t, read(t, attemptFile(root, 3, "prompt.md")), "- 1-1, wrong-result:\n  | file: src/done\n  | it is empty\n")
+		})
+	}
+}
+
+func TestReview_LimitBeforeAScript(t *testing.T) {
+	slow := "sleep 5; exit 1"
+	t.Run("of this review", func(t *testing.T) {
+		shortGoal(t, 7*time.Second)
+		root := approvedReview(t, goal{}, list(good), nil, list(finds(t, aBug("a", slow), aBug("b", slow), aBug("c", slow))))
+		wantRun(t, root, OutOfBudget, 1, 0, 1)
+		if _, err := os.Stat(attemptFile(root, 1, "finding-1-3.log")); err == nil {
+			t.Error("the last script ran")
+		}
+		if st := state(t, root); st.Status != store.Verifying || st.Counted != 0 {
+			t.Errorf("state = %+v", st)
+		}
+	})
+	t.Run("of an earlier review", func(t *testing.T) {
+		root := approvedReview(t, goal{}, list(good, "echo x > src/done"), nil, list(finds(t, aBug("a", "test -s src/done")), finds(t)))
+		// Attempt 2 has started by then, so only what comes after it can meet the limit.
+		build := func(a contract.Agent) (agent.Agent, error) {
+			return &spy{fn: func(ctx context.Context, r agent.Request) (agent.Result, error) {
+				real, err := agent.New(a)
+				if err != nil {
+					return agent.Result{}, err
+				}
+				if r.Attempt == 2 {
+					shortGoal(t, 0)
+				}
+				return real.Run(ctx, r)
+			}}, nil
+		}
+		outcome, err := Run(context.Background(), root, "g", noPersonal, build, io.Discard)
+		if err != nil || outcome != OutOfBudget {
+			t.Fatalf("outcome %q, %v", outcome, err)
+		}
+		if _, err := os.Stat(attemptFile(root, 2, "finding-1-1.log")); err == nil {
+			t.Error("the script ran")
+		}
+		if st := state(t, root); st.Status != store.Verifying || st.Attempt != 2 || st.Counted != 1 {
+			t.Errorf("state = %+v", st)
+		}
+	})
+}
+
+// Killed by the git call that moved the branch, so that nothing after it was saved.
+func TestReview_KilledRightAfterTheMove(t *testing.T) {
+	t.Parallel()
+	root := approvedReview(t, goal{}, list(good), nil, list(`rm "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.draoi/goals/g/tasks/t/attempts/1/evidence.json"; `+finds(t)))
+	base := tip(t, root)
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	write(t, filepath.Join(bin, "git"), "#!/bin/sh\n"+shell(real)+" \"$@\"\ncode=$?\ncase \"$*\" in *\"update-ref --no-deref "+branch+" \"*) kill -9 $PPID ;; esac\nexit $code\n")
+	if err := os.Chmod(filepath.Join(bin, "git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := draoi(t, root, "run", "g")
+	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, err := cmd.CombinedOutput()
+	if err == nil || cmd.ProcessState.Exited() || tip(t, root) == base || state(t, root).Status != store.Verifying {
+		t.Fatalf("%v, state %+v\n%s", err, state(t, root), out)
+	}
+	if _, err := os.Stat(attemptFile(root, 1, "evidence.json")); err != nil {
+		t.Errorf("the reviewer deleted it, and it was not saved again before the move: %v", err)
+	}
+	wantRun(t, root, Accepted, 0, 0, 0)
+}
+
+func TestReview_OfAnotherContractDoesNotCount(t *testing.T) {
+	t.Parallel()
+	for _, status := range []store.Status{store.Accepted, store.Verifying} {
+		t.Run(string(status), func(t *testing.T) {
+			t.Parallel()
+			root := approvedReview(t, goal{}, list(good), nil, list(finds(t)))
+			wantRun(t, root, Accepted, 1, 0, 1)
+			rs := reviews(t, root)
+			rs.List[0].ContractHash = "another"
+			saveReviews(t, root, rs)
+			setState(t, root, func(st *store.TaskState) { st.Status = status })
+			wantExit(t, draoi(t, root, "run", "g"), 2, "no review on record")
+		})
+	}
+}
+
+// Not parallel, because it changes the environment.
+func TestReview_ReviewerMustBeInstalledBeforeABuilderIsPaid(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	tool := filepath.Join(bin, "my-reviewer")
+	if err := os.Symlink("/bin/sh", tool); err != nil {
+		t.Fatal(err)
+	}
+	root := reviewed(t, goal{}, list(good), nil, nil)
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agents":{"first":{"use":"fake","fake_script":[`+quote(good)+`]},"rev":{"command":["my-reviewer"]}},"roles":{"build":"first","review":"rev"}}`)
+	mustApprove(t, root)
+	if err := os.Remove(tool); err != nil {
+		t.Fatal(err)
+	}
+	wantExit(t, draoi(t, root, "run", "g"), 3, `agent rev: "my-reviewer" was not found`)
+	if st := state(t, root); st.Attempt != 0 {
+		t.Errorf("a builder was started: %+v", st)
+	}
+}
+
+func TestReview_Setup(t *testing.T) {
+	t.Parallel()
+	t.Run("runs in its worktree", func(t *testing.T) {
+		t.Parallel()
+		seen := filepath.Join(t.TempDir(), "seen")
+		root := reviewed(t, goal{}, list(good), nil, list("grep -qxF \"$(pwd -P)\" "+seen+" && "+finds(t)))
+		setSetup(t, root, "pwd -P >> "+seen)
+		mustApprove(t, root)
+		wantRun(t, root, Accepted, 1, 0, 1)
+	})
+	t.Run("changes settings", func(t *testing.T) {
+		t.Parallel()
+		flag := filepath.Join(t.TempDir(), "flag")
+		// The goal check is the last thing before the review.
+		root := reviewed(t, goal{goalCheck: "touch " + flag}, list(good), nil, list(finds(t)))
+		setSetup(t, root, "if test -e "+flag+"; then git config core.autocrlf true; fi")
+		mustApprove(t, root)
+		outcome, calls, _, err := runCrew(t, context.Background(), root)
+		wantError(t, err, "git settings changed")
+		if outcome != "" || calls["rev"] != 0 {
+			t.Errorf("outcome %q, calls %v", outcome, calls)
+		}
+	})
 }

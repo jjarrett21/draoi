@@ -1192,6 +1192,8 @@ func TestApprove_ShowsSetup(t *testing.T) {
 				"  takeover: b (command, from the repo's config)\n" +
 				`  agent command: ["tool" "x\x1b y"]` + "\n  extra environment variables, for this agent only: B_KEY\n" +
 				"  review: c (claude, from your personal config), model n, allowed tools Bash(ls)\n"}},
+		"plan is not used": {config: `{"agents":{"a":{"use":"claude"},"p":{"use":"claude","model":"n"}},"roles":{"build":"a","plan":"p"}}`, personal: `{}`,
+			want: []string{"  plan: p (claude, from the repo's config; " + none + "), model n\n"}},
 		"command": {config: `{"agents":{"x":{"command":["tool","a b\u001b[2K\n  setup: fake"]}}}`, personal: `{}`,
 			want: []string{"  agent: x (command, from the repo's config)\n", `  agent command: ["tool" "a b\x1b[2K\n  setup: fake"]` + "\n"},
 			not:  []string{none}},

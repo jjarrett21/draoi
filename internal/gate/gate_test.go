@@ -816,3 +816,27 @@ func TestBaseline(t *testing.T) {
 		}
 	}
 }
+
+func TestParses(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran")
+	for command, want := range map[string]bool{
+		"touch " + marker + "; $(touch " + marker + ")": true,
+		"no-such-tool":                        true,
+		"if then fi":                          false,
+		"touch " + marker + "\nif then fi":    false,
+		"echo 'open":                          false,
+		"cat <<X\n$(touch " + marker + ")\nX": true,
+	} {
+		if got, err := Parses(context.Background(), command); err != nil || got != want {
+			t.Errorf("%q: %v, %v", command, got, err)
+		}
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("something ran")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Parses(ctx, "true"); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v", err)
+	}
+}

@@ -34,7 +34,7 @@ type Repo struct{ Root string }
 
 var ErrNoRef = errors.New("no such ref")
 
-// How long one git call may take: ReadLimit to read refs or resolve a commit,
+// How long one git call may take: ReadLimit to read or list refs or resolve a commit,
 // WorkLimit for every other call. Variables so that tests need not wait.
 var (
 	ReadLimit = 10 * time.Second
@@ -99,7 +99,7 @@ func limit(args []string) time.Duration {
 		}
 		i++
 	}
-	if i < len(args) && (args[i] == "rev-parse" || args[i] == "symbolic-ref") {
+	if i < len(args) && slices.Contains([]string{"rev-parse", "symbolic-ref", "for-each-ref"}, args[i]) {
 		return ReadLimit
 	}
 	return WorkLimit
@@ -589,6 +589,53 @@ func (r Repo) MoveRef(ref, new, old string) error {
 	}
 	// --no-deref: a symbolic ref planted here must not move its target.
 	_, err = r.git("update-ref", "--no-deref", ref, new, old)
+	return err
+}
+
+// Refs maps each ref under prefix that names a commit to that commit.
+func (r Repo) Refs(prefix string) (map[string]string, error) {
+	out, err := r.git("for-each-ref", "--format=%(objecttype) %(objectname) %(refname)", prefix)
+	if err != nil {
+		return nil, err
+	}
+	refs := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.SplitN(line, " ", 3); len(f) == 3 && f[0] == "commit" {
+			refs[f[2]] = f[1]
+		}
+	}
+	return refs, nil
+}
+
+// PutBack points ref at commit, whatever an agent left there: another commit, a link,
+// a lock, a pipe that git would wait on, or refs below it.
+func (r Repo) PutBack(ref, commit string) error {
+	common, err := r.CommonDir()
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(common, filepath.FromSlash(ref))
+	if err := realFolders(filepath.Dir(path)); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		if err := RemoveAll(path); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(path + ".lock"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	below, err := r.Refs(ref + "/")
+	if err != nil {
+		return err
+	}
+	for child := range below { // packed ones
+		if _, err := r.git("update-ref", "--no-deref", "-d", child); err != nil {
+			return err
+		}
+	}
+	_, err = r.git("update-ref", "--no-deref", ref, commit)
 	return err
 }
 

@@ -115,10 +115,7 @@ func stopRecorded(repo gitx.Repo, goalID string, out io.Writer) error {
 // nor an error means that another attempt is due.
 func (r *run) resume(ctx context.Context) (Outcome, error) {
 	n, base := r.st.Attempt, r.approval.BaseCommit
-	commit, err := r.repo.Resolve(r.attemptRef(n))
-	if err != nil && !errors.Is(err, gitx.ErrNoRef) {
-		return "", err
-	}
+	commit := r.commits[n]
 	moved := commit != "" && commit != base && r.tip == commit
 	if !moved && r.tip != base {
 		return "", r.void(needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s: Draoi did not put it there", r.g.ID, base)})
@@ -198,8 +195,9 @@ func (r *run) inScope(commit string) (why string, changed int, err error) {
 // accept moves the goal branch to commit, which gates passed, unless it is there
 // already, and the goal is done.
 func (r *run) accept(commit string) (Outcome, error) {
-	// Before the move, so that resume can tell Draoi's own move from another.
-	if err := r.s.SaveGoalEvidence(r.goalEv); err != nil {
+	// Before the move, so that resume can tell Draoi's own move from another. The task's
+	// was saved before the goal check and the reviewer ran, which could reach it.
+	if err := errors.Join(r.s.SaveEvidence(r.task.ID, r.st.Attempt, r.taskEv), r.s.SaveGoalEvidence(r.goalEv)); err != nil {
 		return "", err
 	}
 	if r.tip != commit {
