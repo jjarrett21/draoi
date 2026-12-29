@@ -950,6 +950,12 @@ func TestDoctor(t *testing.T) {
 // stdin as standard input. It returns what each of them got.
 func planned(t *testing.T, root, stdin, typed string, args ...string) (code int, screen, out string) {
 	t.Helper()
+	return plannedWith(t, nil, root, stdin, typed, args...)
+}
+
+// plannedWith adds env to the environment.
+func plannedWith(t *testing.T, env []string, root, stdin, typed string, args ...string) (code int, screen, out string) {
+	t.Helper()
 	master, tty := terminal(t)
 	shown := make(chan string, 1)
 	go func() {
@@ -960,9 +966,12 @@ func planned(t *testing.T, root, stdin, typed string, args ...string) (code int,
 		t.Fatal(err)
 	}
 	cmd := exec.Command(bin, append([]string{"plan"}, args...)...)
-	cmd.Dir, cmd.Stdin = root, strings.NewReader(stdin)
+	cmd.Dir, cmd.Env, cmd.Stdin = root, append(os.Environ(), env...), strings.NewReader(stdin)
 	cmd.ExtraFiles = []*os.File{tty} // 3 in the child
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 3}
+	// An agent may take long, but not for ever, and an interrupt stops it too.
+	late := time.AfterFunc(15*time.Minute, func() { cmd.Process.Signal(syscall.SIGINT) })
+	defer late.Stop()
 	b, _ := cmd.CombinedOutput()
 	tty.Close()
 	select {

@@ -2,17 +2,111 @@
 
 Draoi runs a coding agent on a task you approved, again and again, until its work is accepted. The agent saying "done" counts for nothing. Draoi commits what the agent left, runs your checks on a fresh checkout of that exact commit, and then has a fresh agent [review](#review) it. The goal branch moves only if the checks pass and the review finds nothing that blocks.
 
-This is early work. It handles one task per goal. The [agent](#agents) is Claude Code, Codex or a command of your own. The demo uses scripted ones.
+You can write the task yourself, or have an agent [draft it from an issue](#plan). This is early work: a goal can hold only one task so far.
+
+## Start
+
+You need macOS or Linux, Git 2.36 or newer, Go 1.22 or newer to build Draoi, and Claude Code or Codex, installed and logged in. One [agent](#agents) is enough. To look around without one, run the [demo](#demo) first.
+
+In a clone of this repo, run `go install ./cmd/draoi`. It puts `draoi` in the `bin` folder of `go env GOPATH`, which has to be on your `PATH`. Then set up your own repo, once, at its top:
+
+```
+draoi init
+git add .draoi
+git commit -m "Set up Draoi" -- .draoi
+draoi doctor
+```
+
+After that, each piece of work goes like this:
+
+```
+draoi plan "The total is wrong for an order of more than one unit"
+draoi approve total-units
+draoi run total-units
+```
+
+This is trimmed output of those three commands. The agent was a script here, so no model wrote the plan:
+
+```
+Question 1 of 1:
+  | Should an order of 0 units cost 0? I recommend yes: that is what the price times the units gives.
+Answer in one line, or Enter to let the planner decide:
+The planner writes the draft, for at most 30m0s
+Draoi runs the check of the draft: go test -run TestTotal ./...
+The check fails now, for the reason that the draft gives
+
+Goal: total-units
+Size: small
+Why:
+  | One function changes, and one test covers it.
+What the planner assumed:
+  | - Total stays in cents, as the price is.
+  | - Left out: a negative number of units. The issue does not mention it.
+
+Written:
+  .draoi/goals/total-units/GOAL.md
+  .draoi/goals/total-units/tasks/total/TASK.md
+  total_units_test.go
+Next: read these files and change what you like. Then run "draoi approve total-units"
+
+Approve and run these commands? [y/N] y
+
+Baseline output of go test -run TestTotal ./...:
+  | --- FAIL: TestTotalOfSeveralUnits (0.00s)
+  |     total_units_test.go:7: Total(250, 3) = 250, want 750
+
+Approved. Branch draoi/total-units is at 9aac43857d155714fa6fd464a842c8cda6a70f5e.
+
+Attempt 1
+Review of attempt 1
+Outcome: accepted
+```
+
+The work is now on the branch `draoi/total-units`. Look it over and [merge it](#merging) yourself.
+
+## Init
+
+`draoi init` asks for up to three things and writes `.draoi/config.json` and `.draoi/.gitignore`:
+
+- **The check command**, which every goal's work has to pass. Enter takes the guess, if there is one: `go test ./...` for a `go.mod`, the `test` script of a `package.json`, `cargo test` for a `Cargo.toml`, `pytest` for a `pyproject.toml` or `pytest.ini`, or `make test` for a `Makefile` that has it.
+- **The setup command**, which prepares a fresh checkout. For a Node repo with a lock file it guesses the install command. Type `none` if you want no setup.
+- **The agent**, if both Claude Code and Codex are installed.
+
+It runs neither command. It needs a terminal. If the repo has a `.draoi/config.json` already, it changes nothing. If neither agent is installed, it stops: to use [a command of your own](#a-command-of-your-own), write the config by hand.
+
+## Doctor
+
+`draoi doctor` tells you whether the repo is ready, and changes nothing in it. It looks at git, the first commit, the config, and whether each agent is installed and logged in. Then it runs the setup and the default check in a new worktree of your `HEAD`, for at most 10 minutes each. It calls no model.
+
+Each line starts with `ok`, `problem` or `unknown`. A problem comes with what to do about it, and makes the exit code 3. A check that runs and fails is `ok`, with the end of its output, because only you know whether it should pass now.
+
+### What you agree to
+
+`doctor` and `plan` run commands before there is a goal to approve. So the first of them shows you the setup, the default check, the agents and the names of the extra environment variables, and asks. `init` shows the same, and your answers there count as a yes. Draoi saves the yes for the repo, with all its worktrees, and asks again only when one of those things changes. It does not stand in for `approve`, which asks for every goal.
+
+## Plan
+
+`draoi plan <text>` turns an issue into a goal with one task and failing tests. Instead of text, name a file, or use `-` to read standard input, as in `gh issue view 12 | draoi plan -`. An issue can be up to 256 KiB. `plan` needs a terminal for your answers, also with `-`.
+
+1. The `plan` agent reads your last commit in a worktree of its own. Uncommitted files are listed, because it does not see them.
+2. It can ask you up to five questions. Press Enter to let it decide. It is told to plan only what the issue asks, and to write down what it assumed.
+3. It writes `GOAL.md`, `TASK.md` and the tests. Draoi runs the task's check on them. The check has to fail, with the text that the draft says. If the draft is not good, the agent is told why. After three bad drafts `plan` gives up.
+4. If the task owns a [`risky`](#files) path, the review agent says which bugs the tests would miss, and the planner improves them once. `approve` shows you what is still missed.
+5. Draoi copies the files into your checkout. It commits nothing and makes no branch. Read them, change what you like, and approve the goal.
+
+Only the goal's own files and its proof files are copied. Anything else that the planner changed is left out, and named. A draft that changes the config or another goal does not count. If the draft would overwrite a file with uncommitted changes, or your `HEAD` moved meanwhile, nothing is written. The draft is then [kept elsewhere](#files), and `plan` says where.
+
+If the work needs several tasks, `plan` lists them, writes nothing and exits with 1. Plan one of them by itself. `--small`, before the text, tells the planner that you want one task.
 
 ## Demo
 
-You need macOS or Linux, Git 2.36 or newer and Go 1.22 or newer. No API key and no network. From a fresh clone:
+The demo needs no agent, no API key and no network. From a fresh clone:
 
 ```
 sh demo/run.sh
 ```
 
-It builds Draoi, makes a tiny project in a new temporary folder, and shows you what will run. You answer the approval question yourself. The builder and the reviewer are scripted: no model is called. Its build cache and Draoi's [record](#limits) of the goal go in that folder too. Apart from what Go itself records, the only thing it changes outside the folder is Draoi's own cache folder.
+It builds Draoi, makes a tiny project in a new temporary folder, and shows you what will run. You answer the approval question yourself. The builder and the reviewer are scripted. Its build cache and Draoi's [record](#limits) of the goal go in that folder too. Apart from what Go itself records, the only thing it changes outside the folder is Draoi's own cache folder.
 
 The task is to make `add.sh` add two numbers. The first attempt hardcodes one answer and says it is done. The second hardcodes both answers that the test asks for, so the test passes, and the reviewer notices. This is trimmed output from a real run:
 
@@ -60,8 +154,8 @@ git merge draoi/add
 
 ## How a run works
 
-1. You write a goal and a task: what to do, a check command, the files the agent may change, and the proof files (usually tests) it may not change.
-2. `draoi approve <goal>` shows you those files, the agents and every command that will run, and asks. On a yes it commits those files, runs the check on that commit before any work, and only then points the branch `draoi/<goal>` at it. The check must fail, with the text you said to expect. If it passes, or fails for another reason, the approval is refused and the branch does not move. With `baseline: pass` the check must pass instead. When you approve again after a task was accepted, work that still passes stays accepted.
+1. You, or [`plan`](#plan), write a goal and a task: what to do, a check command, the files the agent may change, and the proof files (usually tests) it may not change.
+2. `draoi approve <goal>` shows you those files, the agents and every command that will run, and asks. On a yes it commits those files, runs the check on that commit before any work, and only then points the branch `draoi/<goal>` at it. The check must fail, with the text you said to expect. If it passes, or fails for another reason, the approval is refused and the branch does not move. With `baseline: pass` the check must pass instead. When you approve again after a task was accepted, work that still passes stays accepted. Finished work that only [lacked its review](#limits) when a limit was reached can be kept too.
 3. `draoi run <goal>` gives the agent a new git worktree and the task. Worktrees are in your user cache folder: `~/Library/Caches/draoi` on macOS, `~/.cache/draoi` on Linux unless `XDG_CACHE_HOME` says otherwise. Draoi deletes each one after use.
 4. When the agent stops, Draoi commits what it left. A change to proof files, to `.draoi/`, or outside the files the task owns fails the attempt.
 5. Draoi runs the task's check in another new worktree of that commit, then the [scripts](#review) of earlier findings, then the goal's check.
@@ -163,7 +257,7 @@ To name several agents, use `agents` and `roles` instead of `agent`:
 }
 ```
 
-The roles are `plan`, `build`, `review` and `takeover`. `plan` does nothing yet. A role that you leave out gets the build agent. So `fake_script` also runs as the reviewer, unless `roles` names another agent or the goal says `review: off`. With one agent you need no `roles`. With more, `build` must be set.
+The roles are `plan`, `build`, `review` and `takeover`. A role that you leave out gets the build agent. With one agent you need no `roles`. With more, `build` must be set.
 
 An agent named `claude`, `codex` or `fake` must have that same name in `use`. [Files](#files) lists the other keys.
 
@@ -175,7 +269,7 @@ To use your own agents without changing the repo, put them in `~/.config/draoi/c
 
 With `agents` and `roles`, your file is added to the repo's. Your entry replaces a repo agent of the same name, and your `roles` change only the roles they name.
 
-That file can hold `agent`, `agents` and `roles`, and nothing else. So it cannot change the checks, setup, protected paths, limits or the repo's `env`. It is never committed. If a change to it changes the agent of any role but `plan`, `run` stops until you approve again. `verify` does not read it and needs no agent, so a repo's config can leave the agent out.
+That file can hold `agent`, `agents` and `roles`, and nothing else. So it cannot change the checks, setup, protected or risky paths, limits or the repo's `env`. It is never committed. If a change to it changes the agent of any role but `plan`, `run` stops until you approve again. `verify` does not read it and needs no agent, so a repo's config can leave the agent out.
 
 ### A command of your own
 
@@ -187,9 +281,9 @@ That file can hold `agent`, `agents` and `roles`, and nothing else. So it cannot
 }
 ```
 
-- Draoi starts it in the worktree of the attempt or review, without a shell, and gives it the prompt on standard input. Its output goes to a log.
+- Draoi starts it in the worktree of the attempt, review or plan, without a shell, and gives it the prompt on standard input. Its output goes to a log.
 - The program must be a name on your `PATH` or an absolute path. A relative path such as `./agent.sh` is refused, because an agent could rewrite that file.
-- Exit code 0 means that it finished, and then Draoi checks the work or reads the [findings](#the-findings-file). Any other code stops the run with exit code 3, and no failed attempt is counted. A reviewer gets a second try first.
+- Exit code 0 means that it finished, and then Draoi checks the work, or reads the [findings](#the-findings-file) or the plan. Any other code stops Draoi with exit code 3, and no failed attempt is counted. A reviewer or planner gets a second try first.
 - What it may do is up to its own flags. Draoi does not limit it.
 
 There is no built-in support for Cursor. For working unattended, the help of the version that was tried lists only `--force`, which allows every command that is not denied. You can add it as a command and choose its flags yourself.
@@ -201,7 +295,7 @@ Log in once with `claude`. Draoi was tried with Claude Code 2.1.358 on macOS.
 - It uses your normal login, and what it does counts as your usage. An API key in your environment is passed on only if you name it in `env`.
 - Your personal settings, hooks, plugins and MCP servers are not loaded. Neither are your personal instructions: Draoi excludes the `CLAUDE.md` and `rules/` of your Claude config folder, and any `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` or `.claude/rules/` in a folder above the worktree. Auto memory is off. Instructions that your organization manages still apply. The target repo's own `.claude` settings and hooks and its `CLAUDE.md` are loaded, and Claude Code does not ask first whether you trust the folder. The repo's MCP servers are not.
 - A repo that has an `AGENTS.md` and no `CLAUDE.md` was not tried. A `CLAUDE.md` that contains `@AGENTS.md` avoids the question.
-- It runs with `--permission-mode acceptEdits`, so it can edit files without asking. Nobody is there to answer other questions, so what would need one is refused. Claude Code lets some shell commands through by itself, such as ones that only read. List any others it needs in `allowed_tools`, one permission rule per entry. A reviewer needs them too, to run your tests. The repo's own settings can allow more.
+- It runs with `--permission-mode acceptEdits`, so it can edit files without asking. Nobody is there to answer other questions, so what would need one is refused. Claude Code lets some shell commands through by itself, such as ones that only read. List any others it needs in `allowed_tools`, one permission rule per entry. A reviewer or planner needs them too, to run your tests. The repo's own settings can allow more.
 - `git push` is refused, whatever `allowed_tools` says. That rule matches the command's text, so it is not a sandbox.
 - With `budget_usd`, each attempt and review is told what is left of it. Claude Code checks that while it works. Before each one Draoi checks the total of the costs that were reported. See [Limits](#limits) for what that misses.
 
@@ -235,9 +329,14 @@ Log in once with `codex login`. On 2026-12-29 two tiny goals ran from start to f
 .draoi/goals/<goal>/tasks/<task>/TASK.md
 ```
 
-Goal and task names use `a-z`, `0-9` and `-`. `GOAL.md` and `TASK.md` start with a frontmatter block between `---` lines. Each line in it is `key: value`, or `key:` followed by `- item` lines. It is not full YAML. The text below the block is the description. A task must have one.
+`init` writes the first, and `plan` the last two. Goal and task names use `a-z`, `0-9` and `-`. `GOAL.md` and `TASK.md` start with a frontmatter block between `---` lines. Each line in it is `key: value`, or `key:` followed by `- item` lines. It is not full YAML. The text below the block is the description. A task must have one.
 
-Draoi writes the rest under `.draoi/goals/<goal>/` and tells git to ignore it. Each attempt has a folder, `tasks/<task>/attempts/<number>/`, with `prompt.md`, `agent.log`, `check.log`, `goal.log` and `evidence.json` (the result of the task check), and for its review `review.md` (the prompt), `review.log` and a `finding-<id>.log` for each script that ran. `tasks/<task>/review.json` holds the reviews and waivers. If Draoi refuses to read it, you can delete it, which drops them all.
+Draoi writes the rest under `.draoi/goals/<goal>/` and tells git to ignore it. Each attempt has a folder, `tasks/<task>/attempts/<number>/`, with `prompt.md`, `agent.log`, `check.log`, `goal.log`, `evidence.json` (the result of the task check) and `artifacts/`, and for its review `review.md` (the prompt), `review.log` and a `finding-<id>.log` for each script that ran. `tasks/<task>/review.json` holds the reviews and waivers. If Draoi refuses to read it, you can delete it, which drops them all. `misses.json` beside it holds the bugs that the tests of a [plan](#plan) would miss.
+
+Some things are saved outside the repo, in `~/.local/state/draoi`, or in `$XDG_STATE_HOME/draoi` if that variable is an absolute path:
+
+- A folder for each repo. In it, `<goal>.json` is Draoi's [record](#limits) of a goal, and each `consent_<hash>.json` is one [yes](#what-you-agree-to). Without that file Draoi asks again.
+- `drafts/draft-<number>/`, the files of the last draft of a `plan` that could not write it to your checkout. Draoi never deletes these. You can.
 
 A path ending in `/` covers everything under it. Any other path matches that one file. There are no globs.
 
@@ -259,16 +358,19 @@ Make add.sh print the sum of its two arguments.
 |---|---|
 | `check` | Required. The command that must pass. |
 | `owns` | Required list. The paths the agent may change. |
-| `proof` | List of files the agent may not change. Without it, give `no_proof_reason`. |
+| `proof` | List of files the agent may not change, each at most 100 MiB. Without it, give `no_proof_reason`. |
 | `no_proof_reason` | Why there are no proof files. |
 | `expect_failure` | Text the check must print when it fails before any work. Required unless `baseline: pass`. |
 | `baseline` | `fail` (default), or `pass` for work whose check passes already. |
 | `reads` | List of files the agent is told to read. |
+| `covers` | List of the `requirements` in `GOAL.md` that the task meets, such as `R1`. The task has to cover all of them. |
+| `artifacts` | List of up to 20 files that the check leaves for you to look at, such as a screenshot. After the task check, Draoi copies each one of at most 10 MiB to the attempt's folder and names it in the report. They prove nothing. |
 | `depends_on` | Not supported yet. Listing anything is an error. |
 
 | `GOAL.md` key | Default | Meaning |
 |---|---|---|
-| `check` | required | Run on the same commit after the task's check has passed. |
+| `check` | `check` in `config.json` | Run on the same commit after the task's check has passed. Required if the config has none. |
+| `requirements` | none | List of what has to be true at the end, each as `R1: some text`. The builder and the reviewer are told them. The report shows each with the check and the accepted commit. |
 | `proof` | none | List of more files the agent may not change. |
 | `review` | `on` | `off` accepts work on its checks alone. It can be set only here. |
 | `attempts` | 3 | Failed attempts before the takeover, and again before the task is blocked. |
@@ -279,15 +381,17 @@ Make add.sh print the sum of its two arguments.
 
 | `config.json` key | Meaning |
 |---|---|
-| `agent` | One agent for every role: `claude`, `codex`, or `fake`, which runs `fake_script`, also as the reviewer unless the goal says `review: off`. Not together with `agents` or `roles`. |
+| `agent` | One agent for every role: `claude`, `codex`, or `fake`, which runs `fake_script`. Not together with `agents` or `roles`. |
 | `model` | With `agent` set to `claude` or `codex`: the model to use. |
 | `allowed_tools` | With `agent` set to `claude`: list of permission rules for what it may do without asking, such as `Bash(go test:*)`. |
-| `fake_script` | With `agent` set to `fake`: list of shell commands, one per attempt number, and the last one repeats. It also runs as the reviewer, unless the goal says `review: off`. |
+| `fake_script` | With `agent` set to `fake`: list of shell commands, one per attempt number, and the last one repeats. It also runs as the planner, and as the reviewer unless the goal says `review: off`. |
 | `agents` | Named agents. The next table lists the keys of each. |
-| `roles` | Which agent has each role: `plan`, `build`, `review`, `takeover`. `plan` is not used yet. |
+| `roles` | Which agent has each role: `plan`, `build`, `review`, `takeover`. |
 | `setup` | Command run in a new worktree before each check, attempt and review. It must leave no changed or unignored files. |
+| `check` | The goal check of every goal that sets none. `doctor` tries it. |
 | `env` | Names of extra environment variables for setup, checks and agents. Otherwise they get only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG` and `TERM`. `approve` and `run` warn about a named variable that is not set, here or in the `env` of an agent that they will use. An empty one counts as set. |
 | `protected` | Paths that owning a folder around them does not open up. A protected path may change only if an `owns` entry that covers it is itself inside a protected pattern. |
+| `risky` | Paths where a mistake costs a lot, such as `src/payments/`. A task that owns one needs `proof` files: `no_proof_reason` is not enough. `approve` marks it `RISKY`, and warns if the review is off. `plan` has the review agent look at its tests. |
 
 | Key of an entry in `agents` | Meaning |
 |---|---|
@@ -299,10 +403,13 @@ Make add.sh print the sum of its two arguments.
 
 ## Commands
 
-Build with `go build ./cmd/draoi`. Run it inside your repo.
+Run them inside your repo.
 
 | Command | What it does |
 |---|---|
+| `draoi init` | [Sets up the repo](#init). Needs a terminal. |
+| `draoi doctor` | [Checks the setup](#doctor). Needs a terminal only when it has to ask. |
+| `draoi plan [--small] <text>\|<file>\|-` | [Drafts a goal](#plan) from an issue. Needs a terminal. |
 | `draoi approve <goal>` | Shows the goal and asks. Needs a terminal. |
 | `draoi run <goal>` | Works on the approved goal until it is accepted, blocked, out of budget or stopped. |
 | `draoi status <goal>` | Says where the goal stands, which findings are open or waived, and what to do next. Changes nothing. |
@@ -314,15 +421,15 @@ Build with `go build ./cmd/draoi`. Run it inside your repo.
 | Exit code | Meaning |
 |---|---|
 | 0 | Success. For `run`, only an accepted goal. |
-| 1 | Blocked, `verify` failed, or you said no at approval or gave no reason to `waive`. |
-| 2 | Wrong usage, a mistake in the files or in a config, the goal needs approving again, or there is nothing to waive. |
-| 3 | A problem with the environment, git, the lock or the agent, such as one that is not installed or a review that failed twice, or anything else. |
+| 1 | Blocked, `verify` failed, you said no, or you gave no reason to `waive`. For `plan`: no draft was good enough, the draft does not fit your checkout, or the work needs several tasks. |
+| 2 | Wrong usage, no terminal, a mistake in the files or in a config, the goal needs approving again, or there is nothing to waive. Also `init` in a repo that has a config, and `plan` in one that has none. |
+| 3 | `doctor` found a problem. For the rest: a problem with the environment, git, the lock or the agent, such as one that is not installed or a review that failed twice, or anything else. |
 | 4 | Out of budget. |
 | 130 | Stopped by a signal. A run that also removed the approval exits with 2. |
 
 ### After an upgrade
 
-This version uses more agents than earlier ones, so a goal that an older one approved needs approving again: `run` exits with 2 and says so. `approve` also adds the new file names to an older `.draoi/.gitignore`. Goals now get a review unless `GOAL.md` says `review: off`. If accepted work has no review on record, `approve` warns you before the question. A yes then accepts that work without a review, if its check still passes.
+Approve each of your goals again, once. Until you do, `run` exits with 2 and says so. `approve` also adds the new file names to an older `.draoi/.gitignore`. Goals now get a review unless `GOAL.md` says `review: off`. If accepted work has no review on record, `approve` warns you before the question. A yes then accepts that work without a review, if its check still passes.
 
 ## Failures it is tested against
 
@@ -356,13 +463,24 @@ The tests are in [`internal/engine`](internal/engine).
 | | The builder gets stuck | The takeover agent starts from the approved work. If it gets stuck too, blocked | `TestTakeover_SameFailureTwice`, `TestTakeover_AlsoStuck` |
 | | A finding is waived and the work fails a check | Blocked | `TestWaive_CheckStillDecides` |
 | | Refused work, run by `verify`, writes a waiver for itself | `verify` puts the saved reviews back | `TestVerify_ForgedWaiver` |
+| | You say no to what `doctor` or `plan` would run | Nothing runs, exit 1 | `TestDoctor_Consent`, `TestPlan_NothingRunsBeforeConsent` |
+| | `init` runs in a repo that has a config | Nothing is changed, exit 2 | `TestInit_NeverOverwrites` |
+| | The check of a draft passes already, or fails for another reason | The planner is told why and tries again | `TestPlan_BadDraft` |
+| | The planner writes no good draft in three tries | Your checkout stays as it was, exit 1 | `TestPlan_NeverFixed` |
+| | The planner leaves no valid file, fails or takes too long | A second try, then exit 3 | `TestPlan_SecondTry` |
+| | The planner changes files outside its goal | They are left out, and named | `TestPlan_StaysInItsFiles` |
+| | A draft would overwrite a file with uncommitted changes | Nothing is written, and the draft is kept elsewhere | `TestPlan_UncommittedChanges` |
+| | A file of the draft cannot be written | The files before it are taken back | `TestPlan_HalfWritten` |
+| | Your `HEAD` moves while `plan` works | Nothing is written, and the draft is kept elsewhere | `TestPlan_HeadMoved` |
+| | The tests of a risky draft miss a bug | The planner improves them once. `approve` shows what is still missed | `TestPlan_Risky` |
+| | A limit is reached when only the review is missing | Approving with a higher limit keeps the work | `TestApprove_AfterLimit` |
+| | The check leaves a link to a file elsewhere as an artifact | It is not followed. The report says so | `TestRun_KeepsArtifacts` |
 
 ## Not built yet
 
 - More than one task in a goal, and tasks in parallel.
-- The `plan` role. You can set it, but nothing uses it.
+- `plan --large`, for a goal with several tasks, and `plan --goal`. Both are refused.
 - Built-in support for Cursor.
-- `init`. You write the files by hand.
 
 ## Why these choices
 
@@ -383,6 +501,8 @@ The tests are in [`internal/engine`](internal/engine).
 **Trust**
 
 - Draoi runs the repo's own shell commands. Running it on a repo you do not trust runs that repo's code. `verify` runs them without asking.
+- `doctor`, `plan` and the checks run the code in the repo. At your `HEAD` that can be an agent's earlier work. `doctor` does not watch saved approvals, so it would not notice if that code forged one. `plan` only warns if the approval or branch of a goal changed.
+- `plan` runs the check and the tests that the planner wrote before you have read them.
 - The reviewer's scripts run on your computer with your rights, as the checks do. `approve` says that they can come, but nobody is asked about each one.
 - Draoi does not sandbox agents. They run as you, with your files, ports, databases and network. Codex's own [sandbox](#codex) stops some writes and network use, but do not count on it to keep your files from being read. The worktrees of agents and checks share a parent folder. So a file that an agent writes next to its worktree can be read during a check by a tool that looks in parent folders for its settings.
 - Draoi detects changes to the repo's settings that can alter what git checks out or commits, to the goal branch and saved approval during a run, and to the proof files. It does not detect every write elsewhere.
@@ -390,7 +510,7 @@ The tests are in [`internal/engine`](internal/engine).
 - An agent that kills Draoi during its attempt can still forge the local approval, because it runs as you. After a `run` or `verify` that did not end by itself or with one Ctrl-C, such as after `kill -9`, run `draoi approve <goal>` again before the next `run`, and read the files and agents it shows. Reading the files on `draoi/<goal>` is not enough: the agent can also have changed your personal config, `~/.config/draoi/config.json` or `$XDG_CONFIG_HOME/draoi/config.json`, which says what runs as the agent, and forged an approval to match.
 - Whoever can write to `.draoi/` between runs can forge what is saved there, a review or a waiver included.
 - An agent or a check can change your personal config, which every goal in every repo uses. Draoi warns if the file changed during a run or during the check at approval, and each `approve` shows the agents before it asks. `verify` does not look at that file.
-- Where Draoi last left the goal branch, and where your `HEAD` was, are saved outside the repo, in one record per goal. It is `<goal>.json` in a folder for the repo under `~/.local/state/draoi`, or under `$XDG_STATE_HOME/draoi` if that variable is an absolute path. All worktrees of the repo share it, so a replaced task folder or another worktree does not lose it, and two worktrees cannot work on one goal at once. `approve`, `run` and `waive` need that folder. `verify` needs it only if there is a saved approval, and `status` never does.
+- Where Draoi last left the goal branch, and where your `HEAD` was, are saved [outside the repo](#files), in one record per goal. All worktrees of the repo share it, so a replaced task folder or another worktree does not lose it, and two worktrees cannot work on one goal at once. `init`, `doctor`, `plan`, `approve`, `run` and `waive` need that folder. `verify` needs it only if there is a saved approval, and `status` never does.
 - An agent runs as you, so it can still change or delete that record. A run puts its own record back once its processes have ended, if it can write there. An agent that makes the record's folder read-only can stop that, and the run then ends with an error; if the agent changed the record first, `approve` may miss a moved branch. A process that outlives the run, an agent that kills Draoi, or an agent working on another goal can still change it, and then `approve` may miss a moved branch. Code that a check runs in `verify` can too if the goal is not approved. If it is, `verify` puts the record back. `verify` does not watch your `HEAD`.
 - If the record is gone and the goal branch exists, Draoi does not guess: every `approve` warns until one succeeds. A repo that you moved or cloned has no record either. If the goal branch was dropped too, nothing says any more that your own branch moved.
 - An agent that changes your global git config, or puts a program such as `git` in a folder on your `PATH`, can still forge an approval. Draoi looks at neither.
@@ -399,11 +519,18 @@ The tests are in [`internal/engine`](internal/engine).
 
 **What a pass can hide**
 
+- `init` and `doctor` guess and try commands. They do not know whether a check is a good one. A check that tests nothing passes too.
 - Code the agent owns runs inside the check's process, so it can force a pass. A Go `TestMain` that exits 0 is one example. Read the change before you merge.
 - The reviewer is told to look for code written just to pass the check. But a review is a second look, not proof.
 - Draoi does not show the reviewer what the builder said, but the reviewer runs as you and could open the builder's log itself.
 - `verify` shows that the checks pass on a commit, not that the work went through approval.
 - The terminal check at approval stops pipes and files, but a program can fake a terminal.
+
+**Planning**
+
+- Keys that you type while the planner works can answer its next question. An answer is one line.
+- `plan` stops an agent only after 30 minutes per try. It has no dollar limit yet. It prints the cost of each try, if the agent reports one.
+- A `kill -9` of Draoi can leave the planning agent running, or part of a draft in your checkout as uncommitted files. Look at `git status` before you plan again.
 
 **Processes**
 
@@ -425,7 +552,7 @@ The tests are in [`internal/engine`](internal/engine).
 **Cost and logs**
 
 - Reviews cost money too. Every attempt that passes the checks gets one, unless it has the same files as work that a review refused, or whose findings you waived.
-- If a limit is reached when only the review is missing, the work is not lost, but not used either. Raising the limit needs a new approval, which starts from the approved work. The finished commit stays at the ref that the report names.
+- If a limit is reached when only the review is missing, raise it in `GOAL.md` and approve again. If you changed nothing but limits, agents and `review`, the approval keeps the finished work, and `approve` says so before it asks. The next run puts that work through the checks and a review again before any builder starts. Scripts of findings from before the approval are not run.
 - `budget_usd` works only if the agent reports its cost, and one attempt or review can go past it. Codex, your own commands and the scripted agent report none. Claude Code reports it at the end, so an attempt that is stopped before that, by a time limit or by you, adds nothing to the total. The report and `status` then say "at least", or "not reported" if no attempt reported a cost.
 - The cost comes from the agent's log. A process that the agent started and that writes there around the time of Claude Code's last line, or after it, can forge it.
 - Claude Code keeps its own record of each session under `~/.claude`.
@@ -444,7 +571,7 @@ go vet ./...
 go test -race -timeout 25m ./...
 ```
 
-The tests use real git in temporary folders, with no network and no model. Four more run Claude Code and Codex on tiny tasks, two of them with one building and the other reviewing. They use your logins and your real home folder: Draoi's cache folder and the agents' own session records. They cost money or usage, so they are skipped unless you ask for them: `DRAOI_LIVE=1 go test -count=1 -timeout 30m -run Live -v ./internal/agent/ ./cmd/draoi/`. There are no dependencies outside the Go standard library.
+The tests use real git in temporary folders, with no network and no model. Six more run Claude Code and Codex on tiny tasks: each alone, each building with the other reviewing, and each planning from an issue. They use your logins and your real home folder: Draoi's cache folder and the agents' own session records. They cost money or usage, so they are skipped unless you ask for them: `DRAOI_LIVE=1 go test -count=1 -timeout 60m -run Live -v ./internal/agent/ ./cmd/draoi/`. There are no dependencies outside the Go standard library.
 
 ## Credits
 
