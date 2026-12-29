@@ -168,7 +168,8 @@ func TestQuestionPrompt(t *testing.T) {
 	t.Parallel()
 	got := questionPrompt([]byte("the dogma\n"), "the issue")
 	inOrder(t, got, "the dogma", "\n## The issue\n", "never change", "  | the issue\n", skills.Text("grilling"), "```json\n", `{"questions": []}`)
-	wantAll(t, got, plan.QuestionsFile, fmt.Sprintf("At most %d questions, each at most %d KiB", plan.MaxQuestions, plan.MaxQuestion>>10), "Do not commit")
+	wantAll(t, got, plan.QuestionsFile, fmt.Sprintf("At most %d questions, each at most %d KiB", plan.MaxQuestions, plan.MaxQuestion>>10), "Do not commit",
+		"only what the issue asks", "Do not ask about behaviour that the issue does not mention, unless the work cannot be right without the answer")
 }
 
 func TestDraftPrompt(t *testing.T) {
@@ -179,6 +180,7 @@ func TestDraftPrompt(t *testing.T) {
 		"\n## Rules\n", "\n## The files\n", skills.Text("to-spec"), skills.Text("tdd"))
 	wantAll(t, got, plan.DraftFile, "must fail now", "  | the setup\n", "  | the check\n", "- src/pay/\n", "- ci/\n", "no install step", "## Assumptions", "Do not commit", "review: off", ".draoi-review/",
 		"requirements:", "covers:", "expect_failure:", "proof:", "owns:", "artifacts:")
+	wantAll(t, got, "Plan only what the issue and the answers ask", "leaves a choice open, or there is no answer, take the smallest reading", "Add no requirement or behaviour", "and what you left out in GOAL.md, under the heading `## Assumptions`")
 	lacks(t, got, "asked for one task")
 
 	bare := draftPrompt(nil, contract.Config{}, "the issue", nil, nil, true)

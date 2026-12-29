@@ -161,6 +161,7 @@ func questionPrompt(dogma []byte, issue string) string {
 	b.WriteString(`
 ## Rules
 - The only file you may write is ` + "`" + plan.QuestionsFile + "`" + `.
+- The plan will hold only what the issue asks. Do not ask about behaviour that the issue does not mention, unless the work cannot be right without the answer. That goes for the design tree below too.
 - Do not commit.
 - Do not change git settings.
 
@@ -215,7 +216,8 @@ func draftPrompt(dogma []byte, cfg contract.Config, issue string, questions, ans
 - Do not commit.
 - Do not run "git init" or change git settings.
 - The task's check must fail now, and for the stated reason: because the work is missing, and not because of a typo, a missing tool or a test that cannot start. Run it and see it fail, if you can.
-- Say what you assumed in GOAL.md, under the heading ` + "`## Assumptions`" + `, one line each.
+- Plan only what the issue and the answers ask. Where an answer leaves a choice open, or there is no answer, take the smallest reading of the issue. Add no requirement or behaviour that they do not ask for, and no test for one.
+- Say what you assumed and what you left out in GOAL.md, under the heading ` + "`## Assumptions`" + `, one line each.
 
 ## Size
 `)
@@ -237,7 +239,7 @@ requirements:
   - R2: add.sh refuses what is not a number, with exit code 2
 ---
 ## Problem Statement
-add.sh drops the minus sign, so totals with refunds are too high.
+add.sh drops the minus sign, so totals with refunds are too high. It also counts text as 0, which hides typing errors.
 
 ## Solution
 add.sh gives the right sum for negative numbers too, and refuses other text instead of counting it as 0.
