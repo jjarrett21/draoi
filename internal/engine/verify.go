@@ -25,6 +25,15 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 	if err != nil {
 		return false, needsApproval{err}
 	}
+	// Before any git call: a checkout can run a filter that an agent wrote.
+	ctx, seal := newGuard(ctx, store.Open(repo.Root, goalID), goalID)
+	defer warnSettings(repo, out)()
+	defer seal.cancel()
+	defer func() {
+		if err = seal.leave(err); err != nil {
+			passed = false
+		}
+	}()
 	files, err := readContract(repo.Root, g)
 	if err != nil {
 		return false, needsApproval{err}
@@ -51,13 +60,6 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 		fmt.Fprintf(out, "  %s check: %s\n", c.kind, name(c.command))
 	}
 
-	ctx, seal := newGuard(ctx, store.Open(repo.Root, goalID), goalID)
-	defer seal.cancel()
-	defer func() {
-		if err = seal.leave(err); err != nil {
-			passed = false
-		}
-	}()
 	passed = true
 	for _, c := range checks {
 		log, err := os.CreateTemp("", "draoi-verify-*")

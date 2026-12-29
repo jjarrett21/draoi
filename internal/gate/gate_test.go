@@ -702,6 +702,10 @@ func TestCheck_SetupTextCannotSatisfyExpectFailure(t *testing.T) {
 	if b, err := io.ReadAll(io.NewSectionReader(log, 0, 100)); err != nil || string(b) != "why it broke\n" || log == old {
 		t.Errorf("log = %q, %v", b, err)
 	}
+	// It can lie in a temporary folder that other users can read.
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("log: %v, %v", info.Mode(), err)
+	}
 }
 
 func TestCheck_DirtySetupIsEnvironment(t *testing.T) {

@@ -230,6 +230,14 @@ func (s *Store) SeeApproval() Seen {
 	return Seen{there: err == nil, data: string(b), Err: err}
 }
 
+// PutBackApproval saves the bytes of seen again, if it is a file that was read.
+func (s *Store) PutBackApproval(seen Seen) error {
+	if !seen.there {
+		return nil
+	}
+	return writeAtomic(s.approvalFile(), []byte(seen.data))
+}
+
 // approvalBytes returns the saved approval as it is on disk. It never follows a
 // link there, never waits on a pipe, and refuses a file too large to be one.
 func (s *Store) approvalBytes() ([]byte, error) {

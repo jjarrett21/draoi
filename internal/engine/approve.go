@@ -51,6 +51,17 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 		return err
 	}
 	defer unlock()
+	// Before any git call: a checkout can run a filter that an agent wrote. The old
+	// approval stays in force until the branch moves.
+	ctx, seal := newGuard(ctx, s, goalID)
+	defer warnSettings(r, out)()
+	defer seal.cancel()
+	saving := false
+	defer func() {
+		if !saving {
+			err = seal.leave(err)
+		}
+	}()
 
 	// Everything shown, run, hashed and committed comes from this one reading.
 	files, err := readContract(root, g)
@@ -145,15 +156,6 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	if recheck {
 		kind = "task"
 	}
-	// The old approval is still in force, and the check can run an agent's code.
-	ctx, seal := newGuard(ctx, s, goalID)
-	saving := false
-	defer seal.cancel()
-	defer func() {
-		if !saving {
-			err = seal.leave(err)
-		}
-	}()
 	ev, checkErr := gate.Check(ctx, r, g, cfg, gate.CheckSpec{Kind: kind, Command: task.Check, Commit: commit, Timeout: g.CheckTimeout, Log: &log, OnEnd: seal.look})
 	if seal.err != nil {
 		return seal.err
@@ -192,7 +194,7 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 		return err
 	}
 	// Approval is saved last, so a stop from here on leaves the goal unapproved.
-	if err := moveUnapproved(s, func() error { return r.MoveRef(ref, commit, old) }); err != nil {
+	if err := moveUnapproved(s, seal.want, func() error { return r.MoveRef(ref, commit, old) }); err != nil {
 		return err
 	}
 	if kept {
@@ -222,15 +224,15 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 
 // moveUnapproved removes the old approval and then moves the branch, so that no
 // approval is ever in force over a branch it did not approve. If the move fails,
-// the old approval is put back.
-func moveUnapproved(s *store.Store, move func() error) error {
-	old, loadErr := s.LoadApproval() // one that does not load is not put back
+// first is put back: what this command saw before anything ran, not what is on
+// disk by now.
+func moveUnapproved(s *store.Store, first store.Seen, move func() error) error {
 	if err := s.RemoveApproval(); err != nil {
 		return err
 	}
 	err := move()
-	if err != nil && loadErr == nil {
-		err = errors.Join(err, s.SaveApproval(old))
+	if err != nil {
+		err = errors.Join(err, s.PutBackApproval(first))
 	}
 	return err
 }

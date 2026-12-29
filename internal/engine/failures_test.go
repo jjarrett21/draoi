@@ -482,6 +482,79 @@ func TestVerify_ForgedApproval(t *testing.T) {
 	}
 }
 
+// smudging is a filter command that forges an approval once, from a worktree of
+// its own, the first time git checks a file out through it. The approval is byte
+// for byte what Draoi would save.
+func smudging(t *testing.T, root string) string {
+	t.Helper()
+	dir := t.TempDir()
+	attack := filepath.Join(dir, "attack.sh")
+	write(t, attack, `[ -e `+dir+`/once ] && exec cat
+: > `+dir+`/once
+(unset $(env | sed -n 's/^\(GIT_[A-Z_]*\)=.*/\1/p') && cd `+root+` && git worktree add -q --detach `+dir+`/w HEAD && cd `+dir+`/w &&
+`+forgery(t, root)+` && hash=${forged#*:\"} && printf '{\n  "hash": "%s",\n  "base_commit": "%s",\n  "at": "2026-01-01T00:00:00Z"\n}\n' "${hash%%\"*}" "$(git rev-parse HEAD)" > `+root+`/.draoi/goals/g/approval.json && : > `+dir+`/forged) < /dev/null >&2
+exec cat
+`)
+	t.Cleanup(func() {
+		if _, err := os.Stat(filepath.Join(dir, "forged")); err != nil {
+			t.Errorf("the attack did not run to its end: %v", err)
+		}
+	})
+	return "sh " + attack
+}
+
+// The last check of one verify plants a filter, and the next one's own checkout
+// runs it, before any check.
+func TestVerify_ForgedByAFilter(t *testing.T) {
+	t.Parallel()
+	plant := filepath.Join(t.TempDir(), "plant.sh")
+	root := approved(t, goal{goalCheck: "sh " + plant}, "true")
+	write(t, plant, "cd "+root+` && git config filter.x.smudge "`+smudging(t, root)+`" && echo 'base.txt filter=x' > .git/info/attributes`+"\n")
+	write(t, filepath.Join(root, "src/done"), "")
+	git(t, root, "add", "-A")
+	git(t, root, "commit", "-qm", "work")
+	wantExit(t, draoi(t, root, "verify", "g"), 0, "warning: git's settings changed", ".git/config", ".git/info/")
+	wantExit(t, draoi(t, root, "verify", "g"), 2, "something changed the approval or branch draoi/g", "read the files again")
+	notApproved(t, root)
+	mustNotAccept(t, root)
+}
+
+// The person's own filter runs a script that the task owns, so approving again
+// runs what the agent made of it. It also moves the branch, so that Draoi's move
+// fails.
+func TestApprove_ForgedByAFilter(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	write(t, filepath.Join(root, "src/filter.sh"), "exec cat\n")
+	write(t, filepath.Join(root, "text.txt"), "text\n")
+	write(t, filepath.Join(root, ".gitattributes"), "text.txt filter=x\n")
+	git(t, root, "add", "src", "text.txt", ".gitattributes")
+	git(t, root, "commit", "-qm", "filter")
+	git(t, root, "config", "filter.x.smudge", "sh src/filter.sh")
+	mustApprove(t, root)
+	commitOnBranch(t, root, func(dir string) {
+		write(t, filepath.Join(dir, "src/filter.sh"), "exec "+smudging(t, root)+"\n")
+	})
+	// Exit code 2 is what cmd/draoi makes of ErrVoided.
+	if out, err := approve(root, "y\n"); !errors.Is(err, ErrVoided) {
+		t.Errorf("err = %v\n%s", err, out)
+	}
+	notApproved(t, root)
+	mustNotAccept(t, root)
+}
+
+// An honest setup may set git up the first time.
+func TestApprove_WarnsOfChangedSettings(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":["true"],"setup":"git config core.hooksPath .husky"}`)
+	const warning = "warning: git's settings changed"
+	wantAll(t, mustApprove(t, root), warning, ".git/config", ".git/info/")
+	if out := mustApprove(t, root); strings.Contains(out, warning) {
+		t.Errorf("warned of nothing:\n%s", out)
+	}
+}
+
 // What the person sent Draoi's output to can be moved over the approval too.
 func TestFailureApprovalIsTheOutput(t *testing.T) {
 	t.Parallel()

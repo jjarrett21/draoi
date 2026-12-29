@@ -311,7 +311,8 @@ func checkSetup(ctx context.Context, r gitx.Repo, cfg contract.Config, dir strin
 }
 
 // replaceLog puts a new file that holds src at the path of log. The old one is not
-// written to: setup could have moved it to where the approval is.
+// written to: setup could have moved it to where the approval is. Its mode stays
+// 0600, since path can be in a temporary folder that other users can read.
 func replaceLog(log **os.File, src io.Reader) error {
 	path := (*log).Name()
 	f, err := os.CreateTemp(filepath.Dir(path), ".draoi-tmp-*") // ignored by git
@@ -319,9 +320,6 @@ func replaceLog(log **os.File, src io.Reader) error {
 		return err
 	}
 	_, err = io.Copy(f, src)
-	if err == nil {
-		err = f.Chmod(0o644)
-	}
 	if err == nil {
 		err = os.Rename(f.Name(), path)
 	}

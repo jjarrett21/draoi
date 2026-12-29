@@ -194,6 +194,18 @@ func TestInheritedGitVariablesDropped(t *testing.T) {
 	}
 }
 
+// A git that exits 0 and says nothing has not named a commit.
+func TestResolve_EmptyAnswer(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	if at, err := (Repo{Root: dir}).Resolve("HEAD"); err == nil || errors.Is(err, ErrNoRef) {
+		t.Errorf("Resolve = %q, %v", at, err)
+	}
+}
+
 func TestResolve(t *testing.T) {
 	r := newRepo(t)
 	h := head(t, r)

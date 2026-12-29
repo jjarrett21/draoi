@@ -192,7 +192,7 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 
 - Git filters, ssh and signing that prompt on the terminal do not work during Draoi commands. Use an ssh agent or a keychain.
 - The settings check covers the repo's `core`, `filter`, `diff`, `merge`, `include`, `submodule` and `extensions` settings, `.git/info/attributes` and `.git/info/exclude`. It does not cover your global git config, or the default global ignore and attributes files. A file named by `core.excludesFile` or `core.attributesFile` is covered.
-- A `setup` command that changes those settings can stop a run.
+- A `setup` command that changes those settings can stop a run. `approve` and `verify` only warn when they change.
 - When the goal check fails, the goal is blocked, but `draoi/<goal>` already holds the work that passed the task check.
 - Runs leave refs under `refs/draoi/<goal>/`, one for each attempt that was committed.
 - Edits inside an initialised submodule are not captured.

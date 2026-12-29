@@ -175,6 +175,9 @@ func (r Repo) verify(rev string) (string, error) {
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
 		return "", fmt.Errorf("%w: %s", ErrNoRef, rev)
 	}
+	if err == nil && !fullHash.MatchString(out) {
+		err = fmt.Errorf("git rev-parse %s: not a hash: %q", rev, out)
+	}
 	return out, err
 }
 

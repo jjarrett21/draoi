@@ -2,7 +2,11 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 
+	"github.com/jjarrett21/draoi/internal/gitx"
 	"github.com/jjarrett21/draoi/internal/store"
 )
 
@@ -40,4 +44,18 @@ func (g *guard) leave(err error) error {
 		return g.err
 	}
 	return err
+}
+
+// warnSettings returns a function that warns if git's settings are no longer what
+// they were. An honest setup can change them, so it is no more than a warning.
+func warnSettings(r gitx.Repo, out io.Writer) func() {
+	before, err := r.SettingsFingerprint()
+	return func() {
+		after, err2 := r.SettingsFingerprint()
+		if err := errors.Join(err, err2); err != nil {
+			fmt.Fprintf(out, "warning: could not tell whether git's settings changed: %s\n", name(err.Error()))
+		} else if after != before {
+			fmt.Fprintf(out, "warning: git's settings changed meanwhile. Unless you or an honest setup did that, look at %s\n", settingsFiles)
+		}
+	}
 }

@@ -734,8 +734,10 @@ func TestRun_InterruptedAgainAtTheEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Without a child before sleep: a sh that is interrupted while it waits for one
+	// carries on if the child had already ended, and then exits 0.
 	slow, waiting := filepath.Join(dir, "slow"), filepath.Join(dir, "waiting")
-	script := "#!/bin/sh\nif [ -f " + slow + " ]; then case \"$*\" in *rev-parse*refs/heads/draoi/g*) touch " + waiting + "; exec sleep 5;; esac; fi\nexec " + real + " \"$@\"\n"
+	script := "#!/bin/sh\nif [ -f " + slow + " ]; then case \"$*\" in *rev-parse*refs/heads/draoi/g*) : > " + waiting + "; exec sleep 5;; esac; fi\nexec " + real + " \"$@\"\n"
 	// Written by a child: see TestFailure11_KilledAndResumed.
 	if out, err := exec.Command("sh", "-c", `printf %s "$1" > "$0" && chmod 755 "$0"`, filepath.Join(dir, "git"), script).CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)

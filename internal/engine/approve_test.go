@@ -797,13 +797,35 @@ func TestMoveUnapproved_PuttingBackFails(t *testing.T) {
 	root, _ := newRepo(t)
 	mustApprove(t, root)
 	moveErr := errors.New("move failed")
-	err := moveUnapproved(store.Open(root, "g"), func() error {
+	s := store.Open(root, "g")
+	err := moveUnapproved(s, s.SeeApproval(), func() error {
 		write(t, filepath.Join(root, ".draoi/goals/g/approval.json/x"), "")
 		return moveErr
 	})
 	wantError(t, err, "move failed", "approval.json")
 	if !errors.Is(err, moveErr) {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// Only the approval that was first seen is put back, whatever is there by then.
+func TestMoveUnapproved_PutsBackTheFirstSeen(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	mustApprove(t, root)
+	approval, head := read(t, filepath.Join(root, ".draoi/goals/g/approval.json")), tip(t, root)
+	s := store.Open(root, "g")
+	for _, first := range []store.Seen{s.SeeApproval(), {}} {
+		if err := s.SaveApproval(store.Approval{Hash: "forged"}); err != nil {
+			t.Fatal(err)
+		}
+		err := moveUnapproved(s, first, func() error { return errors.New("move failed") })
+		wantError(t, err, "move failed")
+		if first.Same(store.Seen{}) {
+			notApproved(t, root)
+		} else {
+			intact(t, root, approval, head)
+		}
 	}
 }
 
