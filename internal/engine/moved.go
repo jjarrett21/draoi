@@ -150,10 +150,12 @@ func showBranch(out io.Writer, r gitx.Repo, g contract.Goal, cfg contract.Config
 	// The merge base alone misses a branch that was moved back in, or along with,
 	// the person's own history.
 	from := []string{left}
-	if known != "" && known != old {
+	recorded := known != ""
+	if recorded && known != old {
 		at, err := r.Resolve(known)
 		switch {
 		case errors.Is(err, gitx.ErrNoRef):
+			recorded = false
 			fmt.Fprintf(out, "WARNING: Draoi's record has it at %s, a commit that is no longer there, so what changed since cannot be listed. It is now at %s.\n", name(known), old)
 		case err != nil:
 			return err
@@ -162,6 +164,16 @@ func showBranch(out io.Writer, r gitx.Repo, g contract.Goal, cfg contract.Config
 			if at != left {
 				from = append(from, at)
 			}
+		}
+	}
+	also := "it also changes files"
+	if !recorded {
+		if known == "" {
+			fmt.Fprintln(out, "\nWARNING: Draoi has no record of where it left this branch, so it cannot tell which commits are its own.")
+		}
+		// The merge base shows nothing for a branch that was moved back.
+		if also = "compared with your HEAD, it has other versions of files"; left != head {
+			from = append(from, head)
 		}
 	}
 	changes := map[string]string{}
@@ -176,18 +188,20 @@ func showBranch(out io.Writer, r gitx.Repo, g contract.Goal, cfg contract.Config
 				changes[p] = what
 			}
 		}
-		if len(found) > 0 {
+		if len(found) > 0 || !recorded && commit == head {
 			read += readWith(commit, old)
 		}
 	}
 	outside, owned := split(changes, g, cfg)
 	if len(outside) > 0 {
-		fmt.Fprintf(out, "\nWARNING: it also changes files that the task does not own. No scope check has covered them:\n%s", strings.Join(outside, ""))
+		fmt.Fprintf(out, "\nWARNING: %s that the task does not own. No scope check has covered them:\n%s", also, strings.Join(outside, ""))
 	}
 	if len(owned) > 0 {
 		fmt.Fprintf(out, "\nFiles it changes that the task owns:\n%s", strings.Join(owned, ""))
 	}
-	if len(changes) == 0 {
+	if len(changes) == 0 && !recorded {
+		fmt.Fprintf(out, "No other file differs from your HEAD. That says nothing if your HEAD was moved too: look at \"git log draoi/%s\".\n", g.ID)
+	} else if len(changes) == 0 {
 		fmt.Fprintf(out, "Compared with commit %s, it changes no files besides the ones shown above.\n", strings.Join(from, " and with "))
 		return nil
 	}
@@ -199,6 +213,9 @@ func showBranch(out io.Writer, r gitx.Repo, g contract.Goal, cfg contract.Config
 	fmt.Fprintf(out, "%s\n  git branch -D draoi/%s\n", start, g.ID)
 	if len(outside) > 0 { // again, since a long list can have pushed the first one off the screen
 		fmt.Fprintf(out, "\nWARNING: files outside what the task owns: %d. They are listed above. Read them before you say yes.\n", len(outside))
+	}
+	if !recorded {
+		fmt.Fprintln(out, "\nWARNING: Draoi cannot tell which commits on this branch are its own. Read the changes before you say yes.")
 	}
 	return nil
 }

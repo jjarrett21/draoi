@@ -88,6 +88,58 @@ func TestFailureMovedToOldHistory(t *testing.T) {
 	}
 }
 
+// The record of where Draoi left the branch goes with the task's folder.
+func TestFailureTaskFolderReplaced(t *testing.T) {
+	t.Parallel()
+	const rewind = "git update-ref " + branch + " main~2"
+	replace := func(root string) string {
+		tasks := filepath.Join(root, ".draoi/goals/g/tasks")
+		return "mkdir " + tasks + "/u && cp " + tasks + "/t/TASK.md " + tasks + "/u/ && rm -r " + tasks + "/t"
+	}
+	for name, c := range map[string]struct {
+		script func(root string) string
+		person bool
+		listed bool // the change shows, since HEAD does not have it too
+	}{
+		"by the person": {func(string) string { return rewind }, true, true},
+		"by the agent":  {func(root string) string { return rewind + " && " + replace(root) }, false, true},
+		"and main moved along": {func(string) string {
+			return commitWeak + " && git update-ref refs/heads/main HEAD && git update-ref " + branch + " HEAD"
+		}, true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := library(t, c.script)
+			wantExit(t, draoi(t, root, "run", "g"), 2, "the approval was removed")
+			if c.person {
+				if out, err := exec.Command("sh", "-c", replace(root)).CombinedOutput(); err != nil {
+					t.Fatalf("%v\n%s", err, out)
+				}
+			} else {
+				// Draoi saved its state there, and the error has the person delete that.
+				_, err := approve(root, "n\n")
+				wantError(t, err, "tasks/t")
+				if err := os.RemoveAll(filepath.Join(root, ".draoi/goals/g/tasks/t")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			shown := asked(t, root)
+			wantAll(t, shown, "WARNING: Draoi has no record of where it left this branch, so it cannot tell which commits are its own.",
+				"  git --no-replace-objects diff --text --no-ext-diff --no-textconv "+git(t, root, "rev-parse", "HEAD")+" "+tip(t, root)+"\n",
+				"git branch -D draoi/g", "\n\nWARNING: Draoi cannot tell which commits on this branch are its own. Read the changes before you say yes.\n")
+			if c.listed {
+				wantAll(t, shown, "  changed: lib.sh\n", reminder)
+			}
+			lacks(t, shown, "changes no files")
+			if at := tip(t, root); c.listed {
+				lacks(t, shown, at+" "+at) // that would show nothing
+			}
+			git(t, root, "branch", "-D", "draoi/g")
+			lacks(t, asked(t, root), "no record")
+		})
+	}
+}
+
 func TestFailureMovedHeadToo(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
@@ -151,7 +203,9 @@ func TestApprove_LostRecord(t *testing.T) {
 	root := library(t, func(string) string { return "true" })
 	const gone = "1234567890123456789012345678901234567890"
 	setState(t, root, func(st *store.TaskState) { st.Tip = gone })
-	wantAll(t, asked(t, root), "WARNING: Draoi's record has it at "+gone+", a commit that is no longer there")
+	shown := asked(t, root)
+	wantAll(t, shown, "WARNING: Draoi's record has it at "+gone+", a commit that is no longer there", "WARNING: Draoi cannot tell which commits on this branch are its own.")
+	lacks(t, shown, "changes no files")
 }
 
 // Approving runs the check, which can be an agent's code.
