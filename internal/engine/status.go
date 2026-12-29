@@ -123,7 +123,7 @@ func (r *run) standing() (status, next string, err error) {
 			return "the task check passed, but the goal check has not passed on branch draoi/" + r.g.ID, run, nil
 		}
 		return "accepted, by the saved evidence (\"draoi run " + r.g.ID + "\" runs the checks again)",
-			"look over branch draoi/" + r.g.ID + " and merge it", nil
+			merge(r.g), nil
 	}
 	limit := ""
 	switch {

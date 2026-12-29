@@ -37,6 +37,16 @@ What the check said about that work:
 
 That output goes into the second attempt's prompt. The second scripted attempt fixes the script and is accepted.
 
+The accepted work is on the branch `draoi/add`. To merge it, run this in the `project` folder inside the demo folder:
+
+```
+git add -- .draoi 'add_test.sh'
+git commit -m "Goal add"
+git merge draoi/add
+```
+
+[Merging](#merging) says why there are three steps.
+
 ## How a run works
 
 1. You write a goal and a task: what to do, a check command, the files the agent may change, and the proof files (usually tests) it may not change.
@@ -47,11 +57,24 @@ That output goes into the second attempt's prompt. The second scripted attempt f
 6. A failure is given to the next attempt. That attempt starts from the failed work, or from the goal branch if the work broke a rule.
 7. The task is blocked when its attempts are used up, or when two in a row leave the same files or fail the same way.
 
-Draoi never merges or pushes. Your checkout is left as it was, apart from Draoi's files under `.draoi/`. Look over the branch and merge it yourself.
+Draoi never merges or pushes. Your checkout is left as it was, apart from Draoi's files under `.draoi/`. Look over the branch and [merge it](#merging) yourself.
 
 If the files you approved change, `run` stops until you approve again. Once setup, an agent or a check has run, Draoi looks again before the run ends. If something else has moved the goal branch or changed the saved approval, it removes the approval and exits with code 2. It also compares the saved approval as soon as each of those processes ends. Read the files before you approve again.
 
 If a run is killed, the next `run` stops what was left running and carries on. If it finds that the goal branch is not where the killed run could have left it, it removes the approval too.
+
+## Merging
+
+The goal branch holds the files under `.draoi/` and the proof files as you approved them. Git refuses to merge a branch over files that you have not committed, and Draoi adds one itself, `.draoi/.gitignore`. So commit them first, at the top of your repo:
+
+```
+git diff HEAD...draoi/<goal>
+git add -- .draoi <proof files>
+git commit -m "Goal <goal>"
+git merge draoi/<goal>
+```
+
+If git finds nothing to commit, go on to the merge. The report and `draoi status <goal>` give the last three commands with the names filled in.
 
 ## Claude Code
 
