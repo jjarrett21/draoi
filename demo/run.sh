@@ -2,7 +2,7 @@
 # Builds draoi and runs it on a tiny project in a new temporary folder. The agent
 # is scripted: no model is called. You answer the approval question.
 set -eu
-here=$(cd "$(dirname "$0")" && pwd -P)
+here=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 tmp=${TMPDIR:-/tmp}
 work=$(mktemp -d "${tmp%/}/draoi-demo.XXXXXX")
 trap 'printf "\nThe demo folder is %s\nDelete it when you are done.\n" "$work"' EXIT

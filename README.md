@@ -40,7 +40,7 @@ That output goes into the second attempt's prompt. The second scripted attempt f
 ## How a run works
 
 1. You write a goal and a task: what to do, a check command, the files the agent may change, and the proof files (usually tests) it may not change.
-2. `draoi approve <goal>` shows you those files and every command that will run, and asks. On a yes it commits them to the branch `draoi/<goal>` and runs the check there, before any work. The check must fail, with the text you said to expect. If it passes, or fails for another reason, the approval is refused.
+2. `draoi approve <goal>` shows you those files and every command that will run, and asks. On a yes it commits those files, runs the check on that commit before any work, and only then points the branch `draoi/<goal>` at it. The check must fail, with the text you said to expect. If it passes, or fails for another reason, the approval is refused and the branch does not move. With `baseline: pass` the check must pass instead. When you approve again after a task was accepted, work that still passes stays accepted.
 3. `draoi run <goal>` gives the agent a new git worktree and the task.
 4. When the agent stops, Draoi commits what it left. A change to proof files, to `.draoi/`, or outside the files the task owns fails the attempt.
 5. Draoi runs the check in another new worktree of that commit. A pass moves `draoi/<goal>` to the commit. Then the goal check runs on the branch.
@@ -49,7 +49,9 @@ That output goes into the second attempt's prompt. The second scripted attempt f
 
 Draoi never merges or pushes. Your checkout is left as it was, apart from Draoi's files under `.draoi/`. Look over the branch and merge it yourself.
 
-If the files you approved change, `run` stops until you approve again. If a run is killed, the next `run` stops what was left running and carries on.
+If the files you approved change, `run` stops until you approve again. Once setup, an agent or a check has run, Draoi looks again before the run ends. If something else has moved the goal branch or changed the saved approval, it removes the approval and exits with code 2. Read the files before you approve again.
+
+If a run is killed, the next `run` stops what was left running and carries on. If it finds that the goal branch is not where the killed run could have left it, it removes the approval too.
 
 ## Files
 
@@ -105,7 +107,7 @@ Make add.sh print the sum of its two arguments.
 | `fake_script` | List of shell commands for `fake`: one per attempt, and the last one repeats. |
 | `setup` | Command run in a new worktree before each check and attempt. It must leave no changed or unignored files. |
 | `env` | Names of extra environment variables to pass in. Otherwise commands get only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG` and `TERM`. |
-| `protected` | Paths named under their own heading when an attempt changes them without owning them. Every change outside `owns` is rejected anyway, so this only changes the message. |
+| `protected` | Paths that owning a folder around them does not open up. A protected path may change only if an `owns` entry that covers it is itself inside a protected pattern. |
 | `model`, `allowed_tools` | Meant for `claude`. Shown at approval, not used yet. |
 
 ## Commands
@@ -128,11 +130,11 @@ Build with `go build ./cmd/draoi`. Run it inside your repo.
 | 2 | Wrong usage, or the files need fixing or approving again. |
 | 3 | A problem with the environment, git, the lock or the agent, or anything else. |
 | 4 | Out of budget. |
-| 130 | Stopped by a signal. |
+| 130 | Stopped by a signal. A run that also removed the approval exits with 2. |
 
 ## Failures it is tested against
 
-Each row is a test in [`internal/engine/failures_test.go`](internal/engine/failures_test.go). Each one checks the outcome, the reason shown, and that the goal branch did not take bad work.
+Each row that names a test has it in [`internal/engine/failures_test.go`](internal/engine/failures_test.go). Each test checks the outcome, the reason shown, and that the bad work was not accepted.
 
 | # | What goes wrong | What happens | Test |
 |---|---|---|---|
@@ -142,13 +144,14 @@ Each row is a test in [`internal/engine/failures_test.go`](internal/engine/failu
 | 4 | Work is marked done, but its saved evidence is for an older commit | Not reported as accepted. You are asked to approve again | `TestFailure04_StaleEvidence` |
 | 5 | The task is edited after approval | Stops before any agent starts | `TestFailure05_ContractEdited` |
 | 6 | The check passes before any work, or fails for another reason | Approval refused | `TestFailure06_BadBaseline` |
-| 7 | Needs more than one task | Not covered | none |
-| 8 | Needs more than one task | Not covered | none |
+| 7 | Two tasks claim the same files | Not covered yet: needs more than one task | none |
+| 8 | Two tasks pass alone and break together | Not covered yet: needs more than one task | none |
 | 9 | The agent makes the same wrong change twice | Blocked after two | `TestFailure09_NoProgress` |
 | 10 | The agent or the check hangs, with a child process | Attempt fails, the child is stopped | `TestFailure10_Hangs` |
 | 11 | Draoi is killed during the agent, during the check, or just before the branch moves | The next run finishes, and no failed attempt is counted | `TestFailure11_KilledAndResumed` |
 | 12 | The time or money limit is reached | Out of budget, exit 4 | `TestFailure12_BudgetOut` |
 | 13 | The agent's command is missing or exits with an error | Stops with exit 3, and no failed attempt is counted | `TestFailure13_AgentBroken` |
+| | The agent weakens the files, commits them to the goal branch and writes an approval to match | The approval is removed, exit 2, and nothing is accepted | `TestFailureForgedApproval` |
 
 ## Not built yet
 
@@ -167,7 +170,9 @@ Each row is a test in [`internal/engine/failures_test.go`](internal/engine/failu
 
 - Draoi runs the repo's own shell commands. Running it on a repo you do not trust runs that repo's code. `verify` runs them without asking.
 - Agents are not sandboxed. They run as you, with your files, ports, databases and network.
-- Draoi detects changes to the repo's git settings, the goal branch and the proof files. It does not detect every write elsewhere.
+- Draoi detects changes to the repo's settings that can alter what git checks out or commits, to the goal branch and saved approval during a run, and to the proof files. It does not detect every write elsewhere.
+- It does not check remotes, credentials, aliases, or hooks in `.git/hooks`. A hook that an agent leaves there runs the next time you use git yourself.
+- An agent that kills Draoi during its attempt can still forge the local approval, because it runs as you. After any stop you did not cause, read the approved files on `draoi/<goal>` before running again.
 
 **What a pass can hide**
 
@@ -178,12 +183,15 @@ Each row is a test in [`internal/engine/failures_test.go`](internal/engine/failu
 **Processes**
 
 - A process that leaves its process group can outlive a run. One that does could forge the local approval or state.
-- If `approve` is killed, its check can keep running.
+- If `approve` or `verify` is killed, its check can keep running.
+- If a killed run left processes whose group leader has since gone, Draoi cannot stop them safely. It only warns.
 
 **Git**
 
-- The settings comparison does not cover your global git config, or the default global ignore and attributes files. A file named by `core.excludesFile` or `core.attributesFile` is covered.
-- A `setup` command that changes the repo's git settings can stop a run.
+- The settings check covers the repo's `core`, `filter`, `diff`, `merge`, `include`, `submodule` and `extensions` settings, `.git/info/attributes` and `.git/info/exclude`. It does not cover your global git config, or the default global ignore and attributes files. A file named by `core.excludesFile` or `core.attributesFile` is covered.
+- A `setup` command that changes those settings can stop a run.
+- When the goal check fails, the goal is blocked, but `draoi/<goal>` already holds the work that passed the task check.
+- Runs leave refs under `refs/draoi/<goal>/`, one for each attempt that was committed.
 - Edits inside an initialised submodule are not captured.
 - An agent that runs `git init` in a new folder fails the attempt.
 - Draoi refuses a repo with `core.symlinks=false` that contains a symlink, and a repo whose line endings are not normalized.
