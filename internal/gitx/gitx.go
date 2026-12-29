@@ -34,6 +34,10 @@ type Repo struct{ Root string }
 
 var ErrNoRef = errors.New("no such ref")
 
+// ErrRefAbove means that a ref has the name of a folder above the ref asked for, so git
+// can keep no ref there. Its text says how to delete it.
+var ErrRefAbove = errors.New("a ref is in the way")
+
 // How long one git call may take: ReadLimit to read or list refs or resolve a commit,
 // WorkLimit for every other call. Variables so that tests need not wait.
 var (
@@ -189,8 +193,8 @@ func (r Repo) Resolve(ref string) (string, error) {
 }
 
 // CommitAt returns the commit whose hash is in ref, which Draoi wrote. ErrNoRef means
-// that nothing at all is there: whatever else there is, and a git that fails, is another
-// error.
+// that nothing at all is there and a ref can be made: whatever else there is, and a git
+// that fails, is another error.
 func (r Repo) CommitAt(ref string) (string, error) {
 	common, err := r.CommonDir()
 	if err != nil {
@@ -198,6 +202,9 @@ func (r Repo) CommitAt(ref string) (string, error) {
 	}
 	path := filepath.Join(common, filepath.FromSlash(ref))
 	if err := realFolders(filepath.Dir(path)); err != nil {
+		if aerr := r.above(ref); aerr != nil {
+			err = aerr
+		}
 		return "", err
 	}
 	refs, err := r.Refs(ref)
@@ -212,6 +219,9 @@ func (r Repo) CommitAt(ref string) (string, error) {
 		} else if err == nil || len(refs) > 0 {
 			return "", fmt.Errorf("%s is not a ref that git can read", path)
 		}
+		if err := r.above(ref); err != nil {
+			return "", err
+		}
 		return "", fmt.Errorf("%w: %s", ErrNoRef, ref)
 	}
 	if commit, err := r.Resolve(at); err != nil && !errors.Is(err, ErrNoRef) {
@@ -220,6 +230,29 @@ func (r Repo) CommitAt(ref string) (string, error) {
 		return "", fmt.Errorf("%s holds %s, which git does not find as a commit", ref, at)
 	}
 	return at, nil
+}
+
+// above returns ErrRefAbove if git lists a ref, packed or not, with the name of a folder
+// above ref. Draoi makes no such ref, so a person should see it: it is not deleted here.
+func (r Repo) above(ref string) error {
+	var parents []string
+	for i := strings.LastIndex(ref, "/"); i > len("refs"); i = strings.LastIndex(ref[:i], "/") {
+		parents = append(parents, ref[:i])
+	}
+	if len(parents) == 0 {
+		return nil
+	}
+	refs, err := r.Refs(parents[len(parents)-1]) // the topmost: git lists it and all below it
+	if err != nil {
+		return err
+	}
+	for _, parent := range parents {
+		if _, ok := refs[parent]; ok {
+			// --no-deref: a symbolic ref planted there must not take its target with it.
+			return fmt.Errorf("%w: %s is a ref that Draoi did not make, and git can keep no ref below it: look at it, then delete it with \"git update-ref --no-deref -d %s\"", ErrRefAbove, parent, parent)
+		}
+	}
+	return nil
 }
 
 func (r Repo) Tree(commit string) (string, error) { return r.verify(commit + "^{tree}") }

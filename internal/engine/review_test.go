@@ -1080,6 +1080,87 @@ func TestRun_NoFreeAttemptNumber(t *testing.T) {
 			}
 		})
 	}
+	// A ref named like a folder above the attempts: git can save no attempt until it is gone.
+	for _, ref := range []string{"refs/draoi/g/t", "refs/draoi/g", "refs/draoi"} {
+		for _, form := range []string{"packed", "loose", "symbolic"} {
+			t.Run(form+" "+ref, func(t *testing.T) {
+				t.Parallel()
+				root := approved(t, goal{}, good)
+				head := git(t, root, "rev-parse", "HEAD")
+				if form == "symbolic" { // deleting through it would delete the person's branch
+					git(t, root, "symbolic-ref", ref, git(t, root, "symbolic-ref", "HEAD"))
+				} else {
+					git(t, root, "update-ref", ref, "HEAD")
+				}
+				if form == "packed" {
+					git(t, root, "pack-refs", "--all")
+				}
+				_, calls, err := runGoal(t, root)
+				advice := "git update-ref --no-deref -d " + ref
+				wantError(t, err, ref+" is a ref", `"`+advice+`"`)
+				if !errors.Is(err, gate.ErrEnvironment) || calls != 0 || strings.Contains(err.Error(), "attempt numbers") {
+					t.Errorf("%v, %d agent calls", err, calls)
+				}
+				git(t, root, strings.Fields(advice)[1:]...)
+				if at := git(t, root, "rev-parse", "HEAD"); at != head {
+					t.Errorf("the advice moved HEAD to %q", at)
+				}
+				mustRun(t, root, Accepted, 1)
+			})
+		}
+	}
+}
+
+// A failing reviewer deletes attempt 1's ref and packs a ref above it. Whichever advice the
+// person follows, no builder is paid for nothing.
+func TestReview_PackedRefAboveTheAttempts(t *testing.T) {
+	t.Parallel()
+	const above = "refs/draoi/g"
+	for _, path := range []string{"the work is put back", "approved again"} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			fixed := filepath.Join(t.TempDir(), "fixed")
+			attack := "git update-ref -d " + theRef + "; git update-ref " + above + " HEAD; git pack-refs --all; "
+			root := approvedReview(t, goal{}, list(good), nil, list("if test -e "+fixed+"; then "+finds(t)+"; else "+attack+"exit 1; fi"))
+			builders := 0
+			stops := func(texts ...string) string {
+				t.Helper()
+				_, calls, out, err := runCrew(t, context.Background(), root)
+				wantError(t, err, texts...)
+				if !errors.Is(err, gate.ErrEnvironment) {
+					t.Errorf("not an environment error: %v", err)
+				}
+				builders += calls["first"] + calls["second"]
+				return out
+			}
+			wantAll(t, stops("agent rev"), "could not be put back")
+			if builders != 1 {
+				t.Fatalf("%d builders", builders)
+			}
+			write(t, fixed, "")
+			remove := "git update-ref --no-deref -d " + above
+			if path == "approved again" {
+				mustApprove(t, root)
+				stops(above+" is a ref", `"`+remove+`"`)
+				git(t, root, strings.Fields(remove)[1:]...)
+				wantRun(t, root, Accepted, 1, 0, 1)
+				return
+			}
+			ev, err := opened(root).LoadEvidence("t", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stops(above+" is a ref", `"`+remove+`"`)
+			git(t, root, strings.Fields(remove)[1:]...)
+			back := "git update-ref " + theRef + " " + ev.Commit
+			stops(`"` + back + `"`)
+			git(t, root, strings.Fields(back)[1:]...)
+			wantRun(t, root, Accepted, 0, 0, 1)
+			if builders != 1 {
+				t.Errorf("%d builders", builders)
+			}
+		})
+	}
 }
 
 func TestRun_OddNumbersInState(t *testing.T) {

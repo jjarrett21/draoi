@@ -270,9 +270,16 @@ func (r *run) remember() error {
 				continue
 			}
 			err = fmt.Errorf("it is gone, but attempt %d passed its check with commit %s", n, name(ev.Commit))
+			// Only a hash that git knows as a commit is fit for a command to copy.
+			if at, rerr := r.repo.Resolve(ev.Commit); rerr == nil && at == ev.Commit {
+				err = fmt.Errorf("%w, and \"git update-ref %s %s\" puts it back", err, r.attemptRef(n), at)
+			}
 		}
 		if gitx.Interrupted(err) {
 			return err
+		}
+		if errors.Is(err, gitx.ErrRefAbove) {
+			return fmt.Errorf("%w: %s, the work of attempt %d, cannot be read: %w; then run \"draoi run %s\" again", gate.ErrEnvironment, r.attemptRef(n), n, err, r.g.ID)
 		}
 		if err != nil {
 			return fmt.Errorf("%w: %s, the work of attempt %d, cannot be read: %w: run \"draoi run %s\" again; if this stays, \"draoi approve %s\" starts again from the approved work", gate.ErrEnvironment, r.attemptRef(n), n, err, r.g.ID, r.g.ID)
@@ -603,6 +610,9 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		}
 		if cerr := ctx.Err(); cerr != nil || gitx.Interrupted(err) {
 			return "", errors.Join(cerr, err)
+		}
+		if errors.Is(err, gitx.ErrRefAbove) { // the same for every number
+			return "", fmt.Errorf("%w: no attempt can be saved: %w; then run \"draoi run %s\" again", gate.ErrEnvironment, err, r.g.ID)
 		}
 		if n++; n > r.st.Attempt+maxSkipped {
 			return "", errors.Join(fmt.Errorf("%w: none of the %d attempt numbers from %d on is free: look at the refs in %s", gate.ErrEnvironment, maxSkipped, r.st.Attempt+1, r.attemptRefs()), err)
