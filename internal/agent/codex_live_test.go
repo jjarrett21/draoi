@@ -29,7 +29,7 @@ func TestLive_Codex(t *testing.T) {
 		"add.sh":                    "# prints nothing yet\n",
 		"add_test.sh":               "for c in '2 3 5' '-4 1 -3'; do\n\tset -- $c\n\tgot=$(sh add.sh \"$1\" \"$2\")\n\t[ \"$got\" = \"$3\" ] || { echo \"add $1 $2: got '$got', want $3\"; exit 1; }\ndone\n",
 		".draoi/config.json":        `{"agent":"codex"}`,
-		".draoi/goals/calc/GOAL.md": "---\ncheck: sh add_test.sh\nattempts: 2\nattempt_minutes: 5\nreview: off\n---\nA calculator.\n",
+		".draoi/goals/calc/GOAL.md": "---\ncheck: sh add_test.sh\nattempts: 1\nattempt_minutes: 5\nreview: off\n---\nA calculator.\n",
 		".draoi/goals/calc/tasks/add/TASK.md": "---\ncheck: sh add_test.sh\nexpect_failure: want 5\nproof:\n  - add_test.sh\nowns:\n  - add.sh\n---\n" +
 			"Make add.sh print the sum of its two arguments.\n",
 	} {

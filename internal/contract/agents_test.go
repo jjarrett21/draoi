@@ -201,12 +201,12 @@ func TestPersonal_OnlyAgentsAndRoles(t *testing.T) {
 		}
 	}
 	for body, want := range map[string]string{
-		`{"agent":"claude","roles":{}}`:                      `"roles"`,
-		`{"agent":"X y"}`:                                    `"X y"`,
-		`{"agents":{"x":{"use":"claude","env":["K=priv"]}}}`: `agent "x": "env" entry 1`,
+		`{"agent":"claude","roles":{}}`: `"roles"`,
+		`{"agent":"X y"}`:               `"X y"`,
+		`{"agents":{"x":{"use":"claude","env":["K=qzx-not-shown"]}}}`: `agent "x": "env" entry 1`,
 		`[]`: "config.json",
 	} {
-		if _, err := personalOf(t, body); err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "priv") {
+		if _, err := personalOf(t, body); err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "qzx-not-shown") {
 			t.Errorf("%s: %v", body, err)
 		}
 	}

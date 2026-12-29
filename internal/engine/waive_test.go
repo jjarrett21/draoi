@@ -405,7 +405,8 @@ func TestRun_SaveFailsWhileItEnds(t *testing.T) {
 			if what == "record" {
 				path = recordPath(root)
 			}
-			setReviewer(t, root, "rm -f "+shell(path)+"; mkdir -p "+shell(path)+"/x; exit 1")
+			// Until it holds: Draoi can save the file between the two commands.
+			setReviewer(t, root, "until rm -f "+shell(path)+"; mkdir -p "+shell(path)+"/x; do :; done; exit 1")
 			mustApprove(t, root)
 			wantExit(t, draoi(t, root, "run", "g"), 3)
 			if st := state(t, root); st.Settings == "" {

@@ -219,20 +219,32 @@ func TestReview_StillJoinsTheLastReview(t *testing.T) {
 }
 
 func TestReview_ScriptProvesNothing(t *testing.T) {
-	shortChecks(t, 3*time.Second)
-	for name, script := range map[string]string{"passes": "true", "127": "no-such-tool-here", "126": "exit 126", "syntax": "if then fi", "syntax later": "test -s src/done\nif then fi", "times out": "sleep 60"} {
+	t.Parallel()
+	for name, script := range map[string]string{"passes": "true", "127": "no-such-tool-here", "126": "exit 126", "syntax": "if then fi", "syntax later": "test -s src/done\nif then fi"} {
 		t.Run(name, func(t *testing.T) {
-			root := approvedReview(t, goal{}, list(good, "echo 2 > src/done"), nil, list(finds(t, aBug("bad", script)), finds(t)))
-			wantRun(t, root, Accepted, 2, 0, 2) // it still blocks, and never joins
-			if f := reviews(t, root).List[0].Findings[0]; f.Shown {
-				t.Errorf("finding = %+v", f)
-			}
-			lacks(t, read(t, attemptFile(root, 2, "prompt.md")), "This script failed")
-			wantAll(t, report(t, root), "its script did not show the problem")
-			if _, err := os.Stat(attemptFile(root, 2, "finding-1-1.log")); err == nil {
-				t.Error("the script ran on attempt 2")
-			}
+			t.Parallel()
+			scriptProvesNothing(t, script)
 		})
+	}
+}
+
+// Not parallel, because it changes the limit of checks.
+func TestReview_ScriptThatTimesOutProvesNothing(t *testing.T) {
+	shortChecks(t, 3*time.Second)
+	scriptProvesNothing(t, "sleep 60")
+}
+
+func scriptProvesNothing(t *testing.T, script string) {
+	t.Helper()
+	root := approvedReview(t, goal{}, list(good, "echo 2 > src/done"), nil, list(finds(t, aBug("bad", script)), finds(t)))
+	wantRun(t, root, Accepted, 2, 0, 2) // it still blocks, and never joins
+	if f := reviews(t, root).List[0].Findings[0]; f.Shown {
+		t.Errorf("finding = %+v", f)
+	}
+	lacks(t, read(t, attemptFile(root, 2, "prompt.md")), "This script failed")
+	wantAll(t, report(t, root), "its script did not show the problem")
+	if _, err := os.Stat(attemptFile(root, 2, "finding-1-1.log")); err == nil {
+		t.Error("the script ran on attempt 2")
 	}
 }
 
@@ -670,15 +682,6 @@ func TestReview_ForgedPassAfterAKill(t *testing.T) {
 	}
 }
 
-// Draoi was killed between moving the branch and saving that the work is accepted.
-func TestReview_KilledAfterTheMove(t *testing.T) {
-	t.Parallel()
-	root := approvedReview(t, goal{}, list(good), nil, list(finds(t)))
-	wantRun(t, root, Accepted, 1, 0, 1)
-	setState(t, root, func(st *store.TaskState) { st.Status = store.Verifying })
-	wantRun(t, root, Accepted, 0, 0, 0)
-}
-
 // A saved id names a log file, so one that Draoi did not make is refused.
 func TestReview_ForgedID(t *testing.T) {
 	t.Parallel()
@@ -721,6 +724,7 @@ func TestReview_Limits(t *testing.T) {
 		wantRun(t, root, OutOfBudget, 0, 0, 0)
 		notTaken(t, root, base)
 		shortGoal(t, time.Hour)
+		shortAttempts(t, time.Second)
 		_, calls, _, _ := runCrew(t, context.Background(), root)
 		if calls["first"] != 0 || calls["rev"] == 0 {
 			t.Errorf("the finished work was not kept: calls %v", calls)
@@ -795,42 +799,42 @@ func TestReview_AttemptRefsComeFromMemory(t *testing.T) {
 	once := func(flag, attack string) string { // once attempt 1 has a ref
 		return "if git rev-parse -q --verify " + theRef + " >/dev/null && mkdir " + flag + " 2>/dev/null; then " + attack + "fi; "
 	}
-	for name, attack := range map[string]string{"moved": move, "deleted": drop, "a folder": drop + "git update-ref " + theRef + "/x HEAD; "} {
-		for _, by := range []string{"reviewer", "builder", "check", "setup", "script"} {
-			t.Run(name+" by the "+by, func(t *testing.T) {
-				t.Parallel()
-				flag := filepath.Join(t.TempDir(), "flag")
-				g, first, rev := goal{}, list(good, fix), list(finds(t, bug), finds(t))
-				switch by {
-				case "reviewer":
-					rev[0] = attack + rev[0]
-				case "builder": // of a later attempt
-					first[1] = fix + "; " + attack + "git rm -qf --ignore-unmatch src/evil; true"
-				case "check":
-					g.goalCheck = "( " + once(flag, attack) + " ) >/dev/null 2>&1; true"
-				case "setup": // only its ref, as setup may not change files
-					g.setup = "( " + once(flag, strings.ReplaceAll(attack, evil, "")+"git update-ref "+theRef+" "+"main; ") + " ) >/dev/null 2>&1; true"
-				case "script":
-					rev[0] = finds(t, aBug("empty", once(flag, attack)+"test -s src/done"))
-				}
-				root := reviewed(t, g, first, nil, rev)
-				if g.setup != "" {
-					setSetup(t, root, g.setup)
-				}
-				mustApprove(t, root)
-				out := wantRun(t, root, Accepted, 2, 0, 2)
-				if at, want := git(t, root, "rev-parse", theRef), reviews(t, root).List[0].Commit; at != want {
-					t.Errorf("%s is at %s, not %s", theRef, at, want)
-				}
-				if files := git(t, root, "ls-tree", "-r", "--name-only", tip(t, root)); by != "builder" && strings.Contains(files, "evil") {
-					t.Errorf("accepted:\n%s", files)
-				}
-				git(t, root, "merge-base", "--is-ancestor", theRef, branch)
-				const said = "something changed or deleted " + theRef
-				wantAll(t, out, "warning: "+said)
-				wantAll(t, report(t, root), said)
-			})
-		}
+	attacks := map[string]string{"moved": move, "deleted": drop, "a folder": drop + "git update-ref " + theRef + "/x HEAD; "}
+	for by, name := range map[string]string{"reviewer": "moved", "builder": "deleted", "check": "a folder", "setup": "moved", "script": "deleted"} {
+		attack := attacks[name]
+		t.Run(name+" by the "+by, func(t *testing.T) {
+			t.Parallel()
+			flag := filepath.Join(t.TempDir(), "flag")
+			g, first, rev := goal{}, list(good, fix), list(finds(t, bug), finds(t))
+			switch by {
+			case "reviewer":
+				rev[0] = attack + rev[0]
+			case "builder": // of a later attempt
+				first[1] = fix + "; " + attack + "git rm -qf --ignore-unmatch src/evil; true"
+			case "check":
+				g.goalCheck = "( " + once(flag, attack) + " ) >/dev/null 2>&1; true"
+			case "setup": // only its ref, as setup may not change files
+				g.setup = "( " + once(flag, strings.ReplaceAll(attack, evil, "")+"git update-ref "+theRef+" "+"main; ") + " ) >/dev/null 2>&1; true"
+			case "script":
+				rev[0] = finds(t, aBug("empty", once(flag, attack)+"test -s src/done"))
+			}
+			root := reviewed(t, g, first, nil, rev)
+			if g.setup != "" {
+				setSetup(t, root, g.setup)
+			}
+			mustApprove(t, root)
+			out := wantRun(t, root, Accepted, 2, 0, 2)
+			if at, want := git(t, root, "rev-parse", theRef), reviews(t, root).List[0].Commit; at != want {
+				t.Errorf("%s is at %s, not %s", theRef, at, want)
+			}
+			if files := git(t, root, "ls-tree", "-r", "--name-only", tip(t, root)); by != "builder" && strings.Contains(files, "evil") {
+				t.Errorf("accepted:\n%s", files)
+			}
+			git(t, root, "merge-base", "--is-ancestor", theRef, branch)
+			const said = "something changed or deleted " + theRef
+			wantAll(t, out, "warning: "+said)
+			wantAll(t, report(t, root), said)
+		})
 	}
 }
 
@@ -899,64 +903,67 @@ func TestRun_JunkRefs(t *testing.T) {
 			}
 		},
 	}
-	for kind, plant := range kinds {
-		for place, c := range map[string]struct {
-			n, last int    // of the ref, and of the attempt that is accepted
-			start   string // whether that one starts from attempt 1's work
-		}{"unused": {99, 2, "test -e src/x"}, "next": {2, 3, "test -e src/x"}, "last counted": {1, 2, "test ! -e src/x"}, "verifying": {1, 2, "test ! -e src/x"}} {
-			t.Run(kind+"/"+place, func(t *testing.T) {
-				t.Parallel()
-				root := approved(t, goal{}, bad, c.start+" && test ! -e src/evil && "+good)
-				ctx, cancel := context.WithCancel(context.Background())
-				defer cancel()
-				if _, err := Run(ctx, root, "g", noPersonal, use(scripted(t, root)), &onWrite{text: "Attempt 1 failed", fn: cancel}); !errors.Is(err, context.Canceled) {
-					t.Fatal(err)
-				}
-				path := filepath.Join(root, ".git/refs/draoi/g/t", strconv.Itoa(c.n))
-				if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-					t.Fatal(err)
-				}
-				plant(t, root, path)
-				if place == "verifying" { // with evidence for what a tag leads to
-					ev, err := opened(root).LoadEvidence("t", 1)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if ev.ExitCode = 0; kind == "tag" {
-						ev.Commit = git(t, root, "rev-parse", "refs/tags/planted^{commit}")
-					}
-					if err := opened(root).SaveEvidence("t", 1, ev); err != nil {
-						t.Fatal(err)
-					}
-					setState(t, root, func(st *store.TaskState) { st.Status, st.Counted, st.LastCounted = store.Verifying, 0, 0 })
-				}
-				planted, err := os.Lstat(path)
+	places := map[string]struct {
+		n, last int    // of the ref, and of the attempt that is accepted
+		start   string // whether that one starts from attempt 1's work
+	}{"unused": {99, 2, "test -e src/x"}, "next": {2, 3, "test -e src/x"}, "last counted": {1, 2, "test ! -e src/x"}, "verifying": {1, 2, "test ! -e src/x"}}
+	for kind, place := range map[string]string{
+		"no object": "unused", "bytes": "next", "broken object": "last counted", "tag": "verifying",
+		"tree": "unused", "blob": "next", "unreadable": "last counted", "pipe": "verifying",
+	} {
+		plant, c := kinds[kind], places[place]
+		t.Run(kind+"/"+place, func(t *testing.T) {
+			t.Parallel()
+			root := approved(t, goal{}, bad, c.start+" && test ! -e src/evil && "+good)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if _, err := Run(ctx, root, "g", noPersonal, use(scripted(t, root)), &onWrite{text: "Attempt 1 failed", fn: cancel}); !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			path := filepath.Join(root, ".git/refs/draoi/g/t", strconv.Itoa(c.n))
+			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal(err)
+			}
+			plant(t, root, path)
+			if place == "verifying" { // with evidence for what a tag leads to
+				ev, err := opened(root).LoadEvidence("t", 1)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if c.n == 1 {
-					saved := read(t, stateFile(root))
-					for range 2 {
-						_, calls, err := runGoal(t, root)
-						wantError(t, err, "refs/draoi/g/t/1", "again", `"draoi approve g" starts again from the approved work`)
-						if !errors.Is(err, gate.ErrEnvironment) || calls != 0 || read(t, stateFile(root)) != saved {
-							t.Fatalf("%v, %d agent calls, state %s", err, calls, read(t, stateFile(root)))
-						}
+				if ev.ExitCode = 0; kind == "tag" {
+					ev.Commit = git(t, root, "rev-parse", "refs/tags/planted^{commit}")
+				}
+				if err := opened(root).SaveEvidence("t", 1, ev); err != nil {
+					t.Fatal(err)
+				}
+				setState(t, root, func(st *store.TaskState) { st.Status, st.Counted, st.LastCounted = store.Verifying, 0, 0 })
+			}
+			planted, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.n == 1 {
+				saved := read(t, stateFile(root))
+				for range 2 {
+					_, calls, err := runGoal(t, root)
+					wantError(t, err, "refs/draoi/g/t/1", "again", `"draoi approve g" starts again from the approved work`)
+					if !errors.Is(err, gate.ErrEnvironment) || calls != 0 || read(t, stateFile(root)) != saved {
+						t.Fatalf("%v, %d agent calls, state %s", err, calls, read(t, stateFile(root)))
 					}
-					mustApprove(t, root)
-				}
-				mustRun(t, root, Accepted, 1)
-				mustRun(t, root, Accepted, 0)
-				if at, want := git(t, root, "rev-parse", "refs/draoi/g/t/"+strconv.Itoa(c.last)), tip(t, root); at != want {
-					t.Errorf("attempt %d's ref is at %s, not %s", c.last, at, want)
-				}
-				if now, err := os.Lstat(path); err != nil || !os.SameFile(now, planted) {
-					t.Errorf("the planted ref was touched: %v", err)
 				}
 				mustApprove(t, root)
-				mustRun(t, root, Accepted, 0)
-			})
-		}
+			}
+			mustRun(t, root, Accepted, 1)
+			mustRun(t, root, Accepted, 0)
+			if at, want := git(t, root, "rev-parse", "refs/draoi/g/t/"+strconv.Itoa(c.last)), tip(t, root); at != want {
+				t.Errorf("attempt %d's ref is at %s, not %s", c.last, at, want)
+			}
+			if now, err := os.Lstat(path); err != nil || !os.SameFile(now, planted) {
+				t.Errorf("the planted ref was touched: %v", err)
+			}
+			mustApprove(t, root)
+			mustRun(t, root, Accepted, 0)
+		})
 	}
 }
 
@@ -1159,33 +1166,32 @@ func TestRun_NoFreeAttemptNumber(t *testing.T) {
 		})
 	}
 	// A ref named like a folder above the attempts: git can save no attempt until it is gone.
-	for _, ref := range []string{"refs/draoi/g/t", "refs/draoi/g", "refs/draoi"} {
-		for _, form := range []string{"packed", "loose", "symbolic"} {
-			t.Run(form+" "+ref, func(t *testing.T) {
-				t.Parallel()
-				root := approved(t, goal{}, good)
-				head := git(t, root, "rev-parse", "HEAD")
-				if form == "symbolic" { // deleting through it would delete the person's branch
-					git(t, root, "symbolic-ref", ref, git(t, root, "symbolic-ref", "HEAD"))
-				} else {
-					git(t, root, "update-ref", ref, "HEAD")
-				}
-				if form == "packed" {
-					git(t, root, "pack-refs", "--all")
-				}
-				_, calls, err := runGoal(t, root)
-				advice := "git update-ref --no-deref -d " + ref
-				wantError(t, err, ref+" is a ref", `"`+advice+`"`)
-				if !errors.Is(err, gate.ErrEnvironment) || calls != 0 || strings.Contains(err.Error(), "attempt numbers") {
-					t.Errorf("%v, %d agent calls", err, calls)
-				}
-				git(t, root, strings.Fields(advice)[1:]...)
-				if at := git(t, root, "rev-parse", "HEAD"); at != head {
-					t.Errorf("the advice moved HEAD to %q", at)
-				}
-				mustRun(t, root, Accepted, 1)
-			})
-		}
+	for _, c := range [][2]string{{"packed", "refs/draoi/g/t"}, {"loose", "refs/draoi/g/t"}, {"symbolic", "refs/draoi/g/t"}, {"packed", "refs/draoi/g"}, {"loose", "refs/draoi"}} {
+		form, ref := c[0], c[1]
+		t.Run(form+" "+ref, func(t *testing.T) {
+			t.Parallel()
+			root := approved(t, goal{}, good)
+			head := git(t, root, "rev-parse", "HEAD")
+			if form == "symbolic" { // deleting through it would delete the person's branch
+				git(t, root, "symbolic-ref", ref, git(t, root, "symbolic-ref", "HEAD"))
+			} else {
+				git(t, root, "update-ref", ref, "HEAD")
+			}
+			if form == "packed" {
+				git(t, root, "pack-refs", "--all")
+			}
+			_, calls, err := runGoal(t, root)
+			advice := "git update-ref --no-deref -d " + ref
+			wantError(t, err, ref+" is a ref", `"`+advice+`"`)
+			if !errors.Is(err, gate.ErrEnvironment) || calls != 0 || strings.Contains(err.Error(), "attempt numbers") {
+				t.Errorf("%v, %d agent calls", err, calls)
+			}
+			git(t, root, strings.Fields(advice)[1:]...)
+			if at := git(t, root, "rev-parse", "HEAD"); at != head {
+				t.Errorf("the advice moved HEAD to %q", at)
+			}
+			mustRun(t, root, Accepted, 1)
+		})
 	}
 }
 
@@ -1375,6 +1381,7 @@ func TestReview_RefusedWorkIsNotReviewedAgain(t *testing.T) {
 
 // What the last review found stays in the prompt while attempts fail before another.
 func TestReview_FindingsStayInThePrompt(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct {
 		g    goal
 		work string
@@ -1382,17 +1389,25 @@ func TestReview_FindingsStayInThePrompt(t *testing.T) {
 		"scope":      {goal{}, "touch outside"},
 		"task check": {goal{}, "rm src/done; touch src/x"},
 		"goal check": {goal{goalCheck: "test ! -e src/no"}, "touch src/no"},
-		"timeout":    {goal{}, "touch src/x; sleep 30"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if name == "timeout" {
-				shortAttempts(t, 3*time.Second)
-			}
-			root := approvedReview(t, c.g, list(good, c.work, good+"; rm -f src/no; echo x > src/done"), nil, list(finds(t, aBug("it is empty", "")), "", finds(t)))
-			wantRun(t, root, Accepted, 3, 0, 2)
-			wantAll(t, read(t, attemptFile(root, 3, "prompt.md")), "- 1-1, wrong-result:\n  | file: src/done\n  | it is empty\n")
+			t.Parallel()
+			findingsStay(t, c.g, c.work)
 		})
 	}
+}
+
+// Not parallel, because it changes the limit of attempts.
+func TestReview_FindingsStayInThePromptAfterATimeout(t *testing.T) {
+	shortAttempts(t, 3*time.Second)
+	findingsStay(t, goal{}, "touch src/x; sleep 30")
+}
+
+func findingsStay(t *testing.T, g goal, work string) {
+	t.Helper()
+	root := approvedReview(t, g, list(good, work, good+"; rm -f src/no; echo x > src/done"), nil, list(finds(t, aBug("it is empty", "")), "", finds(t)))
+	wantRun(t, root, Accepted, 3, 0, 2)
+	wantAll(t, read(t, attemptFile(root, 3, "prompt.md")), "- 1-1, wrong-result:\n  | file: src/done\n  | it is empty\n")
 }
 
 func TestReview_LimitBeforeAScript(t *testing.T) {

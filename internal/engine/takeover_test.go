@@ -186,9 +186,11 @@ func TestTakeover_SharesLimits(t *testing.T) {
 	})
 	t.Run("goal_minutes", func(t *testing.T) {
 		// The takeover's attempt fits in the whole limit, but not in what is left.
-		shortGoal(t, 12*time.Second)
-		root := crew(t, goal{}, []string{bad + "; sleep 3"}, []string{"sleep 9; " + good})
-		mustRunCrew(t, root, OutOfBudget, 2, 1)
+		shortGoal(t, time.Hour)
+		root := crew(t, goal{}, []string{bad}, []string{"sleep 60; " + good})
+		stopAt(t, root, "Taking over")
+		setState(t, root, func(st *store.TaskState) { st.ElapsedSec = (time.Hour - 10*time.Second).Seconds() })
+		mustRunCrew(t, root, OutOfBudget, 0, 1)
 		if st := state(t, root); !st.Takeover {
 			t.Errorf("state = %+v", st)
 		}

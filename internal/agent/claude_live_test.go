@@ -38,7 +38,7 @@ func TestLive_Claude(t *testing.T) {
 		"CLAUDE.local.md":           "The person's own, which git does not have.\n",
 		"calc_test.go":              "package calc\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif got := Add(2, 3); got != 5 {\n\t\tt.Errorf(\"Add(2, 3) = %d, want 5\", got)\n\t}\n\tif got := Add(-4, 1); got != -3 {\n\t\tt.Errorf(\"Add(-4, 1) = %d, want -3\", got)\n\t}\n}\n",
 		".draoi/config.json":        `{"agent":"claude","model":"haiku","allowed_tools":["Bash(go test:*)"]}`,
-		".draoi/goals/calc/GOAL.md": "---\ncheck: go vet ./... && go test -count=1 ./...\nbudget_usd: 0.10\nattempts: 2\nattempt_minutes: 5\nreview: off\n---\nA calculator.\n",
+		".draoi/goals/calc/GOAL.md": "---\ncheck: go vet ./... && go test -count=1 ./...\nbudget_usd: 0.10\nattempts: 1\nattempt_minutes: 5\nreview: off\n---\nA calculator.\n",
 		".draoi/goals/calc/tasks/add/TASK.md": "---\ncheck: go test -count=1 ./...\nexpect_failure: undefined: Add\nproof:\n  - calc_test.go\nowns:\n  - calc.go\n---\n" +
 			"Add a function Add(a, b int) int to calc.go that returns the sum of its arguments.\n",
 	} {
