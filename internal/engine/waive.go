@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -94,7 +95,7 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 		fmt.Fprintf(&shown, "Its script did not show the problem, so Draoi does not use it:\n%s", block([]byte(f.Script)))
 	}
 	shown.WriteString("\nWaiving it lasts until you approve the goal again. The checks and all other findings still count.\n")
-	reason, err := answer(ctx, in, out, append(shown.Bytes(), "Why is this finding wrong? (empty to stop) "...))
+	reason, err := answer(ctx, bufio.NewReader(in), out, append(shown.Bytes(), "Why is this finding wrong? (empty to stop) "...))
 	if err != nil {
 		return err
 	}

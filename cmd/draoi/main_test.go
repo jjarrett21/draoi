@@ -110,6 +110,8 @@ func TestRefusals(t *testing.T) {
 		{[]string{"waive", "g"}, 2, "draoi waive <goal> <finding>"},
 		{[]string{"waive", "g", "1-1", "x"}, 2, "usage"},
 		{[]string{"run", "g", "1-1"}, 2, "usage"},
+		{[]string{"init"}, 2, "terminal"},
+		{[]string{"init", "g"}, 2, "draoi init"},
 	} {
 		cmd := exec.Command(bin, c.args...)
 		cmd.Dir = dir
@@ -850,9 +852,14 @@ func TestVerify_IgnoresPersonalConfig(t *testing.T) {
 // yes runs cmd in a terminal where a person has typed y, and returns what it printed.
 func yes(t *testing.T, cmd *exec.Cmd) (string, error) {
 	t.Helper()
+	return typed(t, cmd, "y\n")
+}
+
+func typed(t *testing.T, cmd *exec.Cmd, text string) (string, error) {
+	t.Helper()
 	master, tty := terminal(t)
 	go io.Copy(io.Discard, master) // the echo, which a process waits on when it ends
-	if _, err := master.WriteString("y\n"); err != nil {
+	if _, err := master.WriteString(text); err != nil {
 		t.Fatal(err)
 	}
 	var out strings.Builder
@@ -860,6 +867,36 @@ func yes(t *testing.T, cmd *exec.Cmd) (string, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
 	err := cmd.Run()
 	return out.String(), err
+}
+
+func TestInit(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	git(t, root, "init", "-q")
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	onlyGit := t.TempDir()
+	if err := os.WriteFile(filepath.Join(onlyGit, "git"), []byte("#!/bin/sh\nexec '"+real+"' \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		path string
+		code int
+		want string
+	}{
+		{onlyGit, 3, "codex"},
+		{os.Getenv("PATH"), 0, "draoi doctor"},
+		{os.Getenv("PATH"), 2, "nothing was changed"},
+	} {
+		cmd := exec.Command(bin, "init")
+		cmd.Dir, cmd.Env = root, append(os.Environ(), "PATH="+c.path)
+		out, _ := typed(t, cmd, "make test\n\n\n")
+		if code := cmd.ProcessState.ExitCode(); code != c.code || !strings.Contains(out, c.want) {
+			t.Errorf("exit %d, want %d saying %q:\n%s", code, c.code, c.want, out)
+		}
+	}
 }
 
 // demo/run.sh as a person runs it, and what the README shows of it.

@@ -59,8 +59,12 @@ func run(args []string) int {
 		commands["waive"] = func(ctx context.Context, goalID string) error { return waive(ctx, goalID, finding) }
 		args = args[:2]
 	}
+	if len(args) == 1 && args[0] == "init" {
+		commands["init"] = setUp
+		args = append(args, "") // it has no goal
+	}
 	if len(args) != 2 || commands[args[0]] == nil {
-		fmt.Fprintln(os.Stderr, "usage: draoi approve|run|status|verify <goal>\n       draoi waive <goal> <finding>")
+		fmt.Fprintln(os.Stderr, "usage: draoi init\n       draoi approve|run|status|verify <goal>\n       draoi waive <goal> <finding>")
 		return 2
 	}
 	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
@@ -83,6 +87,13 @@ func person(command string) error {
 		return exit{2, fmt.Errorf("%s needs a terminal on standard input, so that a person answers", command)}
 	}
 	return nil
+}
+
+func setUp(ctx context.Context, _ string) error {
+	if err := person("init"); err != nil {
+		return err
+	}
+	return engine.Init(ctx, ".", os.Stdin, os.Stdout)
 }
 
 func waive(ctx context.Context, goalID, findingID string) error {

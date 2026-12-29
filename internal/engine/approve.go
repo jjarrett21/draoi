@@ -169,7 +169,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	if warning := unset(cfg, used...); warning != "" {
 		fmt.Fprintf(&shown, "\n%s", warning)
 	}
-	if err := ask(ctx, in, out, shown.Bytes()); err != nil {
+	if err := ask(ctx, bufio.NewReader(in), out, shown.Bytes()); err != nil {
 		return err
 	}
 	now, err := readContract(root, g)
@@ -748,7 +748,7 @@ func kind(a contract.Agent) string {
 }
 
 // ask writes shown and the question, and returns nil only for y or yes.
-func ask(ctx context.Context, in io.Reader, out io.Writer, shown []byte) error {
+func ask(ctx context.Context, in *bufio.Reader, out io.Writer, shown []byte) error {
 	line, err := answer(ctx, in, out, append(shown, "\nApprove and run these commands? [y/N] "...))
 	if err == nil && !strings.EqualFold(line, "y") && !strings.EqualFold(line, "yes") {
 		err = ErrDeclined
@@ -757,8 +757,9 @@ func ask(ctx context.Context, in io.Reader, out io.Writer, shown []byte) error {
 }
 
 // answer writes shown, which ends in a question, and returns the line that answers it.
-// It does not wait for input once ctx ends.
-func answer(ctx context.Context, in io.Reader, out io.Writer, shown []byte) (string, error) {
+// It does not wait for input once ctx ends. A command that asks more than once passes the
+// same in each time: it can hold the next answers already.
+func answer(ctx context.Context, in *bufio.Reader, out io.Writer, shown []byte) (string, error) {
 	// In one write, so that no answer counts if any of it was not shown.
 	if _, err := out.Write(shown); err != nil {
 		return "", fmt.Errorf("show what the question is about: %w", err)
@@ -766,7 +767,7 @@ func answer(ctx context.Context, in io.Reader, out io.Writer, shown []byte) (str
 	var line string
 	read := make(chan error, 1)
 	go func() {
-		text, err := bufio.NewReader(in).ReadString('\n')
+		text, err := in.ReadString('\n')
 		line = strings.TrimSpace(text)
 		read <- err
 	}()

@@ -76,7 +76,7 @@ func Load(root, goalID string) (Goal, Config, error) {
 		return Goal{}, Config{}, fmt.Errorf("goal name %q: use only a-z, 0-9 and -", goalID)
 	}
 	var errs []error
-	cfg, err := loadConfig(root)
+	cfg, err := LoadConfig(root)
 	errs = append(errs, err)
 	g, err := loadGoal(root, goalID, cfg.Check)
 	errs = append(errs, err)
@@ -113,7 +113,8 @@ func Load(root, goalID string) (Goal, Config, error) {
 	return g, cfg, nil
 }
 
-func loadConfig(root string) (Config, error) {
+// LoadConfig parses and validates the repo's config. root holds .draoi/.
+func LoadConfig(root string) (Config, error) {
 	var c Config
 	b, err := readRegular(root, configFile)
 	if err != nil {
