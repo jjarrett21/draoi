@@ -148,10 +148,10 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 	}
 	// Last, so that every way out of the run goes through it.
 	if r.ran {
-		r.warnOthers()
-	}
-	if r.ran && !errors.Is(err, ErrVoided) && !r.intact() {
-		return "", r.void(err)
+		if !errors.Is(err, ErrVoided) && !r.intact() {
+			outcome, err = "", r.void(err)
+		}
+		r.warnOthers() // after the approval is safe: looking at other goals can be slow
 	}
 	return outcome, err
 }

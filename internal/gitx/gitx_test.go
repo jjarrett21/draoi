@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -1171,5 +1174,92 @@ func TestCheckoutConflicts(t *testing.T) {
 	want := []string{"folder", "folder/f", "gone", "kind", "pair1", "pair2"}
 	if got := conflicts(); !slices.Equal(got, want) {
 		t.Errorf("conflicts = %q, want %q", got, want)
+	}
+}
+
+// A git call that does not end is stopped at its limit, with what it started.
+func TestRun_BlockedGitIsStopped(t *testing.T) {
+	r := newRepo(t)
+	read, work := ReadLimit, WorkLimit
+	ReadLimit, WorkLimit = time.Second, 2*time.Second
+	t.Cleanup(func() { ReadLimit, WorkLimit = read, work })
+	ends := func(t *testing.T, call func() error, texts ...string) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- call() }()
+		select {
+		case err := <-done:
+			for _, s := range texts {
+				if err == nil || !strings.Contains(err.Error(), s) {
+					t.Errorf("err = %v, want %q", err, s)
+				}
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("git was not stopped")
+		}
+	}
+
+	// Reading a pipe for a ref never returns.
+	pipe := filepath.Join(r.Root, ".git", "refs", "heads", "stuck")
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { unblock(pipe) })
+	ends(t, func() error { _, err := r.Resolve("refs/heads/stuck"); return err }, "rev-parse", "within 1s")
+	if err := os.Remove(pipe); err != nil {
+		t.Fatal(err)
+	}
+
+	child := filepath.Join(t.TempDir(), "child")
+	ends(t, func() error {
+		_, err := r.git("-c", "alias.hang=!sleep 30 & echo $! > "+child+"; wait", "hang")
+		return err
+	}, "hang", "within 2s")
+	b, err := os.ReadFile(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 1 {
+		t.Fatalf("pid %q: %v", b, err)
+	}
+	for began := time.Now(); syscall.Kill(pid, 0) == nil; time.Sleep(10 * time.Millisecond) {
+		if time.Since(began) > 5*time.Second {
+			syscall.Kill(pid, syscall.SIGKILL) // this test started it
+			t.Fatalf("process %d is still alive", pid)
+		}
+	}
+}
+
+// unblock lets a reader of a pipe that is still waiting finish.
+func unblock(pipe string) {
+	if f, err := os.OpenFile(pipe, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+		f.Close()
+	}
+}
+
+// git runs in its own process group, so an interrupt has to be passed on.
+func TestRun_InterruptReachesGit(t *testing.T) {
+	r := newRepo(t)
+	work := WorkLimit
+	WorkLimit = 20 * time.Second
+	t.Cleanup(func() { WorkLimit = work })
+	got := make(chan os.Signal, 1)
+	signal.Notify(got, os.Interrupt) // as the command does, so this process survives it
+	t.Cleanup(func() { signal.Stop(got) })
+	started := filepath.Join(t.TempDir(), "started")
+	go func() {
+		for {
+			if _, err := os.Stat(started); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		syscall.Kill(os.Getpid(), syscall.SIGINT)
+	}()
+	began := time.Now()
+	_, err := r.git("-c", "alias.hang=!: > "+started+"; exec sleep 30", "hang")
+	if err == nil || time.Since(began) > 10*time.Second {
+		t.Errorf("after %s: %v", time.Since(began), err)
 	}
 }

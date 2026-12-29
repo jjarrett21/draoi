@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/jjarrett21/draoi/internal/agent"
 	"github.com/jjarrett21/draoi/internal/contract"
+	"github.com/jjarrett21/draoi/internal/gitx"
 	"github.com/jjarrett21/draoi/internal/proc"
 	"github.com/jjarrett21/draoi/internal/store"
 )
@@ -270,6 +272,8 @@ func TestFailureForgedOtherGoal(t *testing.T) {
 		"pipe":                {"rm -f %s/approval.json && mkfifo %s/approval.json", good, Accepted, "h"},
 		"symlink, same bytes": {"mv %s/approval.json %s/moved && ln -s moved %s/approval.json", good, Accepted, "h"},
 		"blocked run":         {"rm -f %s/approval.json", bad, Blocked, "h"},
+		"folder a pipe":       {"mv %s %s.aside && mkfifo %s", good, Accepted, "h"},
+		"folder a link":       {"mv %s %s.aside && ln -s h.aside %s", good, Accepted, "h"},
 		"untouched":           {": %s", good, Accepted, ""},
 		"pipe from nothing":   {"mkdir %s/../i && mkfifo %s/../i/approval.json", good, Accepted, ""},
 	} {
@@ -296,6 +300,133 @@ func TestFailureForgedOtherGoal(t *testing.T) {
 			advice := "read its files and approve it again before you run it"
 			wantAll(t, out.String(), "warning: "+want, advice)
 			wantAll(t, report(t, root), want, advice)
+		})
+	}
+}
+
+// pipeAtRef is a script that puts a pipe where a goal branch's ref is, so that
+// git blocks on reading it.
+func pipeAtRef(root, goal string) string {
+	ref := filepath.Join(root, ".git/refs/heads/draoi", goal)
+	return "rm " + ref + " && mkfifo " + ref
+}
+
+func shortReads(t *testing.T) {
+	t.Helper()
+	was := gitx.ReadLimit
+	gitx.ReadLimit = 2 * time.Second
+	t.Cleanup(func() { gitx.ReadLimit = was })
+}
+
+// runFor runs root's goal "g" and fails if the run does not end.
+func runFor(t *testing.T, root string, out io.Writer) (Outcome, error) {
+	t.Helper()
+	a := scripted(t, root)
+	var outcome Outcome
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		outcome, err = Run(context.Background(), root, "g", use(a), out)
+	}()
+	select {
+	case <-done:
+		return outcome, err
+	case <-time.After(60 * time.Second):
+		t.Fatal("Run is blocked")
+		return "", nil
+	}
+}
+
+// attacked approves "g" with a fake agent that runs attack, made from root, and
+// also a second goal "h".
+func attacked(t *testing.T, attack func(root string) string) string {
+	t.Helper()
+	root := approved(t, goal{}, "true")
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(attack(root))+`]}`)
+	mustApprove(t, root)
+	second(t, root)
+	return root
+}
+
+// onWrite calls fn when text is first written.
+type onWrite struct {
+	strings.Builder
+	text string
+	fn   func()
+}
+
+func (w *onWrite) Write(p []byte) (int, error) {
+	n, err := w.Builder.Write(p)
+	if w.fn != nil && strings.Contains(w.String(), w.text) {
+		fn := w.fn
+		w.fn = nil
+		fn()
+	}
+	return n, err
+}
+
+// A pipe where git reads must not leave Draoi waiting with a forged approval in
+// place.
+func TestFailurePipeAtARef(t *testing.T) {
+	forge := func(root string) string {
+		return pipeAtRef(root, "h") + " && echo >> " + filepath.Join(root, ".draoi/goals/g/approval.json") + " && " + good
+	}
+	t.Run("another goal", func(t *testing.T) {
+		shortReads(t)
+		root := attacked(t, forge)
+		warned := false
+		out := &onWrite{text: "warning: goal h", fn: func() {
+			warned = true
+			notApproved(t, root) // before anything about another goal
+		}}
+		outcome, err := runFor(t, root, out)
+		if outcome != "" || !errors.Is(err, ErrVoided) || !warned {
+			t.Errorf("outcome %q, warned %v, %v\n%s", outcome, warned, err, out.String())
+		}
+		wantAll(t, report(t, root), "Outcome: error\n", "goal h: its approval or branch draoi/h changed")
+	})
+	t.Run("its own", func(t *testing.T) {
+		shortReads(t)
+		root := attacked(t, func(root string) string { return pipeAtRef(root, "g") + " && " + good })
+		outcome, err := runFor(t, root, &strings.Builder{})
+		wantError(t, err, "something changed the approval or branch draoi/g", "rev-parse", "within 2s")
+		if outcome != "" || !errors.Is(err, ErrVoided) {
+			t.Errorf("outcome %q, %v", outcome, err)
+		}
+		notApproved(t, root)
+		if r := report(t, root); strings.Contains(r, "accepted") {
+			t.Errorf("report:\n%s", r)
+		}
+	})
+	// The binary, with the limit it really has.
+	t.Run("exit code", func(t *testing.T) {
+		t.Parallel()
+		root := attacked(t, forge)
+		wantExit(t, draoi(t, root, "run", "g"), 2, "warning: goal h: its approval or branch draoi/h changed", "the approval was removed")
+		notApproved(t, root)
+	})
+}
+
+// A pipe where a folder of goals was must not block either.
+func TestFailurePipeForAGoalFolder(t *testing.T) {
+	t.Parallel()
+	for name, folder := range map[string]string{"all goals": ".draoi/goals", "this goal": ".draoi/goals/g"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := attacked(t, func(root string) string {
+				at := filepath.Join(root, folder)
+				return "mv " + at + " " + filepath.Join(root, "aside") + " && mkfifo " + at + " && " + good
+			})
+			out := &strings.Builder{}
+			outcome, err := runFor(t, root, out)
+			if outcome != "" || !errors.Is(err, ErrVoided) {
+				t.Errorf("outcome %q, %v", outcome, err)
+			}
+			wantError(t, err, "something changed the approval or branch draoi/g")
+			if folder == ".draoi/goals" && !strings.Contains(out.String(), "warning: goal h") {
+				t.Errorf("no warning:\n%s", out)
+			}
 		})
 	}
 }

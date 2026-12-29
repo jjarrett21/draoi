@@ -223,7 +223,8 @@ func (s *Store) ApprovalBytes() ([]byte, error) {
 
 // RemoveApproval leaves the goal unapproved.
 func (s *Store) RemoveApproval() error {
-	d, err := os.Open(s.dir)
+	// Never waits, even if a pipe is where the folder was.
+	d, err := os.OpenFile(s.dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}

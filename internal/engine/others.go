@@ -5,14 +5,24 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 
 	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/store"
 )
 
-// other is what a run can see of another goal's approval. Its zero value is a
-// goal with neither, which includes one whose approval cannot be read.
-type other struct{ approval, tip string }
+// other is what a run can see of another goal. Its zero value is a goal with no
+// approval or branch, which includes one where they cannot be read.
+type other struct {
+	approval, tip string
+	replaced      bool // its folder, or the one holding it, is something else now
+}
+
+// replaced reports whether path is there and is not a folder.
+func replaced(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && !info.IsDir()
+}
 
 // others reads every other goal under .draoi/goals, and those in known.
 func (r *run) others(known map[string]other) map[string]other {
@@ -20,9 +30,15 @@ func (r *run) others(known map[string]other) map[string]other {
 	for goal := range known {
 		names = append(names, goal)
 	}
-	entries, _ := os.ReadDir(filepath.Join(r.repo.Root, ".draoi", "goals")) // those in known are read anyway
-	for _, e := range entries {
-		names = append(names, e.Name())
+	goals := filepath.Join(r.repo.Root, ".draoi", "goals")
+	// Never waits, even if a pipe is where the folder was. A failure loses
+	// nothing: those in known are read anyway.
+	if f, err := os.OpenFile(goals, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0); err == nil {
+		entries, _ := f.ReadDir(-1)
+		f.Close()
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
 	}
 	found := map[string]other{}
 	for _, goal := range names {
@@ -37,7 +53,7 @@ func (r *run) others(known map[string]other) map[string]other {
 		if err != nil {
 			tip = ""
 		}
-		found[goal] = other{string(approval), tip}
+		found[goal] = other{string(approval), tip, replaced(goals) || replaced(filepath.Join(goals, goal))}
 	}
 	return found
 }

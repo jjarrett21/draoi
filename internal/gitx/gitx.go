@@ -17,17 +17,26 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Repo is a working tree of the user's repo. Root comes from Find.
 type Repo struct{ Root string }
 
 var ErrNoRef = errors.New("no such ref")
+
+// How long one git call may take: ReadLimit to read refs or resolve a commit,
+// WorkLimit for every other call. Variables so that tests need not wait.
+var (
+	ReadLimit = 10 * time.Second
+	WorkLimit = 10 * time.Minute
+)
 
 // testEnv lets tests cut off global and system config; inherited GIT_* cannot.
 var testEnv []string
@@ -49,6 +58,7 @@ var (
 )
 
 // run returns git's stdout without the final newline. Errors include its stderr.
+// It gives up at the call's limit and stops git and what git started.
 func run(dir string, env []string, args ...string) (string, error) {
 	cmd := exec.Command("git", slices.Concat(safety, args)...)
 	cmd.Dir = dir
@@ -61,10 +71,60 @@ func run(dir string, env []string, args ...string) (string, error) {
 	cmd.Env = append(append(cmd.Env, testEnv...), env...)
 	var out, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &stderr
-	if err := cmd.Run(); err != nil {
+	if err := wait(cmd, limit(args)); err != nil {
 		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
 	return strings.TrimSuffix(out.String(), "\n"), nil
+}
+
+// limit is how long git may take with args, which may start with global options.
+func limit(args []string) time.Duration {
+	i := 0
+	for i < len(args) && strings.HasPrefix(args[i], "-") {
+		if args[i] == "-c" {
+			i++
+		}
+		i++
+	}
+	if i < len(args) && args[i] == "rev-parse" {
+		return ReadLimit
+	}
+	return WorkLimit
+}
+
+// wait runs cmd for at most limit, in a process group of its own so that what it
+// starts can be stopped with it.
+func wait(cmd *exec.Cmd, limit time.Duration) error {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// The group no longer gets the terminal's signals, so they are passed on.
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		signals = append(signals, syscall.SIGHUP)
+	}
+	got := make(chan os.Signal, 1)
+	signal.Notify(got, signals...)
+	defer signal.Stop(got)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	late := time.After(limit)
+	for {
+		select {
+		case err := <-done:
+			return err
+		case s := <-got:
+			syscall.Kill(-cmd.Process.Pid, s.(syscall.Signal))
+		case <-late:
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			select {
+			case <-done:
+			case <-time.After(time.Second): // something left the group and holds the output
+			}
+			return fmt.Errorf("did not finish within %s", limit)
+		}
+	}
 }
 
 func (r Repo) git(args ...string) (string, error) { return run(r.Root, nil, args...) }
