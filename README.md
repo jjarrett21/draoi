@@ -361,6 +361,13 @@ The tests use real git in temporary folders, with no network and no model. Two m
 
 Draoi borrows folders as contracts from Interpretable Context Methodology (Van Clief and McDermott, arXiv 2603.16021), and enforces them. Some of what is planned next takes ideas from [jidoka](https://github.com/kwhitaker/jidoka).
 
+The prompts include adapted versions of these skills, each under the MIT licence. [`internal/skills`](internal/skills) holds each one with its licence, the commit it was taken from and what was changed.
+
+- `ponytail` by DietrichGebert, from [ponytail](https://github.com/DietrichGebert/ponytail): in every worker's prompt.
+- `verification-before-completion` by Jesse Vincent, from [superpowers](https://github.com/obra/superpowers): in every worker's prompt.
+- `diagnosing-bugs` by Matt Pocock, from [skills](https://github.com/mattpocock/skills): in a worker's prompt after a failure.
+- `code-review`, also by Matt Pocock and from there: for the planned review step.
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).

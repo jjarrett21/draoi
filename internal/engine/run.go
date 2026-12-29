@@ -533,7 +533,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		}
 		return "", err
 	}
-	text := prompt(r.dogma, r.task, r.st.LastFailure)
+	text := work{dogma: r.dogma, task: r.task, failure: r.st.LastFailure}.prompt()
 	if err := replace(filepath.Join(files, "prompt.md"), text); err != nil {
 		return "", err
 	}

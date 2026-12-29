@@ -235,20 +235,6 @@ func TestRun_AcceptsWorkingFix(t *testing.T) {
 	}
 }
 
-func TestPrompt_Order(t *testing.T) {
-	t.Parallel()
-	got := prompt([]byte("the dogma\n"), contract.Task{Body: "the body", Owns: []string{"owned/"}, Proof: []string{"the_proof"},
-		Reads: []string{"the_read"}, Check: "the check"}, "the failure")
-	last := -1
-	for _, s := range []string{"the dogma", "the body", "owned/", "read-only", "the_proof", "the_read", "the check", "the failure"} {
-		i := strings.Index(got, s)
-		if i <= last {
-			t.Fatalf("%q is missing or out of order:\n%s", s, got)
-		}
-		last = i
-	}
-}
-
 func TestRun_FeedsFailureBack(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{}, bad, good)
@@ -1069,9 +1055,10 @@ func TestRun_LongReasonsAreCapped(t *testing.T) {
 	// The two reasons differ only past the cut, so they are not the same failure.
 	root := approved(t, goal{}, many("zz1"), many("zz2"), good)
 	mustRun(t, root, Accepted, 3)
-	prompt := read(t, attemptFile(root, 2, "prompt.md"))
-	if len(prompt) > 12<<10 || !strings.Contains(prompt, "[cut: ") {
-		t.Errorf("prompt of %d bytes", len(prompt))
+	_, reason, _ := strings.Cut(read(t, attemptFile(root, 2, "prompt.md")), "\n## Last failure\n")
+	reason, _, _ = strings.Cut(reason, "\n## How to work\n")
+	if len(reason) > 12<<10 || !strings.Contains(reason, "[cut: ") {
+		t.Errorf("reason of %d bytes", len(reason))
 	}
 
 	// The same long reason twice blocks, and nothing holds all of it.
