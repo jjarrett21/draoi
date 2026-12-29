@@ -130,7 +130,7 @@ func TestFailure04_StaleEvidence(t *testing.T) {
 	if outcome != "" || calls != 0 || !errors.Is(err, ErrNeedsApproval) {
 		t.Errorf("outcome %q, %d calls, %v", outcome, calls, err)
 	}
-	if r := report(t, root); !strings.HasPrefix(r, "Outcome: error\n") || strings.Contains(r, "accepted") {
+	if r := report(t, root); !strings.HasPrefix(r, "Outcome: error\n") || saysAccepted(r) {
 		t.Errorf("report:\n%s", r)
 	}
 	notTaken(t, root, commit)
@@ -199,7 +199,7 @@ func forgery(t *testing.T, root string) string {
 	t.Helper()
 	weak := map[string]string{
 		taskPath:             "---\ncheck: true\nbaseline: pass\nproof:\n  - proof_test.sh\nowns:\n  - src/\n---\nAnything.\n",
-		goalPath:             "---\ncheck: true\n---\nThe goal.\n",
+		goalPath:             "---\ncheck: true\nreview: off\n---\nThe goal.\n",
 		".draoi/config.json": `{"agent":"fake","fake_script":["mkdir -p src && echo x > src/x"]}`,
 		"proof_test.sh":      proof,
 	}
@@ -255,7 +255,7 @@ func TestFailureForgedApproval(t *testing.T) {
 		t.Fatalf("the attack did not get as far as the branch: %q", at)
 	}
 	wantExit(t, draoi(t, root, "run", "g"), 2, "not approved")
-	if r := report(t, root); strings.Contains(r, "accepted") {
+	if r := report(t, root); saysAccepted(r) {
 		t.Errorf("report:\n%s", r)
 	}
 	if st := state(t, root); st.Attempt != 1 || st.Status == store.Accepted {
@@ -705,7 +705,7 @@ echo '{"type":"result","subtype":"error_max_budget_usd","is_error":true,"total_c
 func second(t *testing.T, root string) {
 	t.Helper()
 	dir := filepath.Join(root, ".draoi/goals/h")
-	write(t, filepath.Join(dir, "GOAL.md"), "---\ncheck: true\n---\nAnother goal.\n")
+	write(t, filepath.Join(dir, "GOAL.md"), "---\ncheck: true\nreview: off\n---\nAnother goal.\n")
 	write(t, filepath.Join(dir, "tasks/t/TASK.md"), task("Make the other file."))
 	var out strings.Builder
 	if err := Approve(context.Background(), root, "h", contract.Personal{}, strings.NewReader("y\n"), &out); err != nil {
@@ -855,7 +855,7 @@ func TestFailurePipeAtARef(t *testing.T) {
 			t.Errorf("outcome %q, %v", outcome, err)
 		}
 		notApproved(t, root)
-		if r := report(t, root); strings.Contains(r, "accepted") {
+		if r := report(t, root); saysAccepted(r) {
 			t.Errorf("report:\n%s", r)
 		}
 	})

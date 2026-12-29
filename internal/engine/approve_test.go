@@ -111,7 +111,7 @@ func newRepo(t *testing.T) (root, marker string) {
 	git(t, root, "add", "-A")
 	git(t, root, "commit", "-qm", "base")
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":["true"],"setup":"touch `+marker+`"}`+"\n")
-	write(t, filepath.Join(root, goalPath), "---\ncheck: true\n---\nThe goal.\n")
+	write(t, filepath.Join(root, goalPath), "---\ncheck: true\nreview: off\n---\nThe goal.\n")
 	write(t, filepath.Join(root, taskPath), task("Make the file."))
 	write(t, filepath.Join(root, "proof_test.sh"), proof)
 	return root, marker
@@ -564,7 +564,7 @@ func accepted(t *testing.T) (root string, s *store.Store, st store.TaskState) {
 func TestApprove_AcceptedStillPasses(t *testing.T) {
 	t.Parallel()
 	root, s, want := accepted(t)
-	write(t, filepath.Join(root, goalPath), "---\ncheck: true\nattempts: 5\n---\nThe goal.\n")
+	write(t, filepath.Join(root, goalPath), "---\ncheck: true\nreview: off\nattempts: 5\n---\nThe goal.\n")
 	mustApprove(t, root)
 	if st, err := s.LoadTask("t"); err != nil || st != want {
 		t.Errorf("state = %+v, %v; want %+v", st, err, want)
@@ -590,7 +590,7 @@ func TestApprove_AcceptedWithoutACost(t *testing.T) {
 	if err := s.SaveTask("t", st); err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(root, goalPath), "---\ncheck: true\nbudget_usd: 1\n---\nThe goal.\n")
+	write(t, filepath.Join(root, goalPath), "---\ncheck: true\nreview: off\nbudget_usd: 1\n---\nThe goal.\n")
 	mustApprove(t, root)
 	if s := status(t, root); strings.Contains(s, "could not be enforced") {
 		t.Errorf("status:\n%s", s)
@@ -1184,14 +1184,14 @@ func TestApprove_ShowsSetup(t *testing.T) {
 		"personal": {config: `{"agent":"claude"}`,
 			personal: `{"agents":{"mine":{"use":"claude","model":"m\u001b[2K","env":["MY_KEY"]},"other":{"use":"claude"}},"roles":{"build":"mine","review":"other","plan":"mine","takeover":"mine"}}`,
 			want: []string{"  agent: mine (claude, from your personal config), model \"m\\x1b[2K\"\n", "  extra environment variables, for this agent only: MY_KEY\n",
-				"  review: other (claude, from your personal config; " + none + ")\n"},
-			not: []string{"plan: ", "takeover: "}},
+				"  review: other (claude, from your personal config)\n"},
+			not: []string{none, "plan: ", "takeover: "}},
 		"other roles in full": {config: `{"agents":{"a":{"use":"claude"},"b":{"command":["tool","x\u001b y"],"env":["B_KEY"]},"c":{"use":"claude","model":"m","allowed_tools":["Read"]}},"roles":{"build":"a","plan":"b","review":"c","takeover":"b"}}`,
 			personal: `{"agents":{"c":{"use":"claude","model":"n","allowed_tools":["Bash(ls)"]}}}`,
 			want: []string{"  agent: a (claude, from the repo's config)\n" +
 				"  takeover: b (command, from the repo's config)\n" +
 				`  agent command: ["tool" "x\x1b y"]` + "\n  extra environment variables, for this agent only: B_KEY\n" +
-				"  review: c (claude, from your personal config; " + none + "), model n, allowed tools Bash(ls)\n"}},
+				"  review: c (claude, from your personal config), model n, allowed tools Bash(ls)\n"}},
 		"command": {config: `{"agents":{"x":{"command":["tool","a b\u001b[2K\n  setup: fake"]}}}`, personal: `{}`,
 			want: []string{"  agent: x (command, from the repo's config)\n", `  agent command: ["tool" "a b\x1b[2K\n  setup: fake"]` + "\n"},
 			not:  []string{none}},
@@ -1200,6 +1200,7 @@ func TestApprove_ShowsSetup(t *testing.T) {
 			t.Parallel()
 			root, _ := newRepo(t)
 			write(t, filepath.Join(root, ".draoi/config.json"), c.config)
+			write(t, filepath.Join(root, goalPath), "---\ncheck: true\n---\nThe goal.\n") // review is on
 			out := &strings.Builder{}
 			err := Approve(context.Background(), root, "g", personalAt(t, person(t, c.personal)), strings.NewReader("n\n"), out)
 			if !errors.Is(err, ErrDeclined) {

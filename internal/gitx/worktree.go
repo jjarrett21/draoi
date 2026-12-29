@@ -186,6 +186,18 @@ func under(dir, path string) string {
 	return first
 }
 
+// RemoveAll is os.RemoveAll where an agent may have taken away the permissions of
+// folders. It does not follow links.
+func RemoveAll(path string) error {
+	filepath.WalkDir(path, func(path string, d fs.DirEntry, err error) error {
+		if d != nil && d.IsDir() {
+			os.Chmod(path, 0o700) // a failure shows in os.RemoveAll
+		}
+		return nil
+	})
+	return os.RemoveAll(path)
+}
+
 // drop deletes the folder dir and every registration naming it or a folder in
 // it, whatever state the agent left them in. git's own remove refuses locked or
 // damaged worktrees. Registrations are chosen by what they name, never by their
@@ -195,14 +207,7 @@ func drop(common, dir string) error {
 	if err := realFolders(cache, cache+".locks", filepath.Join(common, "worktrees")); err != nil {
 		return err
 	}
-	// Agents can take away write permission. WalkDir does not follow links.
-	filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if d != nil && d.IsDir() {
-			os.Chmod(path, 0o700) // a failure shows in RemoveAll
-		}
-		return nil
-	})
-	if err := os.RemoveAll(dir); err != nil {
+	if err := RemoveAll(dir); err != nil {
 		return err
 	}
 	all, err := registrations(common)

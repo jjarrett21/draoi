@@ -29,7 +29,7 @@ func library(t *testing.T, script func(root string) string) (root string) {
 	}
 	git(t, root, "commit", "-q", "--allow-empty", "-m", "more")
 	write(t, filepath.Join(root, taskPath), "---\ncheck: sh lib.sh\nexpect_failure: not yet\nno_proof_reason: a test\nowns:\n  - src/\n---\nDo it.\n")
-	write(t, filepath.Join(root, goalPath), "---\ncheck: true\nattempts: 1\n---\nThe goal.\n")
+	write(t, filepath.Join(root, goalPath), "---\ncheck: true\nreview: off\nattempts: 1\n---\nThe goal.\n")
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(script(root))+`,`+quote(bad)+`]}`)
 	if out := mustApprove(t, root); strings.Contains(strings.ToLower(out), "warning") {
 		t.Fatalf("the first approval warns:\n%s", out)

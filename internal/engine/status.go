@@ -32,6 +32,11 @@ func Status(root, goalID string, personal contract.Personal, out io.Writer) erro
 	if r.st, err = r.s.LoadTask(r.task.ID); err != nil {
 		return err
 	}
+	if !g.ReviewOff {
+		if r.reviews, err = r.s.LoadReviews(r.task.ID); err != nil {
+			return err
+		}
+	}
 	status, next, err := r.standing()
 	if err != nil {
 		return err
@@ -54,6 +59,15 @@ func Status(root, goalID string, personal contract.Personal, out io.Writer) erro
 	fmt.Fprintf(out, "Cost: %s%s\n", cost, partly)
 	if st.Reason != "" && st.Status != store.Accepted {
 		fmt.Fprintf(out, "Last failure:\n%s", block([]byte(st.Reason)))
+	}
+	header := "Open findings:\n"
+	for i, rv := range r.reviews.List {
+		for _, f := range rv.Findings {
+			if f.Blocking() && fate(r.reviews, i, f) == "open" {
+				fmt.Fprintf(out, "%s  %s: %s in %s\n", header, name(f.ID), name(f.Kind), name(f.File))
+				header = ""
+			}
+		}
 	}
 	fmt.Fprintf(out, "Next: %s\n", next)
 	return nil
@@ -115,11 +129,21 @@ func (r *run) standing() (status, next string, err error) {
 				"look at " + settingsFiles + "; put them back, or if you want them as they are, " + approve, nil
 		}
 	}
+	limit := ""
+	switch {
+	case r.st.ElapsedSec >= goalLimit(r.g).Seconds():
+		limit = "goal_minutes"
+	case r.g.BudgetUSD > 0 && r.st.CostUSD >= r.g.BudgetUSD:
+		limit = "budget_usd"
+	}
 	switch r.st.Status {
 	case store.Running, store.Verifying:
+		if r.st.Status == store.Verifying && !r.g.ReviewOff && limit != "" { // nothing is left for a reviewer
+			return fmt.Sprintf("attempt %d is not finished, out of budget: %s is reached", r.st.Attempt, limit), raise(limit, r.g.ID), nil
+		}
 		return "possibly interrupted during " + during, run, nil
 	case store.Blocked:
-		return "blocked", retry(r.g.ID), nil
+		return "blocked", r.retry(), nil
 	}
 
 	tip, err := r.repo.Resolve(r.ref)
@@ -134,23 +158,19 @@ func (r *run) standing() (status, next string, err error) {
 		if err != nil || ev.Kind != "task" || !ev.Proves(tip, r.approval.Hash) {
 			return fmt.Sprintf("marked done, but the saved evidence does not prove branch draoi/%s at %s", r.g.ID, tip), approve, nil
 		}
+		if !r.lets(tip) {
+			return "marked done, but " + r.noReview(), approve, nil
+		}
 		goal, err := r.s.LoadGoalEvidence()
 		// A failure since this approval, on this commit, blocked the goal.
 		if err == nil && r.st.PID == 0 && goal.Kind == "goal" && goal.Commit == tip && goal.Start.After(r.approval.At) && !goal.Proves(tip, r.approval.Hash) {
-			return "blocked: the goal check failed on branch draoi/" + r.g.ID, retry(r.g.ID), nil
+			return "blocked: the goal check failed on branch draoi/" + r.g.ID, r.retry(), nil
 		}
 		if err != nil || goal.Kind != "goal" || !goal.Proves(tip, r.approval.Hash) {
 			return "the task check passed, but the goal check has not passed on branch draoi/" + r.g.ID, run, nil
 		}
 		return "accepted, by the saved evidence (\"draoi run " + r.g.ID + "\" runs the checks again)",
 			r.merge(), nil
-	}
-	limit := ""
-	switch {
-	case r.st.ElapsedSec >= goalLimit(r.g).Seconds():
-		limit = "goal_minutes"
-	case r.g.BudgetUSD > 0 && r.st.CostUSD >= r.g.BudgetUSD:
-		limit = "budget_usd"
 	}
 	switch {
 	case tip != r.approval.BaseCommit:

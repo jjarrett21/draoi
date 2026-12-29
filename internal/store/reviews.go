@@ -2,9 +2,11 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"path/filepath"
+	"regexp"
 	"time"
 )
 
@@ -43,6 +45,9 @@ type Reviews struct {
 	Waived map[string]Waiver `json:"waived"`
 }
 
+// An id is part of a log's file name.
+var findingID = regexp.MustCompile(`^[0-9]+-[0-9]+$`)
+
 func (s *Store) reviewsFile(task string) string {
 	return filepath.Join(s.taskDir(task), "review.json")
 }
@@ -52,6 +57,13 @@ func (s *Store) LoadReviews(task string) (Reviews, error) {
 	r, err := load[Reviews](s.reviewsFile(task))
 	if errors.Is(err, fs.ErrNotExist) {
 		return Reviews{List: []Review{}, Waived: map[string]Waiver{}}, nil
+	}
+	for _, rv := range r.List {
+		for _, f := range rv.Findings {
+			if err == nil && !findingID.MatchString(f.ID) {
+				err = fmt.Errorf("%s: %.40q is not a finding's id", s.reviewsFile(task), f.ID)
+			}
+		}
 	}
 	return r, err
 }

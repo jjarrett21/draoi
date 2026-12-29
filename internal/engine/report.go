@@ -54,7 +54,7 @@ func (r *run) report(outcome Outcome, failed error) error {
 	case outcome == Accepted:
 		next = r.merge()
 	case outcome == Blocked:
-		next = retry(r.g.ID)
+		next = r.retry()
 	case outcome == OutOfBudget:
 		next = raise(r.limit, r.g.ID)
 	}
@@ -96,8 +96,11 @@ func (r *run) report(outcome Outcome, failed error) error {
 		if c.log != "" {
 			log = name(c.log)
 		}
-		fmt.Fprintf(&b, "- %s: %s\n  command: %s\n  commit: %s\n  exit code: %d\n  log: %s\n",
-			c.title, result, name(c.ev.Command), c.ev.Commit, c.ev.ExitCode, log)
+		fmt.Fprintf(&b, "- %s: %s\n", c.title, result)
+		if c.ev.Kind != "finding" { // a script can be long, and is shown with its finding
+			fmt.Fprintf(&b, "  command: %s\n", name(c.ev.Command))
+		}
+		fmt.Fprintf(&b, "  commit: %s\n  exit code: %d\n  log: %s\n", c.ev.Commit, c.ev.ExitCode, log)
 	}
 	if len(r.checks) == 0 {
 		b.WriteString("None were run.\n")
@@ -109,15 +112,7 @@ func (r *run) report(outcome Outcome, failed error) error {
 	}
 	for _, t := range r.tries {
 		agentLog := filepath.Join(r.s.AttemptDir(r.task.ID, t.n), "agent.log")
-		fmt.Fprintf(&b, "- attempt %d: %s\n  agent: %s (%s", t.n, t.result, name(t.agent.Name), kind(t.agent))
-		if t.agent.Model != "" {
-			fmt.Fprintf(&b, ", model %s", name(t.agent.Model))
-		}
-		b.WriteString(")")
-		if t.agent.Personal {
-			b.WriteString(", from your personal config")
-		}
-		fmt.Fprintf(&b, "\n  agent log: %s\n", name(agentLog))
+		fmt.Fprintf(&b, "- attempt %d: %s\n  agent: %s\n  agent log: %s\n", t.n, t.result, brief(t.agent), name(agentLog))
 		if t.why != "" {
 			b.WriteString(block([]byte(t.why)))
 		}
@@ -126,12 +121,14 @@ func (r *run) report(outcome Outcome, failed error) error {
 		fmt.Fprintf(&b, "\n## Last failure\n%s", block([]byte(r.st.LastFailure)))
 	}
 
+	r.reportReviews(&b)
+
 	cost, partly := cost(r.st)
 	cost += partly
 	if r.g.BudgetUSD > 0 && unpriced(r.st) {
 		cost += "\nBudget: budget_usd is set" + unenforced
 	}
-	fmt.Fprintf(&b, "\n## Time and cost\nTime: %s since approval\nCost: %s\n\nReview: not run (not built yet)\n",
+	fmt.Fprintf(&b, "\n## Time and cost\nTime: %s since approval\nCost: %s\n",
 		time.Duration(r.elapsed()*float64(time.Second)).Round(time.Second), cost)
 
 	return replace(r.s.ReportPath(), b.String())
@@ -166,9 +163,26 @@ func (r *run) merge() string {
   git merge draoi/%[1]s`, r.g.ID, Visible(files))
 }
 
+// brief is a on one line.
+func brief(a contract.Agent) string {
+	s := name(a.Name) + " (" + kind(a)
+	if a.Model != "" {
+		s += ", model " + name(a.Model)
+	}
+	s += ")"
+	if a.Personal {
+		s += ", from your personal config"
+	}
+	return s
+}
+
 // retry is what to do about a blocked goal.
-func retry(goalID string) string {
-	return fmt.Sprintf("read why in REPORT.md, change the task or the checks, then run \"draoi approve %s\" to try again", goalID)
+func (r *run) retry() string {
+	read := "read why in REPORT.md, change the task or the checks"
+	if r.st.Status == store.Blocked && r.st.LastFindings != "" {
+		read = "read the findings in REPORT.md, change the task so that it says what to do about them"
+	}
+	return fmt.Sprintf("%s, then run \"draoi approve %s\" to try again", read, r.g.ID)
 }
 
 // needsApproval is an error that only approving the goal again clears.

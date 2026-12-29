@@ -612,6 +612,50 @@ func TestChangedFiles_RunsNoDiffPrograms(t *testing.T) {
 	}
 }
 
+// The diff shows all of a change, whatever the config and attributes say.
+func TestDiff(t *testing.T) {
+	r := newRepo(t)
+	from := head(t, r)
+	mark := filepath.Join(t.TempDir(), "ran")
+	for key, value := range map[string]string{
+		"diff.external": "touch " + mark + " #", "diff.x.textconv": "touch " + mark + " #", "diff.x.binary": "true",
+		"color.ui": "always", "color.diff": "always", "diff.context": "0",
+	} {
+		git(t, r.Root, "config", key, value)
+	}
+	write(t, filepath.Join(r.Root, ".git/info/attributes"), "*.x diff=x\n*.hidden -diff\n")
+	dir, _ := worktree(t, r)
+	write(t, filepath.Join(dir, "base.txt"), "new\n")
+	write(t, filepath.Join(dir, "a.x"), "text of x\n")
+	write(t, filepath.Join(dir, "b.hidden"), "text of hidden\n")
+	write(t, filepath.Join(dir, "long"), strings.Repeat("a line\n", 50000)+"the end")
+	to := commitAll(t, r, dir)
+	path := filepath.Join(t.TempDir(), "diff")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := r.Diff(from, to, f); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"diff --git a/base.txt b/base.txt\n", "\n+new\n", "\n+text of x\n", "\n+text of hidden\n", "\n+the end\n"} {
+		if !strings.Contains(string(b), s) {
+			t.Errorf("lacks %q", s)
+		}
+	}
+	if strings.Contains(string(b), "\x1b") || strings.Contains(string(b), "attempt") || exists(mark) {
+		t.Error("colour, the commit message or a diff program is in it")
+	}
+	if err := r.Diff("nothing", to, f); err == nil {
+		t.Error("no error for a commit that is not there")
+	}
+}
+
 func TestCommitAll_AgentCommitted(t *testing.T) {
 	r := newRepo(t)
 	from := head(t, r)

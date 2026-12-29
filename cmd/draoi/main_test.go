@@ -149,7 +149,7 @@ func (r repo) approved(t *testing.T, script ...string) string {
 	for path, content := range map[string]string{
 		"base.txt":                       "base\n",
 		".draoi/config.json":             string(config),
-		".draoi/goals/g/GOAL.md":         "---\ncheck: " + r.goalCheck + "\n" + r.front + "---\nThe goal.\n",
+		".draoi/goals/g/GOAL.md":         "---\ncheck: " + r.goalCheck + "\nreview: off\n" + r.front + "---\nThe goal.\n",
 		".draoi/goals/g/tasks/t/TASK.md": "---\ncheck: " + r.taskCheck + "\nexpect_failure: not yet\nno_proof_reason: a test\nowns:\n  - src/\n---\nDo it.\n",
 	} {
 		write(t, filepath.Join(root, path), content)
@@ -557,7 +557,7 @@ func TestExitCodes(t *testing.T) {
 		root := approvedRepo(t, good)
 		wantExit(t, root, 2, []string{"go", "g"}, "usage")
 		wantExit(t, root, 2, []string{"run", "nope"})
-		write(t, filepath.Join(root, ".draoi/goals/g/GOAL.md"), "---\ncheck: true\nattempts: 9\n---\nThe goal.\n")
+		write(t, filepath.Join(root, ".draoi/goals/g/GOAL.md"), "---\ncheck: true\nreview: off\nattempts: 9\n---\nThe goal.\n")
 		wantExit(t, root, 2, run1, "changed since approval")
 		if err := os.Remove(filepath.Join(root, ".draoi/goals/g/approval.json")); err != nil {
 			t.Fatal(err)
@@ -584,7 +584,7 @@ func TestVerify(t *testing.T) {
 	git(t, root, "rm", "-rq", "src")
 	git(t, root, "commit", "-qm", "undo")
 	wantExit(t, root, 1, []string{"verify", "g"}, "task check: failed")
-	write(t, filepath.Join(root, ".draoi/goals/g/GOAL.md"), "---\ncheck: false\n---\nThe goal.\n")
+	write(t, filepath.Join(root, ".draoi/goals/g/GOAL.md"), "---\ncheck: false\nreview: off\n---\nThe goal.\n")
 	wantExit(t, root, 2, []string{"verify", "g"}, "commit or restore")
 }
 

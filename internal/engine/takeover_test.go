@@ -30,7 +30,7 @@ func crewOf(t *testing.T, g goal, first, second []string) (root string) {
 	if g.goalCheck == "" {
 		g.goalCheck = "true"
 	}
-	write(t, filepath.Join(root, goalPath), "---\ncheck: "+g.goalCheck+"\n"+g.front+"---\nThe goal.\n")
+	write(t, filepath.Join(root, goalPath), "---\ncheck: "+g.goalCheck+"\n"+g.reviewLine()+g.front+"---\nThe goal.\n")
 	cfg, err := json.Marshal(map[string]any{
 		"agents": map[string]any{
 			"first":  map[string]any{"use": "fake", "fake_script": first},

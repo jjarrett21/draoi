@@ -30,6 +30,14 @@ type goal struct {
 	goalCheck string
 	front     string // extra GOAL.md lines
 	setup     string
+	review    bool // on; else GOAL.md turns it off, as one scripted agent has every role
+}
+
+func (g goal) reviewLine() string {
+	if g.review {
+		return ""
+	}
+	return "review: off\n"
 }
 
 // approved makes a repo with goal "g" approved and scripted for the fake agent.
@@ -42,7 +50,7 @@ func approved(t *testing.T, g goal, script ...string) (root string) {
 	if g.goalCheck == "" {
 		g.goalCheck = "true"
 	}
-	write(t, filepath.Join(root, goalPath), "---\ncheck: "+g.goalCheck+"\n"+g.front+"---\nThe goal.\n")
+	write(t, filepath.Join(root, goalPath), "---\ncheck: "+g.goalCheck+"\n"+g.reviewLine()+g.front+"---\nThe goal.\n")
 	cfg, err := json.Marshal(contract.Config{Agent: "fake", FakeScript: script, Setup: g.setup})
 	if err != nil {
 		t.Fatal(err)
@@ -139,6 +147,12 @@ func attemptFile(root string, n int, name string) string {
 
 func tip(t *testing.T, root string) string { return git(t, root, "rev-parse", branch) }
 
+// saysAccepted reports whether r has the word anywhere but in the one line that every
+// report of a goal without review has.
+func saysAccepted(r string) bool {
+	return strings.Contains(strings.Replace(r, "\nReview: off in GOAL.md. Work is accepted on its checks alone.\n", "\n", 1), "accepted")
+}
+
 // notAccepted requires a run that ended in err to have left the task pending,
 // uncounted and reported as an error.
 func notAccepted(t *testing.T, root string, outcome Outcome, err error, texts ...string) {
@@ -151,7 +165,7 @@ func notAccepted(t *testing.T, root string, outcome Outcome, err error, texts ..
 		t.Errorf("state = %+v", st)
 	}
 	r := report(t, root)
-	if !strings.HasPrefix(r, "Outcome: error\nNext: ") || strings.Contains(r, "accepted") {
+	if !strings.HasPrefix(r, "Outcome: error\nNext: ") || saysAccepted(r) {
 		t.Errorf("report:\n%s", r)
 	}
 }
@@ -212,7 +226,7 @@ func TestRun_AcceptsWorkingFix(t *testing.T) {
 	}
 	r := report(t, root)
 	for _, s := range []string{"Outcome: accepted\nNext: ", "sh proof_test.sh", commit, "exit code: 0", attemptFile(root, 1, "check.log"),
-		"Cost: not reported\n", "Review: not run (not built yet)"} {
+		"Cost: not reported\n", "Review: off in GOAL.md. Work is accepted on its checks alone."} {
 		if !strings.Contains(r, s) {
 			t.Errorf("report lacks %q:\n%s", s, r)
 		}
@@ -327,7 +341,7 @@ func TestRun_GoalCheckFailureBlocks(t *testing.T) {
 	}
 
 	// Fixing the goal check and approving again needs no new attempt.
-	write(t, filepath.Join(root, goalPath), "---\ncheck: true\n---\nThe goal.\n")
+	write(t, filepath.Join(root, goalPath), "---\ncheck: true\nreview: off\n---\nThe goal.\n")
 	mustApprove(t, root)
 	mustRun(t, root, Accepted, 0)
 }
@@ -868,7 +882,7 @@ func TestRun_StaleStateNeedsApprovingAgain(t *testing.T) {
 		if outcome != "" || calls != 0 {
 			t.Errorf("outcome %q, %d calls", outcome, calls)
 		}
-		if r := report(t, root); !strings.HasPrefix(r, "Outcome: error\n") || strings.Contains(r, "accepted") {
+		if r := report(t, root); !strings.HasPrefix(r, "Outcome: error\n") || saysAccepted(r) {
 			t.Errorf("report:\n%s", r)
 		}
 	}
@@ -1008,7 +1022,7 @@ func TestRun_GoalCheckChangingSettingsIsNotAccepted(t *testing.T) {
 	wantError(t, err, "git settings changed")
 	wantNext(t, root, "attempt 1 passed its check", "draoi run g")
 	notTaken(t, root, base)
-	if outcome != "" || strings.Contains(report(t, root), "accepted") {
+	if outcome != "" || saysAccepted(report(t, root)) {
 		t.Errorf("outcome %q\n%s", outcome, report(t, root))
 	}
 	if _, err := opened(root).LoadGoalEvidence(); err == nil {
@@ -1128,7 +1142,7 @@ func TestRun_DoneTaskIsCheckedAgain(t *testing.T) {
 			outcome, calls, err := runGoal(t, root)
 			wantError(t, err, c.want)
 			wantNext(t, root, c.next)
-			if outcome != "" || calls != 0 || strings.Contains(report(t, root), "accepted") {
+			if outcome != "" || calls != 0 || saysAccepted(report(t, root)) {
 				t.Errorf("outcome %q, %d calls\n%s", outcome, calls, report(t, root))
 			}
 			if after, err := s.LoadGoalEvidence(); err != nil || after != before {
@@ -1157,7 +1171,7 @@ func TestRun_GoalCheckKeepsTheTaskDone(t *testing.T) {
 	seen := filepath.Join(t.TempDir(), "state")
 	root, _ := newRepo(t)
 	state := filepath.Join(root, ".draoi/goals/g/tasks/t/state.json")
-	write(t, filepath.Join(root, goalPath), "---\ncheck: until grep -q '\"pid\".*[1-9]' "+state+"; do sleep 0.05; done; cp "+state+" "+seen+"\n---\nThe goal.\n")
+	write(t, filepath.Join(root, goalPath), "---\ncheck: until grep -q '\"pid\".*[1-9]' "+state+"; do sleep 0.05; done; cp "+state+" "+seen+"\nreview: off\n---\nThe goal.\n")
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(good)+`]}`)
 	mustApprove(t, root)
 	for _, c := range []struct {
@@ -1205,7 +1219,7 @@ func TestRun_CheckLogSwappedForAPipe(t *testing.T) {
 	t.Run("goal check", func(t *testing.T) {
 		root, _ := newRepo(t)
 		log := filepath.Join(root, ".draoi/goals/g/goal.log")
-		write(t, filepath.Join(root, goalPath), "---\ncheck: "+swap(log)+"; false\n---\nThe goal.\n")
+		write(t, filepath.Join(root, goalPath), "---\ncheck: "+swap(log)+"; false\nreview: off\n---\nThe goal.\n")
 		write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(good)+`]}`)
 		mustApprove(t, root)
 		finishes(t, root, Blocked)
@@ -1459,7 +1473,7 @@ func TestAgentEnv_NotGivenToChecks(t *testing.T) {
 	const alone = `test -z "$DRAOI_TEST_KEY" && test "$DRAOI_TEST_ALL" = "for all"`
 	root, _ := newRepo(t)
 	write(t, filepath.Join(root, "proof_test.sh"), alone+" || { echo leaked; exit 1; }\n"+proof)
-	write(t, filepath.Join(root, goalPath), "---\ncheck: "+alone+"\n---\nThe goal.\n")
+	write(t, filepath.Join(root, goalPath), "---\ncheck: "+alone+"\nreview: off\n---\nThe goal.\n")
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"setup":`+quote(alone)+`,"env":["DRAOI_TEST_ALL"],"agents":{"a":{"use":"fake","env":["DRAOI_TEST_KEY"],"fake_script":[`+
 		quote(`test "$DRAOI_TEST_KEY$DRAOI_TEST_ALL" = "for the agentfor all" && `+good)+`]}}}`)
 	if out := mustApprove(t, root); strings.Contains(out, "for the agent\"") || !strings.Contains(out, "for this agent only: DRAOI_TEST_KEY") {

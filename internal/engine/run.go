@@ -71,8 +71,9 @@ type run struct {
 	tip      string // where the goal branch is, as far as this run has moved it
 	st       store.TaskState
 	rec      store.Record
-	settings string // git's settings before anything untrusted ran
-	looked   bool   // lookErr is what unchanged found since the last process
+	reviews  store.Reviews // unless GOAL.md turns review off
+	settings string        // git's settings before anything untrusted ran
+	looked   bool          // lookErr is what unchanged found since the last process
 	lookErr  error
 	began    time.Time
 	before   float64 // seconds spent before this run
@@ -80,6 +81,7 @@ type run struct {
 	moved    bool           // the goal branch holds passing work: the task is not pending again
 	proven   bool           // an attempt's commit passed its check and failed no gate since: the task is not pending again
 	goalEv   store.Evidence // of the goal check that gates ran last
+	checkLog *os.File       // of the task check, while gates run
 	held     bool           // the goal branch holds work that passed the task check
 	judging  bool           // a resume is judging an attempt that approving would drop
 	dir      string         // the current attempt's worktree, which may be gone
@@ -188,7 +190,11 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 			fmt.Fprintf(r.out, "warning: %s", r.headNote)
 		}
 		// From memory, after every process: an agent can write to the saved record.
-		if serr := r.save(); serr != nil {
+		serr := r.save()
+		if !r.g.ReviewOff {
+			serr = errors.Join(serr, r.s.SaveReviews(r.task.ID, r.reviews))
+		}
+		if serr != nil {
 			outcome, err = "", errors.Join(err, serr)
 		}
 	}
@@ -269,6 +275,12 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	if r.st.Takeover {
 		used = used[1:]
 	}
+	if !r.g.ReviewOff {
+		used = append(used, r.agents.Review)
+		if r.reviews, err = r.s.LoadReviews(r.task.ID); err != nil {
+			return "", err
+		}
+	}
 	fmt.Fprint(r.out, unset(r.cfg, used...))
 	again := fmt.Sprintf("run \"draoi approve %s\"", r.g.ID)
 	if r.tip, err = r.repo.Resolve(r.ref); err != nil {
@@ -328,6 +340,9 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 			return "", err
 		} else if why != "" {
 			return refuse(fmt.Errorf("branch draoi/%s holds work the task may not do: %s\n%s", r.g.ID, why, again))
+		}
+		if !r.lets(r.tip) {
+			return refuse(fmt.Errorf("task %s is marked done, but %s: %s", r.task.ID, r.noReview(), again))
 		}
 		r.moved = true
 		if err := r.recheck(ctx); err != nil {
@@ -536,7 +551,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	}
 	// Once one of its own attempts has failed, that is the last failure.
 	fresh := r.st.Takeover && r.st.Counted == 0
-	text := work{dogma: r.dogma, task: r.task, failure: r.st.LastFailure, takeover: fresh}.prompt()
+	text := work{dogma: r.dogma, task: r.task, failure: r.st.LastFailure, findings: r.findings(fresh), takeover: fresh}.prompt()
 	if err := replace(filepath.Join(files, "prompt.md"), text); err != nil {
 		return "", err
 	}
@@ -548,9 +563,12 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 
-	end, err := r.start(ctx, r.worker(), dir, text, log, n)
+	end, err := r.start(ctx, r.worker(), dir, text, log, n, fmt.Sprintf("attempt %d", n))
 	if err != nil {
 		return "", err
+	}
+	if end.failed != nil {
+		return "", end.failed
 	}
 	if end.limit != "" {
 		return r.outOf(end.limit, end.why)
@@ -585,7 +603,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 
 	v, err := r.gates(ctx, n, commit, tree)
 	if err != nil {
-		return "", err
+		return r.stopped(err)
 	}
 	defer v.log.Close()
 	if v.why != "" {
@@ -594,16 +612,17 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	return r.accept(commit)
 }
 
-// agentEnd is how an agent ended that ran, or was cut short by a limit.
+// agentEnd is how an agent ended that is gone and touched nothing that it may not.
 type agentEnd struct {
 	limit, why string        // the limit of GOAL.md that ended it, or ""
 	timedOut   time.Duration // the time limit of one attempt, if that ended it
+	failed     error         // it could not do its work
 }
 
 // start runs a in dir until it ends or a limit does, and counts what it cost. The
-// task keeps its status meanwhile. An error means that nothing the agent left may
-// be used.
-func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log *os.File, n int) (agentEnd, error) {
+// task keeps its status meanwhile. Messages call the work what. An error means that
+// nothing the agent left may be used.
+func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log *os.File, n int, what string) (agentEnd, error) {
 	worker, err := r.build(a)
 	if err != nil {
 		return agentEnd{}, err
@@ -655,17 +674,17 @@ func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log
 	case errors.Is(agentErr, agent.ErrBudget):
 		return agentEnd{limit: "budget_usd", why: "the agent reached the money limit budget_usd"}, nil
 	case timedOut && goalCut:
-		return agentEnd{limit: "goal_minutes", why: fmt.Sprintf("the time limit goal_minutes (%s) cut attempt %d short, which is not counted", goalLimit(r.g), n)}, nil
+		return agentEnd{limit: "goal_minutes", why: fmt.Sprintf("the time limit goal_minutes (%s) cut %s short, which is not counted", goalLimit(r.g), what)}, nil
 	case timedOut:
 		return agentEnd{timedOut: limit}, nil
 	}
-	return agentEnd{}, agentErr
+	return agentEnd{failed: agentErr}, nil
 }
 
 // verdict is what the gates say of a commit.
 type verdict struct {
 	why      string   // why it does not pass, or ""
-	log      *os.File // the failed check's, for the caller to close, or nil
+	log      *os.File // the last check's, for the caller to close, or nil
 	clean    bool     // the next attempt must not build on the commit
 	findings string   // as TaskState.LastFindings
 }
@@ -681,7 +700,7 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 		return verdict{why: "no changes"}, nil
 	}
 	dir := r.s.AttemptDir(r.task.ID, n)
-	ev, v, err := r.judge(ctx, "task", r.task.Check, commit, filepath.Join(dir, "check.log"))
+	ev, v, err := r.judge(ctx, "task", "task check", r.task.Check, commit, filepath.Join(dir, "check.log"))
 	if err != nil {
 		return v, err
 	}
@@ -698,14 +717,44 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 	// From here a run that stops leaves the state verifying, so that the next one
 	// judges this commit again instead of paying for another.
 	r.proven = true
-	if r.goalEv, v, err = r.judge(ctx, "goal", r.g.Check, commit, filepath.Join(dir, "goal.log")); v.why != "" {
+	r.checkLog = v.log
+	defer v.log.Close()
+	if !r.g.ReviewOff {
+		still, log, err := r.scripts(ctx, n, commit)
+		if err != nil {
+			return verdict{}, err
+		}
+		if len(still) > 0 {
+			// A failure does not replace the review that let Draoi move the branch.
+			if r.tip != commit {
+				err = r.record(store.Review{Attempt: n, Commit: commit, ContractHash: r.approval.Hash, Takeover: r.st.Takeover, Still: still})
+			}
+			v := r.refuse("the scripts of earlier findings still fail", pick(unresolved(r.reviews), still))
+			v.log = log
+			return v, err
+		}
+	}
+	if r.goalEv, v, err = r.judge(ctx, "goal", "goal check", r.g.Check, commit, filepath.Join(dir, "goal.log")); v.why != "" {
 		r.proven = false
 	}
-	return v, err
+	// resume has seen to it that work which the branch holds has a review.
+	if err != nil || v.why != "" || r.g.ReviewOff || r.tip == commit {
+		return v, err
+	}
+	v.log.Close()
+	rv, err := r.review(ctx, n, commit)
+	if err != nil {
+		return verdict{}, err
+	}
+	if found := unresolved(store.Reviews{List: []store.Review{rv}, Waived: r.reviews.Waived}); len(found) > 0 {
+		return r.refuse("the review found problems that block the work", found), nil
+	}
+	return verdict{}, nil
 }
 
-// judge runs one check on commit for gates, with its log at path.
-func (r *run) judge(ctx context.Context, kind, command, commit, path string) (ev store.Evidence, v verdict, err error) {
+// judge runs one check on commit for gates, with its log at path. The report calls it
+// title. Once the check has run, the verdict holds its log.
+func (r *run) judge(ctx context.Context, kind, title, command, commit, path string) (ev store.Evidence, v verdict, err error) {
 	log, err := create(path)
 	if err != nil {
 		return ev, v, err
@@ -729,13 +778,13 @@ func (r *run) judge(ctx context.Context, kind, command, commit, path string) (ev
 	if checkErr != nil {
 		return ev, v, checkErr
 	}
-	r.checks = append(r.checks, checked{kind + " check", ev, path})
+	r.checks = append(r.checks, checked{title, ev, path})
+	v.log = log
 	if !ev.Proves(commit, r.approval.Hash) {
-		why := "the check " + describe(ev, r.approval.Hash)
+		v.why = "the check " + describe(ev, r.approval.Hash)
 		if kind == "goal" { // the prompt has only the task check's command
-			why = "the goal check " + describe(ev, r.approval.Hash) + "; its command: " + name(command)
+			v.why = "the goal check " + describe(ev, r.approval.Hash) + "; its command: " + name(command)
 		}
-		return ev, verdict{why: why, log: log}, nil
 	}
 	return ev, v, nil
 }
@@ -754,7 +803,9 @@ func (r *run) spent() (limit, why string) {
 // outOf ends the run because a limit of GOAL.md is reached.
 func (r *run) outOf(limit, why string) (Outcome, error) {
 	r.limit, r.why = limit, why
-	r.st.Status = store.Pending
+	if !r.proven { // else its review is all that is missing
+		r.st.Status = store.Pending
+	}
 	fmt.Fprintln(r.out, why)
 	return OutOfBudget, r.save()
 }

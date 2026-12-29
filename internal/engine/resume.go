@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"github.com/jjarrett21/draoi/internal/agent"
 	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gate"
 	"github.com/jjarrett21/draoi/internal/gitx"
@@ -122,6 +123,9 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 	if !moved && r.tip != base {
 		return "", r.void(needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s: Draoi did not put it there", r.g.ID, base)})
 	}
+	if moved && !r.lets(commit) { // Draoi saves the review before it moves the branch
+		return "", r.void(needsApproval{fmt.Errorf("the branch is at the work of attempt %d, but %s", n, r.noReview())})
+	}
 	ev, evErr := r.s.LoadEvidence(r.task.ID, n)
 	proved := evErr == nil && ev.Kind == "task" && ev.Proves(commit, r.approval.Hash)
 	// What accept leaves when it is stopped after moving the branch.
@@ -131,13 +135,18 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 	if moved || proved {
 		// approve can drop an attempt only while the branch does not hold it.
 		r.judging = !moved
+		if !moved && !r.g.ReviewOff {
+			if err := agent.Installed(r.agents.Review); err != nil {
+				return "", err
+			}
+		}
 		tree, err := r.repo.Tree(commit)
 		if err != nil {
 			return "", err
 		}
 		v, err := r.gates(ctx, n, commit, tree)
 		if err != nil {
-			return "", err
+			return r.stopped(err)
 		}
 		defer v.log.Close()
 		r.judging = false

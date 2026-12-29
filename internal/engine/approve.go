@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -97,7 +98,11 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		return needsApproval{err}
 	}
 	// Before the question: a yes would be of no use.
-	for _, a := range []contract.Agent{setup.Build, setup.Takeover} {
+	used := []contract.Agent{setup.Build, setup.Takeover}
+	if !g.ReviewOff {
+		used = append(used, setup.Review)
+	}
+	for _, a := range used {
 		if err := agent.Installed(a); err != nil {
 			return err
 		}
@@ -109,6 +114,10 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	}
 	rec, err := s.LoadRecord()
 	if err != nil {
+		return err
+	}
+	reviews, err := s.LoadReviews(task.ID)
+	if err != nil && !g.ReviewOff {
 		return err
 	}
 
@@ -154,7 +163,10 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 			return err
 		}
 	}
-	if warning := unset(cfg, setup.Build, setup.Takeover); warning != "" {
+	if old != "" && state.Status == store.Accepted && !g.ReviewOff && settled(reviews, old) < 0 {
+		fmt.Fprintln(&shown, "\nwarning: the accepted work has no review on record. If its check still passes, a yes accepts it without one.")
+	}
+	if warning := unset(cfg, used...); warning != "" {
 		fmt.Fprintf(&shown, "\n%s", warning)
 	}
 	if err := ask(ctx, in, out, shown.Bytes()); err != nil {
@@ -198,6 +210,9 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		err := s.SaveRecord(rec)
 		if now, e := s.LoadTask(task.ID); e != nil || now != state {
 			err = errors.Join(err, s.SaveTask(task.ID, state))
+		}
+		if now, e := s.LoadReviews(task.ID); !g.ReviewOff && (e != nil || !reflect.DeepEqual(now, reviews)) {
+			err = errors.Join(err, s.SaveReviews(task.ID, reviews))
 		}
 		return err
 	}
@@ -282,10 +297,19 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		state.Unpriced = false
 		state.Uncosted = state.Uncosted && state.CostKnown // the budget is new to the agents that ran
 		err = errors.Join(s.SaveTask(task.ID, state), s.SaveEvidence(task.ID, state.Attempt, ev))
+		if !g.ReviewOff {
+			if i := settled(reviews, old); i >= 0 {
+				reviews.List[i].Commit, reviews.List[i].ContractHash = commit, hash
+			} else {
+				reviews.List = append(reviews.List, store.Review{Attempt: state.Attempt, Commit: commit, ContractHash: hash, By: "the person who approved", Done: true})
+			}
+			err = errors.Join(err, s.SaveReviews(task.ID, reviews))
+		}
 	} else {
 		// A process that could not be stopped stays recorded.
 		state = store.TaskState{Status: store.Pending, Attempt: state.Attempt, LeftPID: state.LeftPID, LeftPIDStart: state.LeftPIDStart}
-		err = s.SaveTask(task.ID, state)
+		reviews = store.Reviews{}
+		err = errors.Join(s.SaveTask(task.ID, state), s.SaveReviews(task.ID, reviews))
 		if err == nil {
 			err = replace(s.BaselineLog(task.ID), string(output))
 		}
@@ -615,27 +639,21 @@ func show(out io.Writer, g contract.Goal, cfg contract.Config, setup contract.Se
 	if setup.Takeover.Name != setup.Build.Name {
 		showAgent(out, "  ", "takeover", setup.Takeover, "")
 	}
-	unused := []struct {
-		role  string
-		agent contract.Agent
-	}{{"plan", setup.Plan}, {"review", setup.Review}}
 	shown := []string{setup.Build.Name, setup.Takeover.Name}
-	for _, u := range unused {
-		if slices.Contains(shown, u.agent.Name) {
-			continue
-		}
-		shown = append(shown, u.agent.Name)
-		var roles []string
-		for _, other := range unused {
-			if other.agent.Name == u.agent.Name {
-				roles = append(roles, other.role)
-			}
-		}
-		these := "this role"
-		if len(roles) > 1 {
-			these = "these roles"
-		}
-		showAgent(out, "    ", strings.Join(roles, ", "), u.agent, "; this version does not use "+these+" yet")
+	switch {
+	case g.ReviewOff:
+		fmt.Fprintf(out, "  %s\n", reviewOff)
+	case slices.Contains(shown, setup.Review.Name):
+		fmt.Fprintf(out, "  review: %s, the agent shown above\n", name(setup.Review.Name))
+	default:
+		showAgent(out, "  ", "review", setup.Review, "")
+		shown = append(shown, setup.Review.Name)
+	}
+	if !g.ReviewOff {
+		fmt.Fprintln(out, "  The reviewer can add small scripts, which Draoi runs on this computer to check later attempts.")
+	}
+	if !slices.Contains(shown, setup.Plan.Name) {
+		showAgent(out, "    ", "plan", setup.Plan, "; this version does not use this role yet")
 	}
 	if len(cfg.Env) > 0 {
 		fmt.Fprintf(out, "  extra environment variables passed in: %s\n", names(cfg.Env))

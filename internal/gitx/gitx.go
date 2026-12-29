@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -62,6 +63,16 @@ var (
 // run returns git's stdout without the final newline. Errors include its stderr.
 // It gives up at the call's limit and stops git and what git started.
 func run(dir string, env []string, args ...string) (string, error) {
+	var out bytes.Buffer
+	err := runTo(&out, dir, env, args...)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(out.String(), "\n"), nil
+}
+
+// runTo is run with git's stdout written to out as it is.
+func runTo(out io.Writer, dir string, env []string, args ...string) error {
 	cmd := exec.Command("git", slices.Concat(safety, args)...)
 	cmd.Dir = dir
 	for _, v := range os.Environ() {
@@ -71,12 +82,12 @@ func run(dir string, env []string, args ...string) (string, error) {
 	}
 	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
 	cmd.Env = append(append(cmd.Env, testEnv...), env...)
-	var out, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &stderr
+	var stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = out, &stderr
 	if err := wait(cmd, limit(args)); err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
-	return strings.TrimSuffix(out.String(), "\n"), nil
+	return nil
 }
 
 // limit is how long git may take with args, which may start with global options.
@@ -510,6 +521,21 @@ func (r Repo) ChangedFiles(from, to string) ([]string, error) {
 		return nil, err
 	}
 	return nulList(out), nil
+}
+
+// Diff writes all that differs between two commits' trees to out, as a patch.
+func (r Repo) Diff(from, to string, out io.Writer) error {
+	a, err := r.Tree(from)
+	if err != nil {
+		return err
+	}
+	b, err := r.Tree(to)
+	if err != nil {
+		return err
+	}
+	// --text: an attribute can call a file binary, which would hide what is in it.
+	return runTo(out, r.Root, nil, "diff-tree", "-r", "-p", "--text", "--no-color", "--no-renames",
+		"--no-ext-diff", "--no-textconv", "--ignore-submodules=none", a, b)
 }
 
 func nulList(s string) []string {
