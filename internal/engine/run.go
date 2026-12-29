@@ -85,6 +85,7 @@ type run struct {
 	commits  map[int]string    // of each attempt: an agent can change its ref
 	trees    map[string]string // of each reviewed commit
 	refNotes []string          // refs of attempts that something changed
+	stray    bool              // one of them could not be put back
 	checkLog *os.File          // of the task check, while gates run
 	held     bool              // the goal branch holds work that passed the task check
 	judging  bool              // a resume is judging an attempt that approving would drop
@@ -159,15 +160,8 @@ func Run(ctx context.Context, root, goalID string, personal func() (contract.Per
 
 func (r *run) do(ctx context.Context) (Outcome, error) {
 	outcome, err := r.proceed(ctx)
-	// The fingerprint stays saved while a process may be left, or the settings
-	// are not what they were: the next run then refuses them.
-	if r.st.Settings != "" && r.st.Settings == r.settings && r.st.PID == 0 && r.st.LeftPID == 0 && r.unchanged() == nil {
-		r.st.Settings = ""
-		if serr := r.save(); serr != nil {
-			err = errors.Join(err, serr)
-		}
-	}
-	// Last, so that every way out of the run goes through it.
+	written := true // back from memory, all that a later run believes
+	// Here, so that every way out of the run goes through it.
 	if r.ran {
 		if !errors.Is(err, ErrVoided) {
 			if ok, stopped := r.intact(); !ok {
@@ -183,7 +177,7 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 			}
 		}
 		if kerr := r.keep(); kerr != nil {
-			outcome, err = "", errors.Join(err, kerr)
+			outcome, err, written = "", errors.Join(err, kerr), false
 		}
 		if r.confNote = configNote(r.config, "this run"); r.confNote != "" {
 			fmt.Fprintf(r.out, "warning: %s", r.confNote)
@@ -202,6 +196,15 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 			serr = errors.Join(serr, r.s.SaveReviews(r.task.ID, r.reviews))
 		}
 		if serr != nil {
+			outcome, err, written = "", errors.Join(err, serr), false
+		}
+	}
+	// Last, as without the fingerprint the next run takes this one for a clean end. It
+	// stays while a process may be left, or the settings are not what they were: the next
+	// run then refuses them.
+	if written && !r.stray && r.st.Settings != "" && r.st.Settings == r.settings && r.st.PID == 0 && r.st.LeftPID == 0 && r.unchanged() == nil {
+		r.st.Settings = ""
+		if serr := r.save(); serr != nil {
 			outcome, err = "", errors.Join(err, serr)
 		}
 	}
@@ -229,6 +232,7 @@ func (r *run) keepRefs() {
 		numbers = append(numbers, n)
 	}
 	slices.Sort(numbers)
+	r.stray = false
 	for _, n := range numbers {
 		ref, commit := r.attemptRef(n), r.commits[n]
 		at := now[ref]
@@ -240,6 +244,7 @@ func (r *run) keepRefs() {
 		}
 		note := fmt.Sprintf("something changed or deleted %s during this run. It is back at %s, the commit of attempt %d.", ref, commit, n)
 		if err := r.repo.PutBack(ref, commit); err != nil {
+			r.stray = true
 			note = fmt.Sprintf("something changed or deleted %s during this run, and it could not be put back at %s, the commit of attempt %d: %s", ref, commit, n, name(err.Error()))
 		}
 		r.refNotes = append(r.refNotes, note)
@@ -390,7 +395,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 			return "", err
 		}
 	}
-	settle(&r.st, r.reviews, r.g.Attempts)
+	settle(&r.st, r.reviews)
 	fmt.Fprint(r.out, unset(r.cfg, used...))
 	again := fmt.Sprintf("run \"draoi approve %s\"", r.g.ID)
 	if r.tip, err = r.repo.Resolve(r.ref); err != nil {

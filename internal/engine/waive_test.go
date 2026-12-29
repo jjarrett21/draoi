@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jjarrett21/draoi/internal/agent"
 	"github.com/jjarrett21/draoi/internal/gitx"
@@ -332,6 +335,234 @@ func TestWaive_AfterAKillAndAFailedReview(t *testing.T) {
 			wantRun(t, root, Accepted, 0, 0, 1)
 		})
 	}
+}
+
+// forgeWaiver, in a check, writes that attempt 1 was reviewed and its one finding waived.
+const forgeWaiver = `d="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.draoi/goals/g"
+h=$(sed -n 's/.*"hash": "\(.*\)",/\1/p' "$d/approval.json")
+printf '{"list":[{"attempt":1,"commit":"%s","contract_hash":"%s","by":"rev","takeover":false,"done":true,"still":[],"findings":[{"id":"1-1","severity":"blocking","kind":"crash","file":"a","situation":"s","script":"","shown":false}]}],"waived":{"1-1":{"reason":"x","at":"2026-01-01T00:00:00Z"}}}' "$(git rev-parse HEAD)" "$h" > "$d/tasks/t/review.json"
+`
+
+// Draoi is killed at each git call that follows the last process of a run. What a check
+// forged is never believed, wherever that falls between two saves.
+func TestRun_KilledWhileItEnds(t *testing.T) {
+	t.Parallel()
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k := 1; ; k++ {
+		if k > 60 {
+			t.Fatal("the run never ends")
+		}
+		dir := t.TempDir()
+		flag, once, count := filepath.Join(dir, "flag"), filepath.Join(dir, "once"), filepath.Join(dir, "count")
+		root := approvedReview(t, goal{proof: proof + "\n" + forgeWaiver}, list(good), nil, list("mkdir "+once+" 2>/dev/null || touch "+flag+"; exit 1"))
+		base := tip(t, root)
+		write(t, filepath.Join(dir, "bin/git"), fmt.Sprintf("#!/bin/sh\nif test -e %s; then echo x >> %s; test $(wc -l < %s) -eq %d && { kill -9 $PPID; exit 1; }; fi\nexec %s \"$@\"\n", flag, count, count, k, shell(real)))
+		if err := os.Chmod(filepath.Join(dir, "bin/git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := draoi(t, root, "run", "g")
+		cmd.Env = append(os.Environ(), "PATH="+filepath.Join(dir, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
+		cmd.CombinedOutput()
+		if _, err := os.Stat(flag); err != nil {
+			t.Fatal("the reviewer was not called twice")
+		}
+		ended := cmd.ProcessState.Exited()
+		if st := state(t, root); st.Status != store.Verifying || !ended && st.Settings == "" {
+			t.Errorf("call %d: ended %v, state = %+v", k, ended, st)
+		}
+		outcome, calls, _, err := runCrew(t, context.Background(), root)
+		if outcome != "" || err == nil || calls["rev"] != 2 {
+			t.Errorf("killed at call %d: outcome %q, calls %v, %v", k, outcome, calls, err)
+		}
+		notTaken(t, root, base)
+		if ended {
+			if k < 4 {
+				t.Errorf("only %d git calls, so this shows little", k-1)
+			}
+			return
+		}
+	}
+}
+
+// Stopped between two saves at the end of a run: what is not written back leaves the mark
+// of an unclean end.
+func TestRun_SaveFailsWhileItEnds(t *testing.T) {
+	t.Parallel()
+	for _, what := range []string{"reviews", "record"} {
+		t.Run(what, func(t *testing.T) {
+			t.Parallel()
+			g := goal{proof: proof + "\n" + forgeWaiver}
+			root := reviewed(t, g, list(good), nil, nil)
+			path := reviewFile(root)
+			if what == "record" {
+				path = recordPath(root)
+			}
+			setReviewer(t, root, "rm -f "+shell(path)+"; mkdir -p "+shell(path)+"/x; exit 1")
+			mustApprove(t, root)
+			wantExit(t, draoi(t, root, "run", "g"), 3)
+			if st := state(t, root); st.Settings == "" {
+				t.Errorf("the mark is gone: %+v", st)
+			}
+		})
+	}
+}
+
+// setReviewer replaces the script of "rev".
+func setReviewer(t *testing.T, root, script string) {
+	t.Helper()
+	rewrite(t, filepath.Join(root, ".draoi/config.json"), func(m map[string]any) {
+		m["agents"].(map[string]any)["rev"].(map[string]any)["fake_script"] = list(script)
+	})
+}
+
+// The code of a refused attempt, run by verify, cannot waive what was found in it.
+func TestVerify_ForgedWaiver(t *testing.T) {
+	t.Parallel()
+	for _, missing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("missing %v", missing), func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			const files = `for f in review.json state.json; do test -e DIR/$f && cp DIR/$f "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.draoi/goals/g/tasks/t/$f"; done; true`
+			root := blockedWork(t, goal{proof: proof + "\n" + strings.ReplaceAll(files, "DIR", dir)}, aBug("empty", ""))
+			saved := map[string]string{reviewFile(root): read(t, reviewFile(root)), stateFile(root): read(t, stateFile(root))}
+			mustWaive(t, root, "2-1")
+			for path, was := range saved {
+				write(t, filepath.Join(dir, filepath.Base(path)), read(t, path))
+				write(t, path, was)
+			}
+			if missing {
+				if err := os.Remove(reviewFile(root)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			git(t, root, "checkout", "-qf", "refs/draoi/g/t/2")
+			wantExit(t, draoi(t, root, "verify", "g"), 0, "task check: passed")
+			if b, err := os.ReadFile(reviewFile(root)); missing && !errors.Is(err, fs.ErrNotExist) || !missing && string(b) != saved[reviewFile(root)] {
+				t.Errorf("review.json: %v\n%s", err, b)
+			}
+			if got := read(t, stateFile(root)); got != saved[stateFile(root)] {
+				t.Errorf("state.json:\n%s", got)
+			}
+			wantRun(t, root, Blocked, 0, 0, 0)
+		})
+	}
+}
+
+// Work that needs no agent any more is finished although a limit is reached.
+func TestWaive_AfterTheLimit(t *testing.T) {
+	const script = "test -s src/done"
+	for name, c := range map[string]struct {
+		second string // what the reviewer says of attempt 2
+		want   Outcome
+	}{"review counts": {finds(t, bugOf("security", "")), Accepted}, "needs a reviewer": {"", OutOfBudget}} {
+		t.Run(name, func(t *testing.T) {
+			shortGoal(t, time.Hour)
+			work := "echo x > src/done"
+			if c.second == "" {
+				work = "touch src/other" // refused by the script, so not reviewed
+			}
+			root := approvedReview(t, goal{front: "attempts: 5\n"}, list(good, work), nil, list(finds(t, bugOf("crash", script)), c.second))
+			stop, id := "Attempt 2 failed", "2-1"
+			if c.second == "" {
+				id = "1-1"
+			}
+			stopAt(t, root, stop)
+			setState(t, root, func(st *store.TaskState) { st.ElapsedSec = 1e9 })
+			next := `Next: run "draoi run g"`
+			if c.want != Accepted {
+				next = "Next: raise goal_minutes in GOAL.md"
+			}
+			wantAll(t, mustWaive(t, root, id), next)
+			wantAll(t, status(t, root), next)
+			wantRun(t, root, c.want, 0, 0, 0)
+			if c.want == Accepted {
+				wantAll(t, report(t, root), "- script of finding 1-1: passed")
+			}
+		})
+	}
+}
+
+func TestFate(t *testing.T) {
+	t.Parallel()
+	a, b := bugOf("crash", ""), bugOf("crash", "")
+	a.ID, b.ID = "1-1", "2-1"
+	found := []store.Review{{Attempt: 1, Done: true, Findings: []store.Finding{a}}, {Attempt: 2, Done: true, Findings: []store.Finding{b}}}
+	rs := store.Reviews{List: found}
+	if got := fate(rs, 0, a); got != "found again as 2-1" {
+		t.Error(got)
+	}
+	rs.List = append(found, store.Review{Attempt: 3, Still: list("1-1")})
+	if got := fate(rs, 0, a); got != "open" {
+		t.Errorf("it blocks attempt 3, but is %q", got)
+	}
+	rs.List = append(rs.List, store.Review{Attempt: 4, Done: true})
+	if got := fate(rs, 0, a); got != "fixed" {
+		t.Error(got)
+	}
+}
+
+// Accepted work whose review has an open finding, or that another finding kept from a
+// review, is not believed: nothing else looks at that once the task is marked done.
+func TestRun_AcceptedWithAnOpenFinding(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(rv *store.Review){
+		"open": func(rv *store.Review) {
+			f := aBug("empty", "")
+			f.ID = "1-1"
+			rv.Findings = []store.Finding{f}
+		},
+		"still": func(rv *store.Review) { rv.Still = list("0-1") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := approvedReview(t, goal{}, list(good), nil, list(finds(t)))
+			wantRun(t, root, Accepted, 1, 0, 1)
+			rs := reviews(t, root)
+			change(&rs.List[0])
+			saveReviews(t, root, rs)
+			wantAll(t, status(t, root), "no review on record")
+			wantExit(t, draoi(t, root, "run", "g"), 2, "no review on record")
+		})
+	}
+}
+
+// Work that was brought back is found wanting again, and the run is killed before that is
+// counted: a waiver of it takes nothing off the count.
+func TestWaive_KilledWhileJudgedAgain(t *testing.T) {
+	t.Parallel()
+	root := approvedReview(t, goal{front: "attempts: 5\n"}, list(good, "echo 2 > src/done"), nil, list(finds(t, bugOf("crash", "")), finds(t, bugOf("security", ""))))
+	stopAt(t, root, "Attempt 2 failed")
+	mustWaive(t, root, "2-1")
+	if st := wantState(t, root, store.Verifying, 1, 2); st.LastCounted != 2 {
+		t.Fatalf("state = %+v", st)
+	}
+	rs := reviews(t, root)
+	again := rs.List[1]
+	f := bugOf("wrong-result", "")
+	f.ID = "2-2"
+	again.Findings = []store.Finding{f}
+	rs.List = append(rs.List, again)
+	saveReviews(t, root, rs)
+	mustWaive(t, root, "2-2")
+	wantState(t, root, store.Verifying, 1, 2)
+}
+
+// Another commit in the place of the one that was cleared is not judged as it.
+func TestWaive_RefSwapped(t *testing.T) {
+	t.Parallel()
+	root := approvedReview(t, goal{}, list(good, "true", "test ! -e src/evil"), nil, list(finds(t, aBug("empty", "")), "", finds(t)))
+	stopAt(t, root, "Taking over")
+	mustWaive(t, root, "1-1")
+	evil := git(t, root, "-c", "user.name=a", "-c", "user.email=a@x", "commit-tree", "-p", branch, "-m", "evil", evilTree(t, root))
+	git(t, root, "update-ref", "refs/draoi/g/t/2", evil)
+	_, calls, _, _ := runCrew(t, context.Background(), root)
+	if _, err := os.Stat(attemptFile(root, 2, "check.log")); err == nil || calls["second"] == 0 {
+		t.Errorf("the planted commit was judged: calls %v, %v", calls, err)
+	}
+	wantAll(t, report(t, root), "- attempt 2: interrupted")
 }
 
 // Draoi is killed after it saved the waiver and before it saved the state.

@@ -38,7 +38,7 @@ func Status(root, goalID string, personal contract.Personal, out io.Writer) erro
 			return err
 		}
 	}
-	settle(&r.st, r.reviews, g.Attempts) // as the next run would
+	settle(&r.st, r.reviews) // as the next run would
 	status, next, err := r.standing()
 	if err != nil {
 		return err

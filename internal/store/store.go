@@ -269,6 +269,30 @@ func checkStatus(path string, st Status) error {
 	return fmt.Errorf("%s: unknown status %q", path, st)
 }
 
+// KeepTask returns a function that puts the task's saved state and reviews back, byte
+// for byte as they are now.
+func (s *Store) KeepTask(task string) func() error {
+	var back []func() error
+	for _, path := range []string{s.stateFile(task), s.reviewsFile(task)} {
+		was, err := safefile.ReadFile(path, syscall.O_NOFOLLOW)
+		back = append(back, func() error {
+			now, nowErr := safefile.ReadFile(path, syscall.O_NOFOLLOW)
+			switch {
+			case errors.Is(err, fs.ErrNotExist) && errors.Is(nowErr, fs.ErrNotExist):
+				return nil
+			case errors.Is(err, fs.ErrNotExist):
+				return os.RemoveAll(path)
+			case err != nil:
+				return err
+			case nowErr == nil && bytes.Equal(was, now):
+				return nil
+			}
+			return writeAtomic(path, was, 0o644)
+		})
+	}
+	return func() error { return errors.Join(back[0](), back[1]()) }
+}
+
 func (s *Store) LoadApproval() (Approval, error) {
 	a, err := load[Approval](s.approvalFile(), "setup")
 	if errors.Is(err, fs.ErrNotExist) {

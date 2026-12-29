@@ -87,16 +87,20 @@ func fate(rs store.Reviews, i int, f store.Finding) string {
 	for _, later := range rs.List[i+1:] {
 		if !later.Done {
 			if slices.Contains(later.Still, f.ID) {
-				became = "open" // its script fails again
+				became = "open" // it blocks again
 			}
 			continue
 		}
-		for _, again := range later.Findings {
-			if again.Blocking() && again.Kind == f.Kind && again.File == f.File {
-				return "found again as " + name(again.ID)
-			}
+		if became != "open" {
+			continue // the first review after it says
 		}
 		became = "fixed"
+		for _, again := range later.Findings {
+			if again.Blocking() && again.Kind == f.Kind && again.File == f.File {
+				became = "found again as " + name(again.ID)
+				break
+			}
+		}
 	}
 	return became
 }
@@ -222,8 +226,8 @@ func (r *run) scripts(ctx context.Context, n int, commit string) (still []string
 		if !f.Shown {
 			continue
 		}
-		// Work that the branch holds is only judged again: it needs no more budget.
-		if limit, why := r.spent(); limit != "" && r.tip != commit {
+		// Work that the branch holds, or that needs no review any more, starts no agent.
+		if limit, why := r.spent(); limit != "" && r.tip != commit && !r.counts(commit) {
 			log.Close()
 			return nil, nil, r.over(n, limit, why)
 		}

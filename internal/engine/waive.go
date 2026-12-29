@@ -40,15 +40,15 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 		return err
 	}
 	defer unlock()
-	r := &run{repo: repo, s: s, g: g}
+	r := &run{repo: repo, s: s, g: g, began: time.Now()}
 	if r.approval, err = s.LoadApproval(); err != nil {
 		return err
 	}
-	// The limit of attempts comes from the files.
 	if r.g, _, _, err = r.verified(); err != nil {
 		return err
 	}
-	task := r.g.Tasks[0].ID
+	r.task = r.g.Tasks[0]
+	task := r.task.ID
 	if r.st, err = s.LoadTask(task); err != nil {
 		return err
 	}
@@ -107,7 +107,7 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 	if err := s.SaveReviews(task, r.reviews); err != nil {
 		return err
 	}
-	settle(&r.st, r.reviews, r.g.Attempts)
+	settle(&r.st, r.reviews)
 	if err := s.SaveTask(task, r.st); err != nil {
 		return fmt.Errorf("finding %s is waived, but the task's state could not be saved; the next run makes up for it: %w", f.ID, err)
 	}
@@ -116,7 +116,12 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 		fmt.Fprintf(out, "Attempt %d is still refused, because of: %s\n", r.st.Attempt, names(left))
 	}
 	if r.st.Status != store.Blocked {
-		fmt.Fprintf(out, "Next: run \"draoi run %s\"\n", r.g.ID)
+		next := fmt.Sprintf("run \"draoi run %s\"", r.g.ID)
+		r.before = r.st.ElapsedSec
+		if limit, _ := r.spent(); limit != "" && !r.counts(cleared(r.reviews, r.st.Attempt)) {
+			next = r.raise(limit, r.waits())
+		}
+		fmt.Fprintf(out, "Next: %s\n", next)
 	}
 	return nil
 }
@@ -163,7 +168,7 @@ func cleared(rs store.Reviews, n int) string {
 // settle brings st up to date with the waivers that it does not know of yet. An attempt
 // that only waived findings kept out is no longer a failure, and if it is the last one,
 // the next run judges it again.
-func settle(st *store.TaskState, rs store.Reviews, attempts int) {
+func settle(st *store.TaskState, rs store.Reviews) {
 	before := rs
 	before.Waived = map[string]store.Waiver{}
 	var ids []string
@@ -206,7 +211,8 @@ func settle(st *store.TaskState, rs store.Reviews, attempts int) {
 			st.Status, st.Baseline = store.Verifying, false
 		}
 	}
-	if st.Status == store.Blocked && fewer && st.Counted < attempts {
+	// With one fewer it is under its limit: fail blocks as soon as the limit is reached.
+	if st.Status == store.Blocked && fewer {
 		st.Status = store.Pending
 	}
 }
