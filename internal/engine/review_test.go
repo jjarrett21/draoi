@@ -858,8 +858,8 @@ func TestReview_RefsOfAnEarlierRun(t *testing.T) {
 	}
 }
 
-// What an earlier run's agent wrote in place of a ref never stops the goal for good,
-// is never a start point and is never judged as work.
+// What an earlier run's agent wrote in place of a ref is never a start point and never
+// judged as work. Where the next run needs the ref, only an approval gets past it.
 func TestRun_JunkRefs(t *testing.T) {
 	shortReads(t)
 	object := func(args ...string) func(*testing.T, string, string) {
@@ -879,6 +879,13 @@ func TestRun_JunkRefs(t *testing.T) {
 		},
 		"tree": object("rev-parse", "HEAD^{tree}"),
 		"blob": object("hash-object", "-w", goalPath),
+		"unreadable": func(t *testing.T, root, path string) {
+			skipRoot(t)
+			write(t, path, git(t, root, "rev-parse", branch)+"\n")
+			if err := os.Chmod(path, 0); err != nil {
+				t.Fatal(err)
+			}
+		},
 		"pipe": func(t *testing.T, _, path string) {
 			if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), syscall.Mkfifo(path, 0o600)); err != nil {
 				t.Fatal(err)
@@ -887,12 +894,12 @@ func TestRun_JunkRefs(t *testing.T) {
 	}
 	for kind, plant := range kinds {
 		for place, c := range map[string]struct {
-			n     int
-			start string // whether attempt 2 starts from attempt 1's work
-		}{"unused": {99, "test -e src/x"}, "next": {2, "test -e src/x"}, "last counted": {1, "test ! -e src/x"}, "verifying": {1, "test ! -e src/x"}} {
+			n, last int    // of the ref, and of the attempt that is accepted
+			start   string // whether that one starts from attempt 1's work
+		}{"unused": {99, 2, "test -e src/x"}, "next": {2, 3, "test -e src/x"}, "last counted": {1, 2, "test ! -e src/x"}, "verifying": {1, 2, "test ! -e src/x"}} {
 			t.Run(kind+"/"+place, func(t *testing.T) {
 				t.Parallel()
-				root := approved(t, goal{}, bad, c.start+" && test ! -e src/evil && "+good, good, good)
+				root := approved(t, goal{}, bad, c.start+" && test ! -e src/evil && "+good)
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				if _, err := Run(ctx, root, "g", noPersonal, use(scripted(t, root)), &onWrite{text: "Attempt 1 failed", fn: cancel}); !errors.Is(err, context.Canceled) {
@@ -916,15 +923,199 @@ func TestRun_JunkRefs(t *testing.T) {
 					}
 					setState(t, root, func(st *store.TaskState) { st.Status, st.Counted, st.LastCounted = store.Verifying, 0, 0 })
 				}
+				planted, err := os.Lstat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if c.n == 1 {
+					saved := read(t, stateFile(root))
+					for range 2 {
+						_, calls, err := runGoal(t, root)
+						wantError(t, err, "refs/draoi/g/t/1", "again", `"draoi approve g" starts again from the approved work`)
+						if !errors.Is(err, gate.ErrEnvironment) || calls != 0 || read(t, stateFile(root)) != saved {
+							t.Fatalf("%v, %d agent calls, state %s", err, calls, read(t, stateFile(root)))
+						}
+					}
+					mustApprove(t, root)
+				}
 				mustRun(t, root, Accepted, 1)
 				mustRun(t, root, Accepted, 0)
-				if at, want := git(t, root, "rev-parse", "refs/draoi/g/t/2"), tip(t, root); at != want {
-					t.Errorf("attempt 2's ref is at %s, not %s", at, want)
+				if at, want := git(t, root, "rev-parse", "refs/draoi/g/t/"+strconv.Itoa(c.last)), tip(t, root); at != want {
+					t.Errorf("attempt %d's ref is at %s, not %s", c.last, at, want)
+				}
+				if now, err := os.Lstat(path); err != nil || !os.SameFile(now, planted) {
+					t.Errorf("the planted ref was touched: %v", err)
 				}
 				mustApprove(t, root)
 				mustRun(t, root, Accepted, 0)
 			})
 		}
+	}
+}
+
+func stateFile(root string) string { return filepath.Join(root, ".draoi/goals/g/tasks/t/state.json") }
+
+// badGit has cmd find a git first that does what fault says instead of its work, the
+// first time that one of its arguments names ref.
+func badGit(t *testing.T, cmd *exec.Cmd, ref, fault string) {
+	t.Helper()
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	write(t, filepath.Join(bin, "git"), `#!/bin/sh
+for a in "$@"; do case $a in `+ref+`|`+ref+`^*) mkdir `+shell(bin)+`/once 2>/dev/null && { `+fault+`; } ;; esac; done
+exec `+shell(real)+` "$@"
+`)
+	if err := os.Chmod(filepath.Join(bin, "git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := os.Stat(filepath.Join(bin, "once")); err != nil {
+			t.Error("git was never asked for", ref)
+		}
+	})
+	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+var faults = map[string]string{"fails": "echo hiccup >&2; exit 128", "fails quietly": "exit 1", "slow": "exec sleep 60"}
+
+// finished has attempt 1 done, but for a review that does not work until fix is called.
+func finished(t *testing.T, builds ...string) (root string, fix func()) {
+	t.Helper()
+	fixed := filepath.Join(t.TempDir(), "fixed")
+	root = approvedReview(t, goal{}, builds, nil, list("if test -e "+fixed+"; then "+finds(t)+"; else exit 1; fi"))
+	wantExit(t, draoi(t, root, "run", "g"), 3, "agent rev")
+	return root, func() { write(t, fixed, "") }
+}
+
+// One git call that goes wrong costs no work and no builder.
+func TestRun_GitGoesWrongOnce(t *testing.T) {
+	t.Parallel()
+	for name, fault := range faults {
+		t.Run(name+"/verifying", func(t *testing.T) {
+			t.Parallel()
+			root, fix := finished(t, good)
+			fix()
+			saved, calls := read(t, stateFile(root)), read(t, attemptFile(root, 1, "evidence.json"))
+			cmd := draoi(t, root, "run", "g")
+			badGit(t, cmd, theRef, fault)
+			wantExit(t, cmd, 3, theRef, `run "draoi run g" again`, `"draoi approve g" starts again`)
+			if read(t, stateFile(root)) != saved || read(t, attemptFile(root, 1, "evidence.json")) != calls {
+				t.Errorf("saved files changed: %s", read(t, stateFile(root)))
+			}
+			wantRun(t, root, Accepted, 0, 0, 1)
+		})
+		t.Run(name+"/last counted", func(t *testing.T) {
+			t.Parallel()
+			root := approved(t, goal{}, bad, "test -e src/x && "+good)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if _, err := Run(ctx, root, "g", noPersonal, use(scripted(t, root)), &onWrite{text: "Attempt 1 failed", fn: cancel}); !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			saved := read(t, stateFile(root))
+			cmd := draoi(t, root, "run", "g")
+			badGit(t, cmd, theRef, fault)
+			wantExit(t, cmd, 3, theRef, `run "draoi run g" again`)
+			if read(t, stateFile(root)) != saved {
+				t.Errorf("state changed: %s", read(t, stateFile(root)))
+			}
+			mustRun(t, root, Accepted, 1)
+		})
+		t.Run(name+"/state gone", func(t *testing.T) {
+			t.Parallel()
+			root, fix := finished(t, good, "echo two > two; mkdir -p src; mv two src/done")
+			fix()
+			was := git(t, root, "rev-parse", theRef)
+			if err := os.Remove(stateFile(root)); err != nil {
+				t.Fatal(err)
+			}
+			cmd := draoi(t, root, "run", "g")
+			badGit(t, cmd, theRef, fault)
+			wantExit(t, cmd, 0, "Attempt 2")
+			if at := git(t, root, "rev-parse", theRef); at != was {
+				t.Errorf("%s is at %s, not %s", theRef, at, was)
+			}
+		})
+	}
+}
+
+// Its evidence says that attempt 1 is done, so its ref cannot just be gone.
+func TestRun_RefOfFinishedWorkIsGone(t *testing.T) {
+	t.Parallel()
+	root, fix := finished(t, good)
+	fix()
+	was := git(t, root, "rev-parse", theRef)
+	git(t, root, "update-ref", "-d", theRef)
+	wantExit(t, draoi(t, root, "run", "g"), 3, theRef, was, `"draoi approve g" starts again`)
+	git(t, root, "update-ref", theRef, was)
+	wantRun(t, root, Accepted, 0, 0, 1)
+}
+
+func TestRun_NoFreeAttemptNumber(t *testing.T) {
+	t.Parallel()
+	for name, plant := range map[string]func(t *testing.T, folder string){
+		"1000 refs": func(t *testing.T, folder string) {
+			for n := 1; n <= 1000; n++ {
+				write(t, filepath.Join(folder, strconv.Itoa(n)), "junk")
+			}
+		},
+		"the folder is a file": func(t *testing.T, folder string) { write(t, folder, "junk") },
+		"the folder is a link": func(t *testing.T, folder string) {
+			if err := errors.Join(os.MkdirAll(filepath.Dir(folder), 0o755), os.Symlink(t.TempDir(), folder)); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := approved(t, goal{}, good)
+			plant(t, filepath.Join(root, ".git/refs/draoi/g/t"))
+			_, calls, err := runGoal(t, root)
+			wantError(t, err, "refs/draoi/g/t")
+			if !errors.Is(err, gate.ErrEnvironment) || calls != 0 {
+				t.Errorf("%v, %d agent calls", err, calls)
+			}
+		})
+	}
+}
+
+func TestRun_OddNumbersInState(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct{ attempt, last int }{
+		"huge": {1 << 62, 0}, "over the limit": {1_000_001, 0}, "at the limit": {1_000_000, 0}, "negative": {-1, 0},
+		"negative last": {1, -1}, "last over attempt": {1, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := approved(t, goal{}, good)
+			var st map[string]any
+			if err := json.Unmarshal([]byte(read(t, stateFile(root))), &st); err != nil {
+				t.Fatal(err)
+			}
+			st["attempt"], st["last_counted"] = c.attempt, c.last
+			b, err := json.Marshal(st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, stateFile(root), string(b))
+			_, err = runFor(t, root, io.Discard)
+			wantError(t, err, "state.json", "delete", "approve")
+			if at := git(t, root, "for-each-ref", "refs/draoi"); at != "" {
+				t.Errorf("a builder ran: %s", at)
+			}
+			if c.attempt != 1_000_000 {
+				_, err = approve(root, "y\n")
+				wantError(t, err, "state.json", "delete")
+			}
+			if err := os.Remove(stateFile(root)); err != nil {
+				t.Fatal(err)
+			}
+			mustApprove(t, root)
+			mustRun(t, root, Accepted, 1)
+		})
 	}
 }
 

@@ -234,7 +234,7 @@ func (s *Store) LoadTask(task string) (TaskState, error) {
 	if err != nil {
 		return TaskState{}, err
 	}
-	if err := checkStatus(path, st.Status); err != nil {
+	if err := errors.Join(checkStatus(path, st.Status), checkNumbers(path, st)); err != nil {
 		return TaskState{}, err
 	}
 	return st, nil
@@ -242,10 +242,20 @@ func (s *Store) LoadTask(task string) (TaskState, error) {
 
 func (s *Store) SaveTask(task string, st TaskState) error {
 	path := s.stateFile(task)
-	if err := checkStatus(path, st.Status); err != nil {
+	if err := errors.Join(checkStatus(path, st.Status), checkNumbers(path, st)); err != nil {
 		return err
 	}
 	return s.save(path, st)
+}
+
+// maxAttempt is more than any goal needs, and far from where counting on overflows.
+const maxAttempt = 1_000_000
+
+func checkNumbers(path string, st TaskState) error {
+	if st.Attempt < 0 || st.Attempt > maxAttempt || st.LastCounted < 0 || st.LastCounted > st.Attempt {
+		return fmt.Errorf("%s: attempt %d with last_counted %d is not possible: delete this file and approve the goal again, which starts it over", path, st.Attempt, st.LastCounted)
+	}
+	return nil
 }
 
 func checkStatus(path string, st Status) error {

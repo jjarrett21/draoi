@@ -247,23 +247,37 @@ func (r *run) keepRefs() {
 	}
 }
 
-// remember reads, before anything runs, the commit of each attempt and the tree of
-// each commit that a review refused.
+// remember reads, before anything runs, the commits of the at most two attempts that
+// this run can go on from, and the tree of each commit that a review refused.
 func (r *run) remember() error {
 	r.commits, r.trees = map[int]string{}, map[string]string{}
-	for n := 1; n <= r.st.Attempt; n++ { // a ref with another number is not Draoi's
-		commit, err := r.repo.CommitAt(r.attemptRef(n))
-		switch {
-		case err == nil:
-			r.commits[n] = commit
-		case gitx.Interrupted(err):
-			return err
-		case !errors.Is(err, gitx.ErrNoRef): // stopping would stop every later run too
-			fmt.Fprintf(r.out, "warning: the work of attempt %d cannot be read: %s\n", n, name(err.Error()))
-		}
+	if r.st.Status == store.Accepted || r.st.Status == store.Blocked {
+		return nil // nothing goes on from them
 	}
-	if r.st.Status == store.Accepted {
-		return nil // nothing is judged against them
+	var needed []int
+	resumed := !r.st.Baseline && (r.st.Status == store.Running || r.st.Status == store.Verifying)
+	if resumed {
+		needed = append(needed, r.st.Attempt)
+	}
+	if r.st.LastCounted > 0 && !r.st.RestartClean {
+		needed = append(needed, r.st.LastCounted)
+	}
+	for i, n := range needed {
+		commit, err := r.repo.CommitAt(r.attemptRef(n))
+		if errors.Is(err, gitx.ErrNoRef) {
+			ev, everr := r.s.LoadEvidence(r.task.ID, n)
+			if i > 0 || !resumed || everr != nil || ev.Kind != "task" || !ev.Proves(ev.Commit, r.approval.Hash) {
+				continue
+			}
+			err = fmt.Errorf("it is gone, but attempt %d passed its check with commit %s", n, name(ev.Commit))
+		}
+		if gitx.Interrupted(err) {
+			return err
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %s, the work of attempt %d, cannot be read: %w: run \"draoi run %s\" again; if this stays, \"draoi approve %s\" starts again from the approved work", gate.ErrEnvironment, r.attemptRef(n), n, err, r.g.ID, r.g.ID)
+		}
+		r.commits[n] = commit
 	}
 	for _, rv := range r.reviews.List {
 		if rv.Done && len(standing(r.reviews, rv)) > 0 {
@@ -362,6 +376,10 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	if r.tip, err = r.repo.Resolve(r.ref); err != nil {
 		return "", needsApproval{fmt.Errorf("branch draoi/%s: %w: %s", r.g.ID, err, again)}
 	}
+	// Before anything is saved: if this stops the run, the next one finds all as it was.
+	if err := r.remember(); err != nil {
+		return "", err
+	}
 	if r.settings, err = r.repo.SettingsFingerprint(); err != nil {
 		return "", err
 	}
@@ -393,9 +411,6 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		r.note = "The baseline check of an earlier run was interrupted."
 		fmt.Fprintln(r.out, r.note)
 		r.st.Status, r.st.Baseline = store.Pending, false
-	}
-	if err := r.remember(); err != nil {
-		return "", err
 	}
 	switch r.st.Status {
 	case store.Running, store.Verifying:
@@ -559,6 +574,9 @@ func (r *run) baseline(ctx context.Context) error {
 	return nil
 }
 
+// maxSkipped is how many attempt numbers in a row may have a ref already.
+const maxSkipped = 1000
+
 func (r *run) attemptRefs() string { return "refs/draoi/" + r.g.ID + "/" + r.task.ID }
 
 func (r *run) attemptRef(n int) string { return r.attemptRefs() + "/" + strconv.Itoa(n) }
@@ -575,14 +593,19 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if limit, why := r.spent(); limit != "" {
 		return r.outOf(limit, why)
 	}
-	// A number with a commit is used, even if the saved state has forgotten it. Anything
-	// else there was planted, and PutBack replaces it.
+	// Only a number without a ref is free: whatever is there, the saved state can have
+	// forgotten finished work.
 	n := r.st.Attempt + 1
-	for ; ; n++ {
-		if _, err := r.repo.CommitAt(r.attemptRef(n)); gitx.Interrupted(err) {
-			return "", err
-		} else if err != nil {
+	for {
+		_, err := r.repo.CommitAt(r.attemptRef(n))
+		if errors.Is(err, gitx.ErrNoRef) {
 			break
+		}
+		if cerr := ctx.Err(); cerr != nil || gitx.Interrupted(err) {
+			return "", errors.Join(cerr, err)
+		}
+		if n++; n > r.st.Attempt+maxSkipped {
+			return "", errors.Join(fmt.Errorf("%w: none of the %d attempt numbers from %d on is free: look at the refs in %s", gate.ErrEnvironment, maxSkipped, r.st.Attempt+1, r.attemptRefs()), err)
 		}
 	}
 	r.st.Attempt, r.st.Status = n, store.Running

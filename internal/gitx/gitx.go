@@ -188,21 +188,38 @@ func (r Repo) Resolve(ref string) (string, error) {
 	return r.verify(ref + "^{commit}")
 }
 
-// CommitAt is Resolve for a ref that Draoi wrote: one that holds anything but the hash
-// of a commit, a tag of one included, gives ErrNoRef.
+// CommitAt returns the commit whose hash is in ref, which Draoi wrote. ErrNoRef means
+// that nothing at all is there: whatever else there is, and a git that fails, is another
+// error.
 func (r Repo) CommitAt(ref string) (string, error) {
-	at, err := r.verify(ref)
+	common, err := r.CommonDir()
 	if err != nil {
 		return "", err
 	}
-	commit, err := r.Resolve(at)
-	if err == nil && commit != at {
-		err = fmt.Errorf("%w: %s is a tag", ErrNoRef, ref)
+	path := filepath.Join(common, filepath.FromSlash(ref))
+	if err := realFolders(filepath.Dir(path)); err != nil {
+		return "", err
 	}
+	refs, err := r.Refs(ref)
 	if err != nil {
 		return "", err
 	}
-	return commit, nil
+	at := refs[ref]
+	if at == "" {
+		// git lists no ref that it cannot read.
+		if _, err := os.Lstat(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		} else if err == nil || len(refs) > 0 {
+			return "", fmt.Errorf("%s is not a ref that git can read", path)
+		}
+		return "", fmt.Errorf("%w: %s", ErrNoRef, ref)
+	}
+	if commit, err := r.Resolve(at); err != nil && !errors.Is(err, ErrNoRef) {
+		return "", err
+	} else if commit != at {
+		return "", fmt.Errorf("%s holds %s, which git does not find as a commit", ref, at)
+	}
+	return at, nil
 }
 
 func (r Repo) Tree(commit string) (string, error) { return r.verify(commit + "^{tree}") }
