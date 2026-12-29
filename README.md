@@ -366,7 +366,17 @@ The tests are in [`internal/engine`](internal/engine).
 
 ## Why these choices
 
-<!-- The author will write this section. -->
+**Proof over promises.** It's easy to get agents to write a lot of code. The hard part is knowing it works. An agent once told me an issue was fixed, so I let it push a new build to TestFlight. The issue was worse, and it took 3 to 5 more rounds to sort out. So in Draoi, an agent saying "done" counts for nothing. The checks have to pass.
+
+**A human in the loop.** I didn't want to lose the person along the way. You approve the work before it starts, and only you can dismiss a reviewer's finding.
+
+**Time over tokens.** Tokens are a negligible cost at this point. Time is the big one. A second agent reviewing the work costs a little more up front, but a false "fixed" costs me far more.
+
+**Any agent.** Claude is good, but it's not everyone's go-to. People use Codex, Grok and many more, so Draoi should work with whichever you have, even if that's only one.
+
+**Go.** I compared it with TypeScript and Rust. Draoi mostly starts programs, waits for them and stops them cleanly, which Go does well with only its standard library. TypeScript would need the right Node version installed. Rust's speed would hardly show, because Draoi spends its time waiting on agents and tests.
+
+**Strict on purpose.** Draoi is slower than letting an agent run free. Verification and proof outweigh speed and AI slop.
 
 ## Limits
 
