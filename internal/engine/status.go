@@ -153,6 +153,13 @@ func (r *run) standing() (status, next string, err error) {
 		if r.st.PID == 0 && !r.st.Baseline && cleared(r.reviews, r.st.Attempt) != "" {
 			return fmt.Sprintf("attempt %d has no open finding any more, and is to be judged again", r.st.Attempt), run, nil
 		}
+		if r.st.Status == store.Verifying && r.st.PID == 0 && !r.g.ReviewOff && r.waits() {
+			// waits looks at the task check alone, and the goal check can have been cut short.
+			commit, _ := r.repo.Resolve(r.attemptRef(r.st.Attempt))
+			if goal, err := r.s.LoadGoalEvidence(); err == nil && goal.Kind == "goal" && goal.Proves(commit, r.approval.Hash) {
+				return fmt.Sprintf("attempt %d passed its checks and waits for its review", r.st.Attempt), run, nil
+			}
+		}
 		return "possibly interrupted during " + during, run, nil
 	case store.Blocked:
 		return "blocked", r.retry(), nil

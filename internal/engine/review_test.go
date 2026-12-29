@@ -260,6 +260,12 @@ func TestReview_MissingOrInvalid(t *testing.T) {
 				t.Errorf("state = %+v", st)
 			}
 			wantNext(t, root, "attempt 1 passed its check", "draoi run g")
+			wantAll(t, status(t, root), "Status: attempt 1 passed its checks and waits for its review\n", `Next: run "draoi run g"`)
+			// Without it nothing says that the goal check passed.
+			if err := os.Remove(filepath.Join(root, ".draoi/goals/g/evidence.json")); err != nil {
+				t.Fatal(err)
+			}
+			wantAll(t, status(t, root), "Status: possibly interrupted during attempt 1\n", `Next: run "draoi run g"`)
 			write(t, fixed, "")
 			wantRun(t, root, Accepted, 0, 0, 1)
 		})
