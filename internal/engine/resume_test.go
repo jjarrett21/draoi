@@ -598,17 +598,58 @@ func TestLimit_BeforeTheBaseline(t *testing.T) {
 	}
 }
 
-func TestLimit_NoCostNoticeUnlessAnAgentFinished(t *testing.T) {
-	t.Parallel()
-	root := approved(t, goal{front: "budget_usd: 1\n"}, "exit 3")
-	var out strings.Builder
-	if _, err := Run(context.Background(), root, "g", noPersonal, use(scripted(t, root)), &out); err == nil {
-		t.Fatal("no error")
-	}
-	for _, s := range []string{out.String(), report(t, root), status(t, root)} {
-		if strings.Contains(s, "could not be enforced") {
-			t.Errorf("said of an agent that never finished:\n%s", s)
-		}
+// It is said if an agent ran and no cost has come back, however the agent ended.
+func TestLimit_CostNotice(t *testing.T) {
+	const notice = "budget_usd is set: the budget could not be enforced, because an attempt did not report its cost"
+	const slow = "echo $$ > src/x; sleep 30"
+	cost := agent.Result{CostUSD: 0.1, CostKnown: true}
+	for name, c := range map[string]struct {
+		script string
+		priced int // the attempt that reports a cost
+		never  bool
+		want   bool
+	}{
+		"every attempt timed out": {script: slow, want: true},
+		"failed":                  {script: "exit 3", want: true},
+		"never started":           {never: true},
+		"cut short, then priced":  {script: slow, priced: 2},
+		"priced, then cut short":  {script: slow, priced: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := approved(t, goal{front: "budget_usd: 1\nattempts: 2\n"}, c.script)
+			shortAttempts(t, time.Second)
+			a := scripted(t, root)
+			run := a.fn
+			a.fn = func(ctx context.Context, r agent.Request) (agent.Result, error) {
+				if c.never {
+					return agent.Result{}, agent.ErrUnavailable
+				}
+				res, err := run(ctx, r)
+				if r.Attempt == c.priced {
+					res = cost
+				}
+				return res, err
+			}
+			var out strings.Builder
+			Run(context.Background(), root, "g", noPersonal, use(a), &out)
+			for where, s := range map[string]string{"output": out.String(), "report": report(t, root), "status": status(t, root)} {
+				want := notice
+				if where == "status" {
+					_, want, _ = strings.Cut(notice, ": ")
+				}
+				if got := strings.Contains(s, want); got != c.want || !c.want && strings.Contains(s, "could not be enforced") {
+					t.Errorf("%s: said %v, want %v:\n%s", where, got, c.want, s)
+				}
+			}
+			if !c.want {
+				return
+			}
+			// While an agent runs, it may still report one.
+			setState(t, root, func(st *store.TaskState) { st.Status = store.Running })
+			if s := status(t, root); strings.Contains(s, "could not be enforced") {
+				t.Errorf("said during an attempt:\n%s", s)
+			}
+		})
 	}
 }
 

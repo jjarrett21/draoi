@@ -139,9 +139,6 @@ func TestCommand_RelativePathEntrySkipped(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 	// The PATH that the agent gets counts, not Draoi's own.
-	own := t.TempDir()
-	program(t, filepath.Join(own, "claude"), "#!/bin/sh\nexit 1\n") // so that no real one can be started
-	t.Setenv("PATH", own+string(os.PathListSeparator)+os.Getenv("PATH"))
 	r := request(t)
 	r.Dir, r.Env = work, []string{"PATH=" + path}
 	if _, err := runClaude(t, context.Background(), contract.Agent{}, r); err != nil {

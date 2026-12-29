@@ -93,8 +93,11 @@ func TestCodex_Failed(t *testing.T) {
 
 func TestCodex_NoFinalEvent(t *testing.T) {
 	codexFails(t, `echo '{"type":"turn.started"}'`, "no final event (exit code 0)")
-	codexFails(t, "echo 'error: unexpected argument' >&2; exit 2", "no final event (exit code 2)")
+	codexFails(t, "echo note; echo 'Error: unknown feature' >&2; echo '{}'; exit 1", "no final event (exit code 1) Error: unknown feature")
+	// The usage that follows such an error does not hide it.
+	codexFails(t, `printf 'error: unexpected argument\n\nUsage: codex exec\n\nTry --help.\n' >&2; exit 2`, "no final event (exit code 2) error: unexpected argument")
 	codexFails(t, `echo '{"type":"error","message":"Not logged in"}'; exit 1`, "Not logged in")
+	codexFails(t, `echo '{"type":"error","message":"Not logged in"}'; echo note; exit 1`, "Not logged in")
 	codexFails(t, `echo '{"type":"error","message":"Not logged in"}'`, "Not logged in")
 }
 

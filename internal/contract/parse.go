@@ -137,6 +137,8 @@ func loadConfig(root string) (Config, error) {
 			}
 		} else if !slices.Contains(kinds, c.Agent) {
 			errs = append(errs, fmt.Errorf(`"agent" must be %s, got %q`, kindNames, c.Agent))
+		} else if _, ok := raw["allowed_tools"]; ok && c.Agent == "codex" {
+			errs = append(errs, errors.New(`"allowed_tools" is only for "agent": "claude"`))
 		}
 		errs = append(errs, validateConfig(c)...)
 	}

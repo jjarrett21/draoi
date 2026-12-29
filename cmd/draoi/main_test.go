@@ -53,6 +53,16 @@ func TestMain(m *testing.M) {
 		} {
 			os.Setenv(name, value)
 		}
+		stub := filepath.Join(home, "bin") // no test starts a real agent
+		if err := os.Mkdir(stub, 0o755); err != nil {
+			panic(err)
+		}
+		for _, program := range []string{"claude", "codex", "cursor-agent"} {
+			if err := os.WriteFile(filepath.Join(stub, program), []byte("#!/bin/sh\necho \"a test started $0\" >&2\nexit 1\n"), 0o755); err != nil {
+				panic(err)
+			}
+		}
+		os.Setenv("PATH", stub+string(os.PathListSeparator)+os.Getenv("PATH"))
 		return m.Run()
 	}())
 }
@@ -64,6 +74,14 @@ func opened(root string) *store.Store {
 		panic(err)
 	}
 	return s
+}
+
+func TestNoRealAgent(t *testing.T) {
+	for _, program := range []string{"claude", "codex", "cursor-agent"} {
+		if path, err := exec.LookPath(program); err != nil || filepath.Dir(path) != filepath.Join(os.Getenv("HOME"), "bin") {
+			t.Errorf("%s is %s, %v", program, path, err)
+		}
+	}
 }
 
 func TestRefusals(t *testing.T) {

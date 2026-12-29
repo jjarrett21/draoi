@@ -45,7 +45,7 @@ func Status(root, goalID string, personal contract.Personal, out io.Writer) erro
 	cost, partly := cost(st)
 	if g.BudgetUSD > 0 {
 		cost += fmt.Sprintf(" of $%.2f (budget_usd)", g.BudgetUSD)
-		if st.Unpriced {
+		if unpriced(st) {
 			cost += unenforced
 		}
 	} else {
@@ -158,4 +158,11 @@ func raise(limit, goalID string) string {
 	return fmt.Sprintf("raise %s in GOAL.md, then run \"draoi approve %s\" to continue", limit, goalID)
 }
 
-const unenforced = ": the budget could not be enforced, because the agent does not report cost"
+const unenforced = ": the budget could not be enforced, because an attempt did not report its cost"
+
+// unpriced says whether budget_usd had nothing to go by. An agent that was cut
+// short does not count if another attempt has reported a cost, and one that is
+// still running may yet report one.
+func unpriced(st store.TaskState) bool {
+	return st.Unpriced || st.Uncosted && !st.CostKnown && st.Status != store.Running
+}

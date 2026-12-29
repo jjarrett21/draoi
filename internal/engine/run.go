@@ -135,7 +135,7 @@ func Run(ctx context.Context, root, goalID string, personal func() (contract.Per
 	if rerr := r.report(outcome, err); rerr != nil {
 		return "", errors.Join(err, fmt.Errorf("write the report: %w", rerr))
 	}
-	if r.g.BudgetUSD > 0 && r.st.Unpriced {
+	if r.g.BudgetUSD > 0 && unpriced(r.st) {
 		fmt.Fprintf(out, "warning: budget_usd is set%s\n", unenforced)
 	}
 	if err == nil {

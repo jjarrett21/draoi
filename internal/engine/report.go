@@ -126,7 +126,7 @@ func (r *run) report(outcome Outcome, failed error) error {
 
 	cost, partly := cost(r.st)
 	cost += partly
-	if r.g.BudgetUSD > 0 && r.st.Unpriced {
+	if r.g.BudgetUSD > 0 && unpriced(r.st) {
 		cost += "\nBudget: budget_usd is set" + unenforced
 	}
 	fmt.Fprintf(&b, "\n## Time and cost\nTime: %s since approval\nCost: %s\n\nReview: not run (not built yet)\n",

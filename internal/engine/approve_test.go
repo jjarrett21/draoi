@@ -76,8 +76,8 @@ func TestMain(m *testing.M) {
 		if err := os.Mkdir(stub, 0o755); err != nil {
 			panic(err)
 		}
-		for _, program := range []string{"claude", "tool"} {
-			if err := os.WriteFile(filepath.Join(stub, program), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		for _, program := range []string{"claude", "codex", "cursor-agent", "tool"} {
+			if err := os.WriteFile(filepath.Join(stub, program), []byte("#!/bin/sh\necho \"a test started $0\" >&2\nexit 1\n"), 0o755); err != nil {
 				panic(err)
 			}
 		}
@@ -579,6 +579,21 @@ func TestApprove_AcceptedStillPasses(t *testing.T) {
 	}
 	if ev.Kind != "task" || !ev.Proves(git(t, root, "rev-parse", branch), a.Hash) || a.BaseCommit != ev.Commit {
 		t.Errorf("evidence = %+v, approval %+v", ev, a)
+	}
+}
+
+// A budget set now says nothing of an agent that ran before it.
+func TestApprove_AcceptedWithoutACost(t *testing.T) {
+	t.Parallel()
+	root, s, st := accepted(t)
+	st.CostUSD, st.CostKnown, st.Uncosted, st.Unpriced = 0, false, true, true
+	if err := s.SaveTask("t", st); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(root, goalPath), "---\ncheck: true\nbudget_usd: 1\n---\nThe goal.\n")
+	mustApprove(t, root)
+	if s := status(t, root); strings.Contains(s, "could not be enforced") {
+		t.Errorf("status:\n%s", s)
 	}
 }
 

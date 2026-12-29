@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/jjarrett21/draoi/internal/contract"
 )
@@ -36,6 +37,7 @@ func (c codex) Run(ctx context.Context, r Request) (Result, error) {
 	a := contract.Agent(c)
 	var last event // the one that says how it ended
 	var problem string
+	var said string // the last line that is not JSON, or one that says "error:", which usage can follow
 	code, err := logged(ctx, a, "codex", c.args(), r, func(line []byte) {
 		var got event
 		json.Unmarshal(line, &got) // a field of another type does not hide the rest
@@ -44,6 +46,9 @@ func (c codex) Run(ctx context.Context, r Request) (Result, error) {
 			last = got
 		case "error":
 			problem = short(got.Message)
+		}
+		if text := string(line); line[0] != '{' && (strings.HasPrefix(text, "error:") || !strings.HasPrefix(said, "error:")) {
+			said = text
 		}
 	})
 	switch {
@@ -58,7 +63,7 @@ func (c codex) Run(ctx context.Context, r Request) (Result, error) {
 	case last.Type == "" && problem != "":
 		return Result{}, failed(a, r, problem)
 	case last.Type == "":
-		return Result{}, failed(a, r, fmt.Sprintf("no final event (exit code %d)", code))
+		return Result{}, failed(a, r, strings.TrimSpace(fmt.Sprintf("no final event (exit code %d) %s", code, short(said))))
 	case code != 0:
 		return Result{}, failed(a, r, fmt.Sprintf("exit code %d", code))
 	}

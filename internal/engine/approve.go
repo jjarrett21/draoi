@@ -264,6 +264,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	if kept {
 		state.Settings = "" // approving accepts git's settings as they are
 		state.Unpriced = false
+		state.Uncosted = state.Uncosted && state.CostKnown // the budget is new to the agents that ran
 		err = errors.Join(s.SaveTask(task.ID, state), s.SaveEvidence(task.ID, state.Attempt, ev))
 	} else {
 		// A process that could not be stopped stays recorded.

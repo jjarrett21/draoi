@@ -24,6 +24,7 @@ func TestLive_Claude(t *testing.T) {
 	if os.Getenv("DRAOI_LIVE") != "1" {
 		t.Skip("spends money: set DRAOI_LIVE=1 to run it")
 	}
+	t.Setenv("PATH", realPath)
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	root := t.TempDir()
