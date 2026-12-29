@@ -1538,3 +1538,56 @@ func TestRun_HelperLeftBehind(t *testing.T) {
 		t.Errorf("%q, %v", out, err)
 	}
 }
+
+func TestReplay(t *testing.T) {
+	r := newRepo(t)
+	commit := func(message string) string {
+		t.Helper()
+		git(t, r.Root, "add", "-A")
+		git(t, r.Root, "commit", "-qm", message)
+		return git(t, r.Root, "rev-parse", "HEAD")
+	}
+	path := func(name string) string { return filepath.Join(r.Root, name) }
+	write(t, path("goal"), "old\n")
+	write(t, path("dropped"), "x\n")
+	write(t, path("code"), "a\n")
+	from := commit("from")
+	write(t, path("code"), "b\n")
+	write(t, path("new"), "n\n")
+	work := commit("work")
+	git(t, r.Root, "checkout", "-q", "--detach", from)
+	write(t, path("goal"), "new\n")
+	write(t, path("tool"), "#!/bin/sh\n")
+	if err := errors.Join(os.Remove(path("dropped")), os.Chmod(path("tool"), 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	onto := commit("onto")
+
+	got, err := r.Replay(work, from, onto, "kept")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parent := git(t, r.Root, "log", "-1", "--format=%P", got); parent != onto {
+		t.Errorf("parents %s, want %s", parent, onto)
+	}
+	if files, err := r.ChangedFiles(onto, got); err != nil || !slices.Equal(files, []string{"code", "new"}) {
+		t.Errorf("changed %q, %v", files, err)
+	}
+	if s := git(t, r.Root, "status", "--porcelain"); s != "" || git(t, r.Root, "rev-parse", "HEAD") != onto {
+		t.Errorf("the checkout changed: %s", s)
+	}
+	if data, exec, err := r.File(got, "goal"); err != nil || string(data) != "new\n" || exec {
+		t.Errorf("goal: %q, %v, %v", data, exec, err)
+	}
+	if _, exec, err := r.File(got, "tool"); err != nil || !exec {
+		t.Errorf("tool: %v, %v", exec, err)
+	}
+	if _, _, err := r.File(got, "dropped"); !errors.Is(err, ErrNoRef) {
+		t.Errorf("a removed file came back: %v", err)
+	}
+
+	write(t, path("code"), "c\n")
+	if got, err := r.Replay(work, from, commit("conflict"), "kept"); err == nil {
+		t.Errorf("a conflict gave %s", got)
+	}
+}

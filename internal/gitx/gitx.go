@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -629,6 +630,48 @@ func (r Repo) Files(commit string) ([]string, error) {
 		return nil, err
 	}
 	return nulList(out), nil
+}
+
+// File returns what a regular file at path holds in commit, and whether it is executable
+// there. ErrNoRef means that there is no such file.
+func (r Repo) File(commit, path string) (data []byte, exec bool, err error) {
+	out, err := r.git("ls-tree", "-l", "-z", "--full-tree", commit, "--", path)
+	if err != nil {
+		return nil, false, err
+	}
+	entry, _, _ := strings.Cut(out, "\t")
+	fields := strings.Fields(entry) // mode, type, hash and size
+	if len(fields) == 0 {
+		return nil, false, fmt.Errorf("%w: %s in %s", ErrNoRef, path, commit)
+	}
+	if len(fields) != 4 || !strings.HasPrefix(fields[0], "100") {
+		return nil, false, fmt.Errorf("%s in %s is not a regular file", path, commit)
+	}
+	if size, err := strconv.Atoi(fields[3]); err != nil || size > safefile.MaxFile {
+		return nil, false, fmt.Errorf("%s in %s is too large", path, commit)
+	}
+	var b bytes.Buffer
+	err = runTo(&b, r.Root, nil, "cat-file", "blob", fields[2])
+	return b.Bytes(), fields[0] == "100755", err
+}
+
+// Replay commits what from..commit changed on top of onto, which also comes from from.
+// Nothing is checked out. It is an error if both changed the same path in two ways.
+func (r Repo) Replay(commit, from, onto, message string) (string, error) {
+	tmp, err := os.MkdirTemp("", "draoi-index-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp)
+	env := append(slices.Clip(identity), "GIT_INDEX_FILE="+filepath.Join(tmp, "index"))
+	if _, err := run(r.Root, env, "read-tree", "-i", "-m", "--aggressive", from, onto, commit); err != nil {
+		return "", err
+	}
+	tree, err := run(r.Root, env, "write-tree") // fails on a path that did not merge
+	if err != nil {
+		return "", err
+	}
+	return run(r.Root, env, "commit-tree", tree, "-p", onto, "-m", message)
 }
 
 // FileMode reports core.fileMode: whether git records the executable bit.

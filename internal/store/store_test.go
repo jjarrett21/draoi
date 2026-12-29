@@ -864,3 +864,28 @@ func TestLoad_FreeTextForAHashOrIDRefused(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// An older version saved neither, and Draoi prints the commit in its own words.
+func TestLoadTask_Kept(t *testing.T) {
+	s := open(t.TempDir())
+	if err := s.SaveTask("t", TaskState{Status: Pending, Attempt: 3}); err != nil {
+		t.Fatal(err)
+	}
+	path := s.stateFile("t")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const keys = ",\n  \"over_limit\": false,\n  \"kept\": \"\""
+	if !strings.Contains(string(b), keys) {
+		t.Fatalf("no %q in %s", keys, b)
+	}
+	write(t, path, strings.Replace(string(b), keys, "", 1))
+	if st, err := s.LoadTask("t"); err != nil || st.Attempt != 3 {
+		t.Errorf("%+v, %v", st, err)
+	}
+	write(t, path, strings.Replace(string(b), `"kept": ""`, `"kept": "run this"`, 1))
+	if _, err := s.LoadTask("t"); err == nil || strings.Contains(err.Error(), "run this") {
+		t.Errorf("err = %v", err)
+	}
+}

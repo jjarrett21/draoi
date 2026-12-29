@@ -48,7 +48,8 @@ func (r *run) report(outcome Outcome, failed error) error {
 		case r.held:
 			next = fmt.Sprintf("branch draoi/%s already holds work that passed the task check; %s", r.g.ID, next)
 		}
-		if r.judging && !r.moved && errors.Is(failed, gate.ErrEnvironment) {
+		// Over a limit, approving would keep it.
+		if limit, _ := r.spent(); limit == "" && r.judging && !r.moved && errors.Is(failed, gate.ErrEnvironment) {
 			next += fmt.Sprintf(", or run \"draoi approve %s\", which drops that attempt and starts again", r.g.ID)
 		}
 	case outcome == Accepted:

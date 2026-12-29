@@ -717,8 +717,8 @@ func TestReview_Limits(t *testing.T) {
 		if st := state(t, root); st.Status != store.Verifying || st.Counted != 0 {
 			t.Errorf("state = %+v", st)
 		}
-		const next = "Next: raise goal_minutes in GOAL.md, then run \"draoi approve g\", which starts again from the approved work. " +
-			"Attempt 1 passed its check and waits for its review; approving leaves its commit at refs/draoi/g/t/1 and does not use it\n"
+		const next = "Next: raise goal_minutes in GOAL.md, then run \"draoi approve g\". Attempt 1 passed its check and waits for its review. " +
+			"If you change nothing but limits, agents and \"review\", the approval keeps its work, refs/draoi/g/t/1, and the next run checks it again\n"
 		wantAll(t, report(t, root), next)
 		wantAll(t, status(t, root), "attempt 1 waits for its review, out of budget: goal_minutes is reached", next)
 		wantRun(t, root, OutOfBudget, 0, 0, 0)

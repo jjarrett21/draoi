@@ -150,6 +150,9 @@ func (r *run) standing() (status, next string, err error) {
 		if r.st.Status == store.Verifying && !r.g.ReviewOff && limit != "" && r.waits() {
 			return fmt.Sprintf("attempt %d waits for its review, out of budget: %s is reached", r.st.Attempt, limit), r.raise(limit, true), nil
 		}
+		if r.st.PID == 0 && r.st.OverLimit && r.st.Kept != "" && !r.waits() {
+			return fmt.Sprintf("attempt %d holds work kept from before the approval, and is to be judged again", r.st.Attempt), run, nil
+		}
 		if r.st.PID == 0 && !r.st.Baseline && cleared(r.reviews, r.st.Attempt) != "" {
 			return fmt.Sprintf("attempt %d has no open finding any more, and is to be judged again", r.st.Attempt), run, nil
 		}
@@ -218,7 +221,7 @@ func (r *run) raise(limit string, waiting bool) string {
 	if !waiting {
 		return s + " to continue"
 	}
-	return s + fmt.Sprintf(", which starts again from the approved work. Attempt %d passed its check and waits for its review; approving leaves its commit at %s and does not use it", r.st.Attempt, r.attemptRef(r.st.Attempt))
+	return s + fmt.Sprintf(". Attempt %d passed its check and waits for its review. If you change nothing but limits, agents and \"review\", the approval keeps its work, %s, and the next run checks it again", r.st.Attempt, r.attemptRef(r.st.Attempt))
 }
 
 const unenforced = ": the budget could not be enforced, because an attempt did not report its cost"

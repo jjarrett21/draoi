@@ -280,6 +280,9 @@ func (r *run) remember() error {
 			was, said, how := ev.Commit, "the saved evidence", "passed its check"
 			if everr != nil || ev.Kind != "task" || !ev.Proves(ev.Commit, r.approval.Hash) {
 				was, said, how = cleared(r.reviews, n), "review.json", "is to be judged again"
+				if was == "" {
+					was, said = r.st.Kept, "state.json"
+				}
 			}
 			if i > 0 || !resumed || was == "" {
 				continue
@@ -426,6 +429,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	// Saved before any process starts, so that a kill cannot lose them. What an
 	// earlier run left stands until an approval.
 	r.st.Settings = r.settings
+	r.st.OverLimit = false // so that an approval drops work on which this run fails
 	if noted(r.rec, r.repo.Root) == (headAt{}) {
 		at, err := seeHead(r.repo)
 		if err != nil {
@@ -612,6 +616,28 @@ func (r *run) attemptRefs() string { return "refs/draoi/" + r.g.ID + "/" + r.tas
 
 func (r *run) attemptRef(n int) string { return r.attemptRefs() + "/" + strconv.Itoa(n) }
 
+// free is the number of the next attempt. Only one without a ref is free: whatever is
+// there, the saved state can have forgotten finished work.
+func (r *run) free(ctx context.Context) (int, error) {
+	last := r.st.LastNumber()
+	n := last + 1
+	for {
+		_, err := r.repo.CommitAt(r.attemptRef(n))
+		if errors.Is(err, gitx.ErrNoRef) {
+			return n, nil
+		}
+		if cerr := ctx.Err(); cerr != nil || gitx.Interrupted(err) {
+			return 0, errors.Join(cerr, err)
+		}
+		if errors.Is(err, gitx.ErrRefAbove) { // the same for every number
+			return 0, fmt.Errorf("%w: no attempt can be saved: %w; then run \"draoi run %s\" again", gate.ErrEnvironment, err, r.g.ID)
+		}
+		if n++; n > last+maxSkipped {
+			return 0, errors.Join(fmt.Errorf("%w: none of the %d attempt numbers from %d on is free: look at the refs in %s", gate.ErrEnvironment, maxSkipped, last+1, r.attemptRefs()), err)
+		}
+	}
+}
+
 // attempt runs the agent once and judges what it left. Neither an outcome nor
 // an error means another attempt is due.
 func (r *run) attempt(ctx context.Context) (Outcome, error) {
@@ -624,26 +650,11 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if limit, why := r.spent(); limit != "" {
 		return r.outOf(limit, why)
 	}
-	// Only a number without a ref is free: whatever is there, the saved state can have
-	// forgotten finished work.
-	last := r.st.LastNumber()
-	n := last + 1
-	for {
-		_, err := r.repo.CommitAt(r.attemptRef(n))
-		if errors.Is(err, gitx.ErrNoRef) {
-			break
-		}
-		if cerr := ctx.Err(); cerr != nil || gitx.Interrupted(err) {
-			return "", errors.Join(cerr, err)
-		}
-		if errors.Is(err, gitx.ErrRefAbove) { // the same for every number
-			return "", fmt.Errorf("%w: no attempt can be saved: %w; then run \"draoi run %s\" again", gate.ErrEnvironment, err, r.g.ID)
-		}
-		if n++; n > last+maxSkipped {
-			return "", errors.Join(fmt.Errorf("%w: none of the %d attempt numbers from %d on is free: look at the refs in %s", gate.ErrEnvironment, maxSkipped, last+1, r.attemptRefs()), err)
-		}
+	n, err := r.free(ctx)
+	if err != nil {
+		return "", err
 	}
-	r.st.Attempt, r.st.Status = n, store.Running
+	r.st.Attempt, r.st.Status, r.st.Kept = n, store.Running, ""
 	if err := r.save(); err != nil {
 		return "", err
 	}
@@ -958,6 +969,7 @@ func (r *run) outOf(limit, why string) (Outcome, error) {
 	if !r.proven { // else its review is all that is missing
 		r.st.Status = store.Pending
 	}
+	r.st.OverLimit = r.proven
 	fmt.Fprintln(r.out, why)
 	return OutOfBudget, r.save()
 }

@@ -168,6 +168,17 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	if old != "" && state.Status == store.Accepted && !g.ReviewOff && settled(reviews, old) < 0 {
 		fmt.Fprintln(&shown, "\nwarning: the accepted work has no review on record. If its check still passes, a yes accepts it without one.")
 	}
+	// The state, approval and evidence as they are before anything runs.
+	was := &run{repo: r, s: s, g: g, cfg: cfg, task: task, st: state, before: state.ElapsedSec, began: time.Now()}
+	work, why := was.finished(files, removed, old, modes)
+	if work != "" || why != "" {
+		fmt.Fprintf(&shown, "\nAttempt %d passed its check before a limit ended the run. ", state.Attempt)
+		if work != "" {
+			fmt.Fprintf(&shown, "A yes keeps its work, commit %s. The next run puts it through everything again, before any builder starts.\n", work)
+		} else {
+			fmt.Fprintf(&shown, "A yes does not use its work, and starts again from the approved work, because %s.\n", why)
+		}
+	}
 	if warning := unset(cfg, used...); warning != "" {
 		fmt.Fprintf(&shown, "\n%s", warning)
 	}
@@ -290,6 +301,16 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Before the branch moves, so that no approval has a state whose commit is not there.
+	number := 0
+	if work != "" && !kept {
+		if number, work, err = was.carry(ctx, work, old, commit); err != nil {
+			if cerr := ctx.Err(); cerr != nil || gitx.Interrupted(err) {
+				return errors.Join(cerr, err)
+			}
+			fmt.Fprintf(out, "\nwarning: the work of attempt %d could not be kept, so the goal starts again from the approved work: %s\n", was.st.Attempt, name(err.Error()))
+		}
+	}
 	// Approval is saved last, so a stop from here on leaves the goal unapproved.
 	if err := moveUnapproved(s, seal.want, func() error { return r.MoveRef(ref, commit, old) }); err != nil {
 		return err
@@ -310,6 +331,9 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	} else {
 		// A process that could not be stopped stays recorded.
 		state = store.TaskState{Status: store.Pending, Attempt: state.LastNumber(), LeftPID: state.LeftPID, LeftPIDStart: state.LeftPIDStart}
+		if number > 0 {
+			state.Status, state.Attempt, state.Kept, state.OverLimit = store.Verifying, number, work, true
+		}
 		reviews = store.Reviews{}
 		err = errors.Join(s.SaveTask(task.ID, state), s.SaveReviews(task.ID, reviews))
 		if err == nil {
@@ -337,8 +361,119 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	if kept {
 		fmt.Fprintf(out, "\nThe accepted work still passes, so task %s stays accepted.", task.ID)
 	}
+	if number > 0 {
+		fmt.Fprintf(out, "\nThe work of attempt %d is kept as attempt %d, to be judged again by the next run.", was.st.Attempt, number)
+	}
 	fmt.Fprintf(out, "\nApproved. Branch draoi/%s is at %s.\n", goalID, commit)
 	return nil
+}
+
+// finished is the commit of an attempt that passed its check under the old approval, on
+// top of base, before a limit ended the run, if files change nothing that it was built
+// or checked with. why says what keeps such work from being used. Both are "" if there is
+// none. What it reads only suggests that the work is finished: the next run judges it.
+func (r *run) finished(files []file, removed []string, base string, modes bool) (commit, why string) {
+	if r.st.Status != store.Verifying || r.st.Baseline {
+		return "", ""
+	}
+	var err error
+	if r.approval, err = r.s.LoadApproval(); err != nil || r.approval.BaseCommit != base {
+		if !r.st.OverLimit {
+			return "", ""
+		}
+		return "", fmt.Sprintf("branch draoi/%s is not at a commit that is still approved", r.g.ID)
+	}
+	changed, before, err := r.edited(files, removed, modes)
+	limit := ""
+	if err == nil {
+		limit, _ = before.spent()
+	}
+	switch {
+	case !r.st.OverLimit && limit == "":
+		return "", ""
+	case err != nil:
+		return "", "the files approved before cannot be read: " + name(err.Error())
+	case len(changed) > 0:
+		return "", "more than limits, agents and \"review\" changed: " + names(changed)
+	}
+	ref := r.attemptRef(r.st.Attempt)
+	if commit, err = r.repo.CommitAt(ref); err != nil {
+		return "", fmt.Sprintf("%s cannot be read: %s", ref, name(err.Error()))
+	}
+	ev, err := r.s.LoadEvidence(r.task.ID, r.st.Attempt)
+	if commit != r.st.Kept && (err != nil || ev.Kind != "task" || !ev.Proves(commit, r.approval.Hash)) {
+		return "", "the saved evidence does not show that " + ref + " passed"
+	}
+	if why, n, err := r.inScope(commit); err != nil {
+		return "", "its changes cannot be read: " + name(err.Error())
+	} else if why != "" {
+		return "", name(strings.ReplaceAll(why, "\n", " "))
+	} else if n == 0 {
+		return "", "it holds no changes"
+	}
+	return commit, ""
+}
+
+// edited names the files that differ from those of the approved commit in more than
+// limits, agents and whether there is a review. before is r with the old goal.
+func (r *run) edited(files []file, removed []string, modes bool) (changed []string, before run, err error) {
+	before = *r
+	var old, now []file
+	for _, f := range files {
+		data, exec, err := r.repo.File(r.approval.BaseCommit, f.path)
+		if err == nil {
+			old = append(old, file{f.path, contract.LF(data), exec && modes})
+		} else if !errors.Is(err, gitx.ErrNoRef) {
+			return nil, before, err
+		}
+		now = append(now, file{f.path, contract.LF(f.data), f.exec && modes})
+	}
+	goal := ".draoi/goals/" + r.g.ID + "/GOAL.md"
+	free := []string{goal, ".draoi/config.json", ".draoi/.gitignore"}
+	changed = slices.DeleteFunc(differing(old, now), func(p string) bool { return slices.Contains(free, p) })
+	changed = append(changed, removed...)
+	g, cfg, hash, err := parse(old, r.g.ID)
+	if err != nil || hash != r.approval.Hash {
+		if len(changed) > 0 { // which is why, if a file is new or gone
+			return changed, before, nil
+		}
+		return nil, before, errors.Join(errors.New("they are not the ones that were approved"), err)
+	}
+	before.g = g
+	if !reflect.DeepEqual(lasting(g), lasting(r.g)) {
+		changed = append(changed, goal)
+	}
+	if !reflect.DeepEqual(shared(cfg), shared(r.cfg)) {
+		changed = append(changed, ".draoi/config.json")
+	}
+	return changed, before, nil
+}
+
+// lasting is what GOAL.md says besides its limits and whether there is a review.
+func lasting(g contract.Goal) contract.Goal {
+	g.Tasks = nil
+	g.Attempts, g.AttemptTimeout, g.CheckTimeout, g.GoalTimeout, g.BudgetUSD, g.ReviewOff = 0, 0, 0, 0, 0, false
+	return g
+}
+
+// shared is cfg without the agents.
+func shared(cfg contract.Config) contract.Config {
+	cfg.Agent, cfg.Model, cfg.AllowedTools, cfg.FakeScript, cfg.Agents, cfg.Roles = "", "", nil, nil, nil, nil
+	return cfg
+}
+
+// carry puts work, built on the approved commit from, on top of onto, as a new attempt.
+func (r *run) carry(ctx context.Context, work, from, onto string) (n int, commit string, err error) {
+	if n, err = r.free(ctx); err != nil {
+		return 0, "", err
+	}
+	if commit, err = r.repo.Replay(work, from, onto, fmt.Sprintf("draoi: goal %s task %s attempt %d, kept as attempt %d", r.g.ID, r.task.ID, r.st.Attempt, n)); err != nil {
+		return 0, "", err
+	}
+	if err := r.repo.PutBack(r.attemptRef(n), commit); err != nil {
+		return 0, "", err
+	}
+	return n, commit, nil
 }
 
 // moveUnapproved removes the old approval and then moves the branch, so that no

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jjarrett21/draoi/internal/agent"
 	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gate"
 	"github.com/jjarrett21/draoi/internal/gitx"
@@ -1301,4 +1302,219 @@ func TestApprove_ShowsRisky(t *testing.T) {
 			t.Errorf("%s:\n%s", name, out)
 		}
 	}
+}
+
+// Not parallel, because it changes the limit of goals.
+func TestApprove_AfterLimit(t *testing.T) {
+	const (
+		keeps  = "Attempt 1 passed its check before a limit ended the run. A yes keeps its work"
+		starts = "Attempt 1 passed its check before a limit ended the run. A yes does not use its work"
+		more   = "---\ncheck: true\ngoal_minutes: 90\nattempts: 4\n"
+	)
+	// limited leaves attempt 1 waiting for its review.
+	limited := func(t *testing.T, rev ...string) (root, base, work string) {
+		t.Helper()
+		shortGoal(t, time.Hour)
+		root = reviewed(t, goal{}, list(good, "mkdir -p src && echo x > src/done"), nil, rev)
+		write(t, filepath.Join(root, ".draoi/DOGMA.md"), "Be brief.\n")
+		mustApprove(t, root)
+		// Its builder and the check are over by then, so only the review can meet the limit.
+		build := func(a contract.Agent) (agent.Agent, error) {
+			real, err := agent.New(a)
+			return &spy{fn: func(ctx context.Context, r agent.Request) (agent.Result, error) {
+				res, err := real.Run(ctx, r)
+				goalLimit = func(contract.Goal) time.Duration { return 0 }
+				return res, err
+			}}, err
+		}
+		base = tip(t, root)
+		outcome, err := Run(context.Background(), root, "g", noPersonal, build, io.Discard)
+		if err != nil || outcome != OutOfBudget {
+			t.Fatalf("outcome %q, %v", outcome, err)
+		}
+		wantAll(t, report(t, root), "Attempt 1 passed its check and waits for its review", "keeps its work")
+		goalLimit = func(contract.Goal) time.Duration { return time.Hour }
+		return root, base, git(t, root, "rev-parse", theRef)
+	}
+	raise := func(t *testing.T, root string) { edit(t, goalPath, "---\ncheck: true\n", more)(root) }
+
+	t.Run("only the limits changed", func(t *testing.T) {
+		root, base, work := limited(t, finds(t))
+		raise(t, root)
+		before := snapshot(t, root)
+		if out, err := approve(root, "n\n"); !errors.Is(err, ErrDeclined) || !strings.Contains(out, keeps) {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		unchanged(t, root, before)
+		out := mustApprove(t, root)
+		t.Log(out)
+		wantAll(t, out, keeps, work, "The work of attempt 1 is kept as attempt 2")
+		on := tip(t, root)
+		if git(t, root, "rev-parse", on+"^") != base || git(t, root, "rev-parse", theRef) != work {
+			t.Error("the approval is not on the old one, or the old ref moved")
+		}
+		kept := git(t, root, "rev-parse", "refs/draoi/g/t/2")
+		if parents := git(t, root, "log", "-1", "--format=%P", kept); parents != on {
+			t.Errorf("parents of the kept work: %s, want %s", parents, on)
+		}
+		if st := state(t, root); st.Status != store.Verifying || st.Attempt != 2 || st.Counted != 0 || st.ElapsedSec != 0 {
+			t.Errorf("state = %+v", st)
+		}
+		wantAll(t, status(t, root), "attempt 2 holds work kept from before the approval", `Next: run "draoi run g"`)
+		wantRun(t, root, Accepted, 0, 0, 1)
+		if tip(t, root) != kept || git(t, root, "diff", "--name-only", on, kept) != "src/done" {
+			t.Error("the branch does not hold the approved files and the work")
+		}
+		wantAll(t, git(t, root, "show", branch+":"+goalPath), "goal_minutes: 90")
+	})
+	t.Run("approved twice, with other agents and no review", func(t *testing.T) {
+		root, _, _ := limited(t, finds(t))
+		raise(t, root)
+		mustApprove(t, root)
+		edit(t, goalPath, "attempts: 4\n", "attempts: 5\nreview: off\n")(root)
+		edit(t, ".draoi/config.json", `"takeover":"second"`, `"takeover":"first"`)(root)
+		wantAll(t, mustApprove(t, root), "The work of attempt 2 is kept as attempt 3")
+		kept := git(t, root, "rev-parse", "refs/draoi/g/t/3")
+		git(t, root, "update-ref", "-d", "refs/draoi/g/t/3")
+		_, _, _, err := runCrew(t, context.Background(), root)
+		wantError(t, err, "attempt 3 is to be judged again", "update-ref refs/draoi/g/t/3 "+kept)
+		git(t, root, "update-ref", "refs/draoi/g/t/3", kept)
+		wantRun(t, root, Accepted, 0, 0, 0)
+	})
+	t.Run("a standing finding", func(t *testing.T) {
+		root, _, _ := limited(t, finds(t, aBug("it is empty", "")), finds(t, aBug("it is empty", "")), finds(t))
+		raise(t, root)
+		mustApprove(t, root)
+		wantRun(t, root, Accepted, 1, 0, 2)
+		wantAll(t, read(t, attemptFile(root, 3, "prompt.md")), "- 2-1, wrong-result:\n  | file: src/done\n  | it is empty\n")
+		if st := state(t, root); st.Kept != "" { // else a kill during attempt 3 would point at it
+			t.Errorf("state = %+v", st)
+		}
+	})
+	// What fails for another reason than the work is not kept for ever.
+	t.Run("dropped after a run that failed on it", func(t *testing.T) {
+		root, _, _ := limited(t, "true")
+		raise(t, root)
+		mustApprove(t, root)
+		if _, _, _, err := runCrew(t, context.Background(), root); !errors.Is(err, gate.ErrEnvironment) {
+			t.Fatal(err)
+		}
+		wantNext(t, root, "draoi run g")
+		mustApprove(t, root)
+		if st := state(t, root); st.Status != store.Pending {
+			t.Errorf("state = %+v", st)
+		}
+	})
+	root, base, work := limited(t, finds(t))
+	raise(t, root)
+	files := []string{"proof_test.sh", taskPath, goalPath, ".draoi/config.json", ".draoi/DOGMA.md", ".draoi/goals/g/tasks/t/attempts/1/evidence.json"}
+	saved := map[string]string{}
+	for _, path := range files {
+		saved[path] = read(t, filepath.Join(root, path))
+	}
+	for name, c := range map[string]struct {
+		change func(t *testing.T, root, base, work string)
+		why    string
+	}{
+		"proof": {func(t *testing.T, root, _, _ string) {
+			write(t, filepath.Join(root, "proof_test.sh"), "# more\n"+proof)
+		}, "proof_test.sh"},
+		"executable proof": {func(t *testing.T, root, _, _ string) {
+			if err := os.Chmod(filepath.Join(root, "proof_test.sh"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, "proof_test.sh"},
+		"task body": {func(t *testing.T, root, _, _ string) {
+			edit(t, taskPath, "Make the file.", "Make the file well.")(root)
+		}, "changed: " + taskPath + "."},
+		"dogma removed": {func(t *testing.T, root, _, _ string) {
+			if err := os.Remove(filepath.Join(root, ".draoi/DOGMA.md")); err != nil {
+				t.Fatal(err)
+			}
+		}, "DOGMA.md"},
+		"goal body": {func(t *testing.T, root, _, _ string) { edit(t, goalPath, "The goal.", "Another goal.")(root) }, "GOAL.md"},
+		"goal check": {func(t *testing.T, root, _, _ string) {
+			edit(t, goalPath, "check: true", "check: test -d src || true")(root)
+		}, "GOAL.md"},
+		"setup": {func(t *testing.T, root, _, _ string) {
+			edit(t, ".draoi/config.json", `"agents":{`, `"setup":"true","agents":{`)(root)
+		}, "config.json"},
+		"ref deleted": {func(t *testing.T, root, _, _ string) { git(t, root, "update-ref", "-d", theRef) }, theRef},
+		"ref moved":   {func(t *testing.T, root, base, _ string) { git(t, root, "update-ref", theRef, base) }, "does not show"},
+		"branch moved": {func(t *testing.T, root, _, _ string) {
+			git(t, root, "update-ref", branch, git(t, root, "commit-tree", branch+"^{tree}", "-p", branch, "-m", "x"))
+		}, "branch"},
+		// Saved files can say that anything passed.
+		"out of scope": {func(t *testing.T, root, base, work string) {
+			blob := git(t, root, "hash-object", "-w", filepath.Join(root, "proof_test.sh"))
+			tree := git(t, root, "rev-parse", work+":src")
+			top := shellOut(t, root, "{ git ls-tree "+base+"; printf '040000 tree "+tree+"\\tsrc\\n100644 blob "+blob+"\\tstray\\n'; } | git mktree")
+			forged := git(t, root, "commit-tree", top, "-p", base, "-m", "x")
+			git(t, root, "update-ref", theRef, forged)
+			ev, err := opened(root).LoadEvidence("t", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ev.Commit = forged
+			if err := opened(root).SaveEvidence("t", 1, ev); err != nil {
+				t.Fatal(err)
+			}
+		}, "stray"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				for path, was := range saved {
+					write(t, filepath.Join(root, path), was)
+				}
+				os.Chmod(filepath.Join(root, "proof_test.sh"), 0o644)
+				git(t, root, "update-ref", branch, base)
+				git(t, root, "update-ref", theRef, work)
+			}()
+			c.change(t, root, base, work)
+			out, err := approve(root, "n\n")
+			_, said, found := strings.Cut(out, starts)
+			said, _, _ = strings.Cut(said, "\n")
+			t.Log(starts + said)
+			if !errors.Is(err, ErrDeclined) || !found || !strings.Contains(said, c.why) {
+				t.Errorf("approve does not say that it starts again because of %q: %q, %v", c.why, said, err)
+			}
+		})
+	}
+	t.Run("starts again", func(t *testing.T) {
+		edit(t, "proof_test.sh", "test -f", "test -f src/done && test -f")(root)
+		wantAll(t, mustApprove(t, root), starts)
+		if st := state(t, root); st.Status != store.Pending || st.Attempt != 1 {
+			t.Errorf("state = %+v", st)
+		}
+		wantRun(t, root, Accepted, 1, 0, 1)
+	})
+	t.Run("cannot be saved", func(t *testing.T) {
+		root, base, _ := limited(t, finds(t))
+		raise(t, root)
+		refs := filepath.Join(root, ".git/refs/draoi/g/t")
+		out := &hook{fn: func() {
+			if err := os.RemoveAll(refs); err != nil {
+				t.Error(err)
+			}
+			write(t, refs, base+"\n") // git can keep no ref below a ref
+		}}
+		if err := Approve(context.Background(), root, "g", contract.Personal{}, strings.NewReader("y\n"), out); err != nil {
+			t.Fatal(err)
+		}
+		wantAll(t, out.String(), "could not be kept")
+		if st := state(t, root); st.Status != store.Pending || st.Kept != "" {
+			t.Errorf("state = %+v", st)
+		}
+	})
+}
+
+func shellOut(t *testing.T, dir, command string) string {
+	t.Helper()
+	cmd := exec.Command("sh", "-c", command)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(out))
 }
