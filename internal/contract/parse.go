@@ -113,7 +113,7 @@ func loadConfig(root string) (Config, error) {
 	// encoding/json matches keys case-insensitively, so check the exact names first.
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(b, &raw); err != nil {
-		return c, fmt.Errorf("%s: %w", configFile, err)
+		return c, fmt.Errorf("%s: %w", configFile, wrongType(err, notAnObject))
 	}
 	var errs []error
 	for _, k := range sortedKeys(raw) {
@@ -124,7 +124,7 @@ func loadConfig(root string) (Config, error) {
 		}
 	}
 	if err := json.Unmarshal(b, &c); err != nil {
-		errs = append(errs, err)
+		errs = append(errs, wrongType(err, notAnObject))
 	} else {
 		if _, ok := raw["model"]; ok {
 			errs = append(errs, validateArgument(`"model"`, c.Model)...)

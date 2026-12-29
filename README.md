@@ -59,7 +59,7 @@ git merge draoi/add
 
 Draoi never merges or pushes. Your checkout is left as it was, apart from Draoi's files under `.draoi/`. Look over the branch and [merge it](#merging) yourself.
 
-If the files you approved change, `run` stops until you approve again. Once setup, an agent or a check has run, Draoi looks again before the run ends. If something else has moved the goal branch or changed the saved approval, it removes the approval and exits with code 2. It also compares the saved approval as soon as each of those processes ends. Read the files before you approve again.
+If the files you approved change, `run` stops until you approve again. Once setup, an agent or a check has run, Draoi looks again before the run ends. If something else has moved the goal branch or changed the saved approval, it removes the approval and exits with code 2. It also compares the saved approval as soon as each of those processes ends. Read the files and agents that `approve` shows before you say yes again.
 
 If `draoi/<goal>` exists, approving again builds on it, whoever put commits there. Before the question, `approve` lists the files outside the contract that differ from where the branch left your `HEAD`, and from where Draoi last left the branch. If Draoi has no record of that, it warns that it cannot tell which commits are its own, and compares with your `HEAD` as it is now too. Files that the task does not own come first, with a warning, because no scope check has covered them. If anything is listed, or there is no record, it also gives the `git diff` commands to read the changes.
 
@@ -223,12 +223,12 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 - Agents are not sandboxed. They run as you, with your files, ports, databases and network. The worktrees of agents and checks share a parent folder. So a file that an agent writes next to its worktree can be read during a check by a tool that looks in parent folders for its settings.
 - Draoi detects changes to the repo's settings that can alter what git checks out or commits, to the goal branch and saved approval during a run, and to the proof files. It does not detect every write elsewhere.
 - It does not check remotes, credentials, aliases, or hooks in `.git/hooks`. A hook that an agent leaves there runs the next time you use git yourself.
-- An agent that kills Draoi during its attempt can still forge the local approval, because it runs as you. After any run that did not end by itself or with one Ctrl-C, including `kill -9`, read the approved files on `draoi/<goal>` before running again.
+- An agent that kills Draoi during its attempt can still forge the local approval, because it runs as you. After any run that did not end by itself or with one Ctrl-C, including `kill -9`, run `draoi approve <goal>` again before the next `run`, and read the files and agents it shows. Reading the files on `draoi/<goal>` is not enough: the agent can also have changed your personal config, `~/.config/draoi/config.json` or `$XDG_CONFIG_HOME/draoi/config.json`, which says what runs as the agent, and forged an approval to match.
 - Where Draoi last left the goal branch, and where your `HEAD` was, are saved outside the repo, in one record per goal. It is `<goal>.json` in a folder for the repo under `~/.local/state/draoi`, or under `$XDG_STATE_HOME/draoi` if that variable is an absolute path. All worktrees of the repo share it, so a replaced task folder or another worktree does not lose it, and two worktrees cannot work on one goal at once. `approve` and `run` need that folder. `verify` needs it only if there is a saved approval, and `status` never does.
 - An agent runs as you, so it can still change or delete that record. A run puts its own record back once its processes have ended, if it can write there. An agent that makes the record's folder read-only can stop that, and the run then ends with an error; if the agent changed the record first, `approve` may miss a moved branch. A process that outlives the run, an agent that kills Draoi, or an agent working on another goal can still change it, and then `approve` may miss a moved branch. Code that a check runs in `verify` can too, unless `verify` notices that the approval changed. `verify` then puts the record back as it read it, so a note that another worktree's `HEAD` moved meanwhile can be lost. `verify` does not watch your `HEAD`.
 - If the record is gone and the goal branch exists, Draoi does not guess: every `approve` warns until one succeeds. A repo that you moved or cloned has no record either. If the goal branch was dropped too, nothing says any more that your own branch moved.
 - An agent that changes your global git config, or puts a program such as `git` in a folder on your `PATH`, can still forge an approval. Draoi looks at neither.
-- An agent can also forge the approval of another goal in the same repo. Draoi warns when another goal's approval or branch changed during a run, but cannot tell whether that was you.
+- An agent can also forge the approval of another goal in the same repo. Draoi warns when another goal's approval or branch changed during a run, but cannot tell whether that was you. Unless it was, approve that goal again before you run it.
 - Removing the approval can fail, for example if the file was made immutable or given an access control list. Draoi says so. Do not run again until you have deleted it.
 
 **What a pass can hide**
@@ -239,7 +239,7 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 
 **Processes**
 
-- A process that leaves its process group can outlive a run. One that does could forge the local approval or state.
+- A process that leaves its process group can outlive a run. One that does could forge the local approval or state, and change your personal config to match. If you find one, stop it and approve the goal again.
 - If `approve` or `verify` is killed, its check can keep running.
 - If a killed run left processes whose group leader has since gone, Draoi cannot stop them safely. It only warns.
 

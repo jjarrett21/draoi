@@ -1121,7 +1121,7 @@ func approveAs(t *testing.T, root, path string) string {
 
 func TestApprove_ShowsSetup(t *testing.T) {
 	t.Parallel()
-	const none = "(this version does not use this role yet)"
+	const none = "this version does not use this role yet"
 	for name, c := range map[string]struct {
 		config, personal string
 		want, not        []string
@@ -1132,8 +1132,14 @@ func TestApprove_ShowsSetup(t *testing.T) {
 		"personal": {config: `{"agent":"claude"}`,
 			personal: `{"agents":{"mine":{"use":"claude","model":"m\u001b[2K","env":["MY_KEY"]},"other":{"use":"claude"}},"roles":{"build":"mine","review":"other","plan":"mine","takeover":"mine"}}`,
 			want: []string{"  agent: mine (claude, from your personal config), model \"m\\x1b[2K\"\n", "  extra environment variables, for this agent only: MY_KEY\n",
-				"  review: other " + none + "\n"},
+				"  review: other (claude, from your personal config; " + none + ")\n"},
 			not: []string{"plan: ", "takeover: "}},
+		"other roles in full": {config: `{"agents":{"a":{"use":"claude"},"b":{"command":["tool","x\u001b y"],"env":["B_KEY"]},"c":{"use":"claude","model":"m","allowed_tools":["Read"]}},"roles":{"build":"a","plan":"b","review":"c","takeover":"b"}}`,
+			personal: `{"agents":{"c":{"use":"claude","model":"n","allowed_tools":["Bash(ls)"]}}}`,
+			want: []string{"  agent: a (claude, from the repo's config)\n" +
+				"  plan, takeover: b (command, from the repo's config; this version does not use these roles yet)\n" +
+				`    agent command: ["tool" "x\x1b y"]` + "\n    extra environment variables, for this agent only: B_KEY\n" +
+				"  review: c (claude, from your personal config; " + none + "), model n, allowed tools Bash(ls)\n"}},
 		"command": {config: `{"agents":{"x":{"command":["tool","a b\u001b[2K\n  setup: fake"]}}}`, personal: `{}`,
 			want: []string{"  agent: x (command, from the repo's config)\n", `  agent command: ["tool" "a b\x1b[2K\n  setup: fake"]` + "\n"},
 			not:  []string{none}},

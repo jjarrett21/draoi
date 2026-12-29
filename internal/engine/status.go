@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/jjarrett21/draoi/internal/contract"
@@ -79,7 +80,10 @@ func (r *run) standing() (status, next string, err error) {
 	if err != nil {
 		return marked + ", but the goal's files changed since approval", approve, nil
 	}
-	if _, err := r.approved(cfg); err != nil {
+	if _, hash, err := r.resolved(cfg); err != nil {
+		reason := strings.TrimSuffix(block([]byte(err.Error())), "\n")
+		return marked + ", but the agents changed since approval:\n" + reason, approve, nil
+	} else if hash != r.approval.Setup {
 		return marked + ", but the agents changed since approval", approve, nil
 	}
 

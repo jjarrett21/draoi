@@ -60,8 +60,10 @@ func TestResolve(t *testing.T) {
 			want: everyRole(Agent{Name: "claude", Use: "claude", Model: "m", AllowedTools: []string{"Read"}})},
 		"old form, keys of the other kind": {config: `{"agent":"claude","fake_script":["true"]}`, want: everyRole(claude)},
 		"one agent, no roles":              {config: `{"agents":{"a":{"use":"claude","model":"m"}}}`, want: everyRole(a)},
-		"two agents, no build":             {config: `{` + two + `}`, errs: []string{`"build"`, "a, b"}},
-		"unset roles use build":            {config: `{` + two + `,"roles":{"build":"b","review":"a"}}`, want: Setup{b, b, a, b}},
+		"two agents, no build":             {config: `{` + two + `}`, errs: []string{`"build"`, "a from .draoi/config.json, b from .draoi/config.json", "/conf/draoi/config.json"}},
+		"one agent in each file": {config: `{"agents":{"a":{"use":"claude"}}}`, personal: `{"agents":{"b":{"use":"claude"}}}`,
+			errs: []string{"a from .draoi/config.json, b from /", `"roles": {"build": "a"} to .draoi/config.json or to /`}},
+		"unset roles use build": {config: `{` + two + `,"roles":{"build":"b","review":"a"}}`, want: Setup{b, b, a, b}},
 		"personal agent replaces all": {config: `{` + two + `,"roles":{"build":"b","review":"a"}}`, personal: `{"agent":"claude"}`,
 			want: everyRole(mine(claude))},
 		"personal agent of the repo": {config: `{` + two + `,"roles":{"build":"b"}}`, personal: `{"agent":"a"}`, want: everyRole(a)},
@@ -259,4 +261,57 @@ func TestSetupHash(t *testing.T) {
 		}
 		seen[h] = name
 	}
+}
+
+// The same rules hold in both files.
+func inBothFiles(t *testing.T, body string, want string) {
+	t.Helper()
+	_, repoErr := configOf(t, body)
+	_, personalErr := personalOf(t, body)
+	for file, err := range map[string]error{"repo": repoErr, "personal": personalErr} {
+		if err == nil || !strings.Contains(err.Error(), "config.json: "+want) {
+			t.Errorf("%s file with %s: %v, want %s", file, body, err, want)
+			continue
+		}
+		for _, s := range []string{"Go ", "json: cannot", `names ""`, "map[", "secret"} {
+			if strings.Contains(err.Error(), s) {
+				t.Errorf("%s file with %s: error holds %q: %v", file, body, s, err)
+			}
+		}
+	}
+}
+
+func TestConfig_WrongTypes(t *testing.T) {
+	entry := func(body string) string { return `{"agents":{"b":{"use":"claude",` + body + `}}}` }
+	for body, want := range map[string]string{
+		`[]`:                                     `must be an object such as {"agent": "claude"}`,
+		`{"agent":5}`:                            `"agent" must be a name`,
+		`{"agents":[]}`:                          `"agents" must be an object such as {"mine": {"use": "claude"}}`,
+		`{"agents":{"b":"claude"}}`:              `agent "b": must be an object such as {"use": "claude"}`,
+		`{"agents":{"b":{"use":5}}}`:             `agent "b": "use" must be claude or fake`,
+		`{"agents":{"b":{"command":"tool -x"}}}`: `agent "b": "command" must be a list such as ["tool", "--flag"]`,
+		entry(`"env":"KEY=secret"`):              `agent "b": "env" must be a list of names`,
+		entry(`"env":["HOME",{"KEY":"secret"}]`): `agent "b": "env" must be a list of names`,
+		entry(`"model":5`):                       `agent "b": "model" must be a name`,
+		entry(`"allowed_tools":"Read"`):          `agent "b": "allowed_tools" must be a list of permission rules`,
+		entry(`"fake_script":"true"`):            `agent "b": "fake_script" must be a list of shell commands`,
+		`{"roles":"claude"}`:                     `"roles" must be an object such as {"build": "claude"}`,
+		`{"roles":{"build":["claude"]}}`:         `"roles" must be an object such as {"build": "claude"}`,
+	} {
+		inBothFiles(t, body, want)
+	}
+	for body, want := range map[string]string{
+		`{"env":"KEY=secret"}`: `"env" must be a list of names`, `{"setup":["make"]}`: `"setup" must be a command`, `{"protected":"ci/"}`: `"protected" must be a list of paths`,
+	} {
+		if _, err := configOf(t, body); err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "secret") {
+			t.Errorf("%s: %v", body, err)
+		}
+	}
+}
+
+// Otherwise "agent": "claude" in the personal file could mean a repo's own command.
+func TestConfig_BuiltInNames(t *testing.T) {
+	inBothFiles(t, `{"agents":{"claude":{"command":["tool"]}}}`, `agent "claude": must have "use": "claude"`)
+	inBothFiles(t, `{"agents":{"claude":{"use":"fake","fake_script":["true"]}}}`, `agent "claude": must have "use": "claude"`)
+	inBothFiles(t, `{"agents":{"fake":{"use":"claude"}}}`, `agent "fake": must have "use": "fake"`)
 }

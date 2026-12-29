@@ -31,6 +31,9 @@ type Agent struct {
 // Setup is the agent of each role.
 type Setup struct{ Plan, Build, Review, Takeover Agent }
 
+// kinds are the agents that Draoi has built in.
+var kinds = []string{"claude", "fake"}
+
 var roleNames = []string{"plan", "build", "review", "takeover"}
 
 // Personal is what a person's own config file says. The zero value is no file.
@@ -69,7 +72,7 @@ func LoadPersonal(path string) (Personal, error) {
 	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(b, &raw); err != nil {
-		return Personal{}, fmt.Errorf("%s: %w", path, err)
+		return Personal{}, fmt.Errorf("%s: %w", path, wrongType(err, notAnObject))
 	}
 	var errs []error
 	for _, key := range sortedKeys(raw) {
@@ -84,7 +87,7 @@ func LoadPersonal(path string) (Personal, error) {
 	p := Personal{path: path}
 	if b, ok := raw["agent"]; ok {
 		if err := json.Unmarshal(b, &p.agent); err != nil {
-			errs = append(errs, fmt.Errorf(`"agent": %w`, err))
+			errs = append(errs, wrongType(err, "agent"))
 		} else if !validName(p.agent) {
 			errs = append(errs, badName(`"agent"`, p.agent))
 		}
@@ -101,12 +104,49 @@ func LoadPersonal(path string) (Personal, error) {
 	return p, nil
 }
 
+// file is where p came from, or where a personal file would be.
+func (p Personal) file() string {
+	if p.path != "" {
+		return p.path
+	}
+	path, err := PersonalPath()
+	if err != nil {
+		return "your personal config"
+	}
+	return path
+}
+
 // Again reads the file that p came from again.
 func (p Personal) Again() (Personal, error) {
 	if p.path == "" {
 		return ReadPersonal()
 	}
 	return LoadPersonal(p.path)
+}
+
+// shapes says what the value of a key has to be.
+var shapes = map[string]string{
+	"agent": "a name", "model": "a name", "use": "claude or fake", "setup": "a command",
+	"command": `a list such as ["tool", "--flag"]`, "env": "a list of names", "protected": "a list of paths",
+	"allowed_tools": "a list of permission rules", "fake_script": "a list of shell commands",
+	"agents": `an object such as {"mine": {"use": "claude"}}`, "roles": `an object such as {"build": "claude"}`,
+}
+
+const notAnObject = `must be an object such as {"agent": "claude"}`
+
+// wrongType puts an error about a value of the wrong JSON type in the terms of the
+// file, without the value. whole is what to say if it is not about one known key.
+func wrongType(err error, whole string) error {
+	var wrong *json.UnmarshalTypeError
+	if !errors.As(err, &wrong) {
+		return err
+	}
+	for _, key := range []string{wrong.Field, whole} {
+		if shape, ok := shapes[key]; ok {
+			return fmt.Errorf("%q must be %s", key, shape)
+		}
+	}
+	return errors.New(whole)
 }
 
 func badName(what, name string) error {
@@ -127,13 +167,17 @@ func parseAgents(raw map[string]json.RawMessage) (agents map[string]Agent, roles
 	if b, ok := raw["agents"]; ok {
 		var entries map[string]json.RawMessage
 		if err := json.Unmarshal(b, &entries); err != nil {
-			errs = append(errs, fmt.Errorf(`"agents": %w`, err))
+			errs = append(errs, wrongType(err, "agents"))
 		}
 		agents = map[string]Agent{}
 		for _, name := range sortedKeys(entries) {
 			a, problems := parseAgent(entries[name])
 			a.Name = name
 			agents[name] = a
+			// Otherwise a personal "agent": "claude" could mean a repo's own command.
+			if len(problems) == 0 && slices.Contains(kinds, name) && a.Use != name {
+				problems = []error{fmt.Errorf(`must have "use": %q, because Draoi has an agent of that name built in: use another name`, name)}
+			}
 			for _, err := range problems {
 				errs = append(errs, fmt.Errorf("agent %q: %w", name, err))
 			}
@@ -144,7 +188,7 @@ func parseAgents(raw map[string]json.RawMessage) (agents map[string]Agent, roles
 	}
 	if b, ok := raw["roles"]; ok {
 		if err := json.Unmarshal(b, &roles); err != nil {
-			errs = append(errs, fmt.Errorf(`"roles": %w`, err))
+			return agents, nil, append(errs, wrongType(err, "roles"))
 		}
 		for _, role := range sortedKeys(roles) {
 			if !slices.Contains(roleNames, role) {
@@ -162,7 +206,7 @@ func parseAgent(b json.RawMessage) (Agent, []error) {
 	// encoding/json matches keys case-insensitively, so check the exact names first.
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(b, &raw); err != nil {
-		return a, []error{err}
+		return a, []error{wrongType(err, `must be an object such as {"use": "claude"}`)}
 	}
 	var errs []error
 	for _, key := range sortedKeys(raw) {
@@ -173,13 +217,13 @@ func parseAgent(b json.RawMessage) (Agent, []error) {
 		}
 	}
 	if err := json.Unmarshal(b, &a); err != nil {
-		return a, append(errs, err)
+		return a, append(errs, wrongType(err, "an entry holds a value of the wrong type"))
 	}
 	has := func(key string) bool { _, ok := raw[key]; return ok }
 	switch {
 	case has("use") == has("command"):
 		errs = append(errs, errors.New(`give exactly one of "use" and "command"`))
-	case has("use") && a.Use != "claude" && a.Use != "fake":
+	case has("use") && !slices.Contains(kinds, a.Use):
 		errs = append(errs, fmt.Errorf(`"use" must be claude or fake, got %q`, a.Use))
 	case has("command") && len(a.Command) == 0:
 		errs = append(errs, errors.New(`"command" must not be empty`))
@@ -245,7 +289,6 @@ func (c Config) Resolve(p Personal) (Setup, error) {
 	}
 	add(p.path, p.agents, p.roles)
 
-	defined := strings.Join(sortedKeys(agents), ", ")
 	var errs []error
 	for _, role := range sortedKeys(roles) {
 		if _, ok := agents[roles[role]]; !ok {
@@ -256,18 +299,24 @@ func (c Config) Resolve(p Personal) (Setup, error) {
 		return Setup{}, errors.Join(errs...)
 	}
 	if len(agents) == 0 {
-		path, err := PersonalPath()
-		if err != nil {
-			path = "your personal config"
-		}
-		return Setup{}, fmt.Errorf(`no agent is set: add "agent" to %s, or to %s`, configFile, path)
+		return Setup{}, fmt.Errorf(`no agent is set: add "agent" to %s, or to %s`, configFile, p.file())
 	}
 	build, ok := agents[roles["build"]]
 	if !ok {
-		if len(agents) > 1 {
-			return Setup{}, fmt.Errorf(`there is more than one agent (%s): say in "roles" which one is "build"`, defined)
+		names := sortedKeys(agents)
+		if len(names) > 1 {
+			defined := make([]string, len(names))
+			for i, name := range names {
+				file := configFile
+				if agents[name].Personal {
+					file = p.file()
+				}
+				defined[i] = name + " from " + file
+			}
+			return Setup{}, fmt.Errorf(`there is more than one agent (%s): say which one builds, for example add "roles": {"build": %q} to %s or to %s`,
+				strings.Join(defined, ", "), names[0], configFile, p.file())
 		}
-		build = agents[defined]
+		build = agents[names[0]]
 	}
 	role := func(name string) Agent {
 		if a, ok := agents[roles[name]]; ok {

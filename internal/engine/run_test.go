@@ -1391,6 +1391,13 @@ func TestRun_PersonalConfigChangedBetweenAttempts(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantAll(t, out.String(), "the agents changed since approval", "draoi approve g")
+	// Where they cannot be worked out, the reason too.
+	write(t, path, `{"roles":{"build":"nope"}}`)
+	out.Reset()
+	if err := Status(root, "g", personalAt(t, path), &out); err != nil {
+		t.Fatal(err)
+	}
+	wantAll(t, out.String(), "the agents changed since approval:\n  | "+path+`: role "build" names agent "nope", which is not defined`+"\n", "draoi approve g")
 	write(t, path, mine)
 	out.Reset()
 	if err := Status(root, "g", personalAt(t, path), &out); err != nil || strings.Contains(out.String(), "agents changed") {
