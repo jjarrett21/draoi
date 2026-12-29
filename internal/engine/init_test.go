@@ -123,11 +123,13 @@ func TestInit(t *testing.T) {
 		"own commands":      {"go.mod", "claude codex", " a && b > c \nmake deps\ncodex\n", "{\n  \"agent\": \"codex\",\n  \"setup\": \"make deps\",\n  \"check\": \"a && b > c\"\n}\n", ""},
 		"no guess":          {"README", "claude", "\n \nmake\n\n", "{\n  \"agent\": \"claude\",\n  \"check\": \"make\"\n}\n", "claude is the only"},
 		"one agent":         {"go.mod", "codex", "\n\n", "{\n  \"agent\": \"codex\",\n  \"check\": \"go test ./...\"\n}\n", "codex is the only"},
+		"no setup":          {"package.json package-lock.json", "claude", "npm test\nnone\n", "{\n  \"agent\": \"claude\",\n  \"check\": \"npm test\"\n}\n", "(Enter for npm ci, or none)"},
+		"asked again":       {"go.mod", "claude", "a\x1b[Db\n\xff\nmake\nmake\tdeps\nmake deps\n", "{\n  \"agent\": \"claude\",\n  \"setup\": \"make deps\",\n  \"check\": \"make\"\n}\n", "control character"},
 		"not an agent name": {"go.mod", "claude codex", "\n\nfake\ncodex\n", "{\n  \"agent\": \"codex\",\n  \"check\": \"go test ./...\"\n}\n", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			onPath(t, c.agents)
-			root := bare(t, true, c.file)
+			root := bare(t, true, strings.Fields(c.file)...)
 			out, err := initWith(root, c.typed)
 			if err != nil {
 				t.Fatalf("%v\n%s", err, out)
@@ -139,6 +141,11 @@ func TestInit(t *testing.T) {
 				t.Errorf(".gitignore = %s", got)
 			}
 			wantAll(t, out, c.says, "git add .draoi", "draoi doctor")
+			if asked, shown, _ := strings.Cut(out, "you agree"); strings.Contains(c.config, `"setup"`) != strings.Contains(shown, "setup, before") {
+				t.Errorf("setup in the consent text:\n%s", shown)
+			} else if name == "asked again" && (strings.Count(asked, "Check command") != 3 || strings.Count(asked, "Setup command") != 2) {
+				t.Errorf("asked:\n%s", asked)
+			}
 			if got := git(t, root, "status", "--porcelain", "--untracked-files=all", ".draoi"); got != "?? .draoi/.gitignore\n?? .draoi/config.json" {
 				t.Errorf("status:\n%s", got)
 			}
@@ -148,7 +155,7 @@ func TestInit(t *testing.T) {
 
 func TestInit_EndOfInput(t *testing.T) {
 	t.Parallel()
-	for _, typed := range []string{"", "make", "make\n", "make\n\n", "make\n\ncodex"} {
+	for _, typed := range []string{"", "make", "make\n", "make\n\n", "make\n\ncodex", "\x1b\n"} {
 		root := bare(t, true)
 		if out, err := initWith(root, typed); !errors.Is(err, ErrDeclined) {
 			t.Errorf("%q: %v\n%s", typed, err, out)
@@ -315,4 +322,67 @@ func TestInit_NoCommits(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	wantAll(t, out, "no commits yet", "first commit", "draoi doctor")
+}
+
+// A disk that is full halfway through config.json does not keep the next init from working.
+func TestInit_ConfigWriteFails(t *testing.T) {
+	typed := "echo " + strings.Repeat("x", 8000) + "\n\n\n"
+	const key = "DRAOI_TEST_INIT"
+	// A limit on file sizes stands in for the full disk, in a copy of the test: it is for
+	// the whole process.
+	if root := os.Getenv(key); root != "" {
+		var limit syscall.Rlimit
+		if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+			t.Fatal(err)
+		}
+		limit.Cur = 4096
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := initWith(root, typed); !errors.Is(err, syscall.EFBIG) {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
+	t.Parallel()
+	root := bare(t, true)
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), key+"="+root)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got := read(t, filepath.Join(root, ".draoi/.gitignore")); !strings.Contains(got, "approval.json") {
+		t.Errorf(".gitignore = %s", got)
+	}
+	if out, err := initWith(root, typed); err != nil {
+		t.Errorf("the next init: %v\n%s", err, out)
+	}
+}
+
+func TestInit_IgnoreIsNotAFile(t *testing.T) {
+	t.Parallel()
+	mine := filepath.Join(t.TempDir(), "mine")
+	write(t, mine, "mine\n")
+	for name, put := range map[string]func(path string) error{
+		"link":   func(path string) error { return os.Symlink(mine, path) },
+		"folder": func(path string) error { return os.Mkdir(path, 0o755) },
+	} {
+		root := bare(t, true, "go.mod")
+		path := filepath.Join(root, ".draoi/.gitignore")
+		if err := errors.Join(os.Mkdir(filepath.Dir(path), 0o755), put(path)); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := initWith(root, "\n\n\n")
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		wantAll(t, out, ".draoi/.gitignore", "left alone", "could get committed")
+		if after, err := os.Lstat(path); err != nil || !os.SameFile(before, after) || read(t, mine) != "mine\n" {
+			t.Errorf("%s: changed, %v", name, err)
+		}
+	}
 }

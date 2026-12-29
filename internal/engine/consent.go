@@ -34,7 +34,7 @@ func consent(ctx context.Context, repo gitx.Repo, cfg contract.Config, agents []
 		return err
 	}
 	shown = append([]byte("You have not yet agreed to what Draoi runs in this repo, or it has changed:\n"), shown...)
-	if err := ask(ctx, in, out, shown); err != nil {
+	if err := ask(ctx, in, out, shown, "Let Draoi run these in this repo?"); err != nil {
 		return err
 	}
 	return store.Consent(common, hash)

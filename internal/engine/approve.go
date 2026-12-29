@@ -169,7 +169,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	if warning := unset(cfg, used...); warning != "" {
 		fmt.Fprintf(&shown, "\n%s", warning)
 	}
-	if err := ask(ctx, bufio.NewReader(in), out, shown.Bytes()); err != nil {
+	if err := ask(ctx, bufio.NewReader(in), out, shown.Bytes(), "Approve and run these commands?"); err != nil {
 		return err
 	}
 	now, err := readContract(root, g)
@@ -747,9 +747,9 @@ func kind(a contract.Agent) string {
 	return a.Use
 }
 
-// ask writes shown and the question, and returns nil only for y or yes.
-func ask(ctx context.Context, in *bufio.Reader, out io.Writer, shown []byte) error {
-	line, err := answer(ctx, in, out, append(shown, "\nApprove and run these commands? [y/N] "...))
+// ask writes shown and question, and returns nil only for y or yes.
+func ask(ctx context.Context, in *bufio.Reader, out io.Writer, shown []byte, question string) error {
+	line, err := answer(ctx, in, out, append(shown, "\n"+question+" [y/N] "...))
 	if err == nil && !strings.EqualFold(line, "y") && !strings.EqualFold(line, "yes") {
 		err = ErrDeclined
 	}

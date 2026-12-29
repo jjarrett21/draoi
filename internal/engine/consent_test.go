@@ -38,7 +38,7 @@ func TestConsent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	wantAll(t, out, "touch "+marker, "make test", "TOKEN", "b (claude", "haiku", "Bash(ls)", "KEY", "echo hi", `["tool" "--flag"]`, "[y/N]")
+	wantAll(t, out, "touch "+marker, "make test", "TOKEN", "b (claude", "haiku", "Bash(ls)", "KEY", "echo hi", `["tool" "--flag"]`, "\nLet Draoi run these in this repo? [y/N] ")
 	// The order and how often an agent is named do not count: roles share agents.
 	for _, agents := range [][]contract.Agent{{builder, fake, own}, {own, builder, fake, builder}} {
 		if out, err := agreed(root, "", base, agents...); err != nil || out != "" {

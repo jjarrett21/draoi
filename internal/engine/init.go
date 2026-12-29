@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jjarrett21/draoi/internal/agent"
 	"github.com/jjarrett21/draoi/internal/contract"
@@ -61,6 +63,15 @@ func Init(ctx context.Context, root string, in io.Reader, out io.Writer) error {
 	}
 
 	lines := bufio.NewReader(in)
+	question := func(prompt string) (string, error) {
+		for {
+			typed, err := answer(ctx, lines, out, []byte(prompt+": "))
+			if err != nil || utf8.ValidString(typed) && !strings.ContainsFunc(typed, unicode.IsControl) {
+				return typed, err
+			}
+			fmt.Fprintln(out, "That holds a control character or is not valid UTF-8. Type it again.")
+		}
+	}
 	fmt.Fprintf(out, "Setting up Draoi in %s\n\n", name(root))
 	cfg := contract.Config{Check: guessCheck(root), Setup: guessSetup(root), Agent: installed[0]}
 	prompt := "Check command, which a goal's work has to pass"
@@ -68,7 +79,7 @@ func Init(ctx context.Context, root string, in io.Reader, out io.Writer) error {
 		prompt += " (Enter for " + cfg.Check + ")"
 	}
 	for guess := cfg.Check; ; {
-		if cfg.Check, err = answer(ctx, lines, out, []byte(prompt+": ")); err != nil {
+		if cfg.Check, err = question(prompt); err != nil {
 			return err
 		}
 		if cfg.Check == "" {
@@ -78,22 +89,24 @@ func Init(ctx context.Context, root string, in io.Reader, out io.Writer) error {
 			break
 		}
 	}
-	none := "none"
+	enter := "none"
 	if cfg.Setup != "" {
-		none = cfg.Setup
+		enter = cfg.Setup + ", or none"
 	}
-	setup, err := answer(ctx, lines, out, []byte("Setup command, which prepares a fresh checkout (Enter for "+none+"): "))
+	setup, err := question("Setup command, which prepares a fresh checkout (Enter for " + enter + ")")
 	if err != nil {
 		return err
 	}
-	if setup != "" {
+	if setup == "none" {
+		cfg.Setup = ""
+	} else if setup != "" {
 		cfg.Setup = setup
 	}
 	if len(installed) == 1 {
 		fmt.Fprintf(out, "Agent: %s is the only one found on your PATH.\n", cfg.Agent)
 	} else {
 		for {
-			typed, err := answer(ctx, lines, out, []byte("Agent, claude or codex (Enter for claude): "))
+			typed, err := question("Agent, claude or codex (Enter for claude)")
 			if err != nil {
 				return err
 			}
@@ -147,11 +160,15 @@ func Init(ctx context.Context, root string, in io.Reader, out io.Writer) error {
 	if err := os.MkdirAll(filepath.Join(root, ".draoi"), 0o755); err != nil {
 		return err
 	}
+	// Before config.json, which keeps init from running again.
+	if err := s.UpdateIgnore(); err != nil {
+		return err
+	}
 	if err := safefile.WriteNew(filepath.Join(root, config), b.Bytes(), 0o644); err != nil {
 		return err
 	}
-	if err := s.UpdateIgnore(); err != nil {
-		return err
+	if _, err := lstat(root, ".draoi/.gitignore"); err != nil {
+		fmt.Fprintf(out, "\nwarning: %s, so it was left alone, and Draoi's run files could get committed\n", name(err.Error()))
 	}
 	fmt.Fprintf(out, "\nWrote %s. Next, at the top of your repo:\n", config)
 	if unborn {

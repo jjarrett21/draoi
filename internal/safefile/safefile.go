@@ -41,14 +41,17 @@ func ReadFile(path string, flag int) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
-// WriteNew creates path, and fails if anything is there.
+// WriteNew creates path, and fails if anything is there. A failed write leaves no file.
 func WriteNew(path string, b []byte, perm fs.FileMode) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		return err
 	}
 	_, err = f.Write(b)
-	return errors.Join(err, f.Close())
+	if err = errors.Join(err, f.Close()); err != nil {
+		os.Remove(path)
+	}
+	return err
 }
 
 // OpenDir is os.Open for a folder.
