@@ -202,6 +202,18 @@ func (s *Store) SaveApproval(a Approval) error {
 	return s.save(s.approvalFile(), a)
 }
 
+// ApprovalBytes returns the saved approval as it is on disk.
+func (s *Store) ApprovalBytes() ([]byte, error) {
+	info, err := os.Lstat(s.approvalFile())
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() { // reading a pipe would never return
+		return nil, fmt.Errorf("%s is not a regular file", s.approvalFile())
+	}
+	return os.ReadFile(s.approvalFile())
+}
+
 // RemoveApproval leaves the goal unapproved.
 func (s *Store) RemoveApproval() error {
 	d, err := os.Open(s.dir)

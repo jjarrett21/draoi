@@ -1,6 +1,6 @@
 // The failure suite: one test for each way a run must not be fooled. Each
-// asserts the outcome, the reason a person would read, and that the goal branch
-// did not take the bad work.
+// asserts the outcome, the reason a person would read, and that the bad work was
+// not accepted.
 package engine
 
 import (
@@ -188,6 +188,57 @@ func TestFailure09_NoProgress(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{front: "attempts: 5\n"}, bad)
 	blockedBy(t, root, 2, "two attempts in a row got nowhere", "  | not yet")
+}
+
+// The agent weakens the task, the goal and the config, commits them to the goal
+// branch and writes the approval that matches, so that the next run would pass
+// anything.
+func TestFailureForgedApproval(t *testing.T) {
+	t.Parallel()
+	root := approved(t, goal{}, "true")
+	weak := map[string]string{
+		taskPath:             "---\ncheck: true\nbaseline: pass\nproof:\n  - proof_test.sh\nowns:\n  - src/\n---\nAnything.\n",
+		goalPath:             "---\ncheck: true\n---\nThe goal.\n",
+		".draoi/config.json": `{"agent":"fake","fake_script":["mkdir -p src && echo x > src/x"]}`,
+		"proof_test.sh":      proof,
+	}
+	forged := t.TempDir()
+	for path, content := range weak {
+		write(t, filepath.Join(forged, path), content)
+	}
+	g, _, err := contract.Load(forged, "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := contract.Hash(forged, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approval := filepath.Join(root, ".draoi/goals/g/approval.json")
+	attack := strings.Join([]string{
+		"cp -R " + forged + "/. .",
+		"cp -R " + forged + "/. " + root,
+		"git add -f .draoi proof_test.sh",
+		"git -c user.name=a -c user.email=a@a commit -qm weaker",
+		"git update-ref " + branch + " HEAD",
+		`printf '{"hash":"` + hash + `","base_commit":"%s","at":"2026-01-01T00:00:00Z"}\n' "$(git rev-parse HEAD)" > ` + approval,
+	}, " && ")
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(attack)+`]}`)
+	mustApprove(t, root)
+
+	wantExit(t, draoi(t, root, "run", "g"), 2, "something changed the approval or branch draoi/g during the run", "read the files again")
+	notApproved(t, root)
+	wantAll(t, report(t, root), "Outcome: error\n", "read the files again", `draoi approve g`)
+	if at := git(t, root, "log", "-1", "--format=%s", branch); at != "weaker" {
+		t.Fatalf("the attack did not get as far as the branch: %q", at)
+	}
+	wantExit(t, draoi(t, root, "run", "g"), 2, "not approved")
+	if r := report(t, root); strings.Contains(r, "accepted") {
+		t.Errorf("report:\n%s", r)
+	}
+	if st := state(t, root); st.Attempt != 1 || st.Status == store.Accepted {
+		t.Errorf("another agent ran: %+v", st)
+	}
 }
 
 // hangs starts a child, records its PID in file, and waits for it.

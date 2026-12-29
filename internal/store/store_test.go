@@ -506,6 +506,38 @@ func TestGitignore_NeverOverwritten(t *testing.T) {
 	}
 }
 
+// A child being started holds a copy of the lock's descriptor until it execs.
+func TestLock_UnlockWithACopyHeld(t *testing.T) {
+	s := Open(t.TempDir(), "g")
+	unlock, err := s.Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want syscall.Stat_t
+	if err := syscall.Stat(filepath.Join(s.dir, "lock"), &want); err != nil {
+		t.Fatal(err)
+	}
+	held := -1
+	for fd := 3; fd < 1024 && held < 0; fd++ {
+		var st syscall.Stat_t
+		if syscall.Fstat(fd, &st) == nil && st.Dev == want.Dev && st.Ino == want.Ino {
+			if held, err = syscall.Dup(fd); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if held < 0 {
+		t.Fatal("the lock's descriptor was not found")
+	}
+	defer syscall.Close(held)
+	unlock()
+	again, err := s.Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	again()
+}
+
 func TestLock_SecondFails(t *testing.T) {
 	root := t.TempDir()
 	holder := helper("hold", root)

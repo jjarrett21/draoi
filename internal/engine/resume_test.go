@@ -16,6 +16,7 @@ import (
 	"github.com/jjarrett21/draoi/internal/agent"
 	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gate"
+	"github.com/jjarrett21/draoi/internal/gitx"
 	"github.com/jjarrett21/draoi/internal/store"
 )
 
@@ -133,11 +134,58 @@ func TestResume_ForgedEvidence(t *testing.T) {
 				forged(t, root, script, saved, true)
 				outcome, calls, err := runGoal(t, root)
 				wantNext(t, root, "draoi approve g")
+				// Marked done with no sign of a stopped run: the branch may have been
+				// moved since, so the approval stands and the run only stops.
+				if saved == store.Running {
+					notApproved(t, root)
+				}
 				if outcome != "" || calls != 0 || !errors.Is(err, ErrNeedsApproval) || strings.Contains(report(t, root), "Outcome: accepted") {
 					t.Errorf("outcome %q, %d calls, %v\n%s", outcome, calls, err, report(t, root))
 				}
 			})
 		}
+	}
+}
+
+// An earlier run was stopped, and the branch is not where it could have left it.
+func TestResume_BranchElsewhereVoidsTheApproval(t *testing.T) {
+	t.Parallel()
+	// What the stopped run saved; "in the goal check" is after an accepted task.
+	for name, c := range map[string]struct {
+		status   store.Status
+		baseline bool
+	}{
+		"in the baseline":   {store.Verifying, true},
+		"in an attempt":     {store.Running, false},
+		"in the goal check": {store.Accepted, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := approved(t, goal{}, good)
+			if c.status == store.Accepted {
+				mustRun(t, root, Accepted, 1)
+			}
+			settings, err := gitx.Repo{Root: root}.SettingsFingerprint()
+			if err != nil {
+				t.Fatal(err)
+			}
+			setState(t, root, func(st *store.TaskState) {
+				st.Settings = settings
+				if c.status != store.Accepted {
+					st.Status, st.Baseline = c.status, c.baseline
+				}
+				if c.status == store.Running {
+					st.Attempt = 1
+				}
+			})
+			commitOnBranch(t, root, func(dir string) { write(t, filepath.Join(dir, "other"), "x") })
+			outcome, calls, err := runGoal(t, root)
+			wantError(t, err, "something changed the approval or branch draoi/g", "read the files again")
+			if outcome != "" || calls != 0 || !errors.Is(err, ErrNeedsApproval) {
+				t.Errorf("outcome %q, %d calls, %v", outcome, calls, err)
+			}
+			notApproved(t, root)
+		})
 	}
 }
 

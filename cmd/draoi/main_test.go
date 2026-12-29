@@ -368,6 +368,33 @@ func interrupted(t *testing.T, signal syscall.Signal) {
 	wantExit(t, root, 0, run1)
 }
 
+// A voided approval is exit 2, even where the run was interrupted.
+func TestRun_InterruptedAfterForging(t *testing.T) {
+	t.Parallel()
+	marker := filepath.Join(t.TempDir(), "started")
+	root := approvedRepo(t, "true")
+	approval := filepath.Join(root, ".draoi/goals/g/approval.json")
+	config, err := json.Marshal(contract.Config{Agent: "fake", FakeScript: []string{"echo >> " + approval + " && " + hang(marker)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(root, ".draoi/config.json"), string(config))
+	approveNow(t, root)
+	cmd := start(t, root, marker)
+	cmd.Process.Signal(syscall.SIGINT)
+	cmd.Wait()
+	if code := cmd.ProcessState.ExitCode(); code != 2 {
+		t.Errorf("exit %d: %s", code, cmd.ProcessState)
+	}
+	if _, err := os.Stat(approval); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the approval is still there: %v", err)
+	}
+	report, err := os.ReadFile(store.Open(root, "g").ReportPath())
+	if err != nil || !strings.Contains(string(report), "read the files again") {
+		t.Errorf("report %v:\n%s", err, report)
+	}
+}
+
 // A kill during a resume is resumed in turn, and costs no agent.
 func TestResume_KilledAgain(t *testing.T) {
 	t.Parallel()

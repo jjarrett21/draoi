@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -117,13 +118,17 @@ func Scope(changed []string, g contract.Goal, t contract.Task, cfg contract.Conf
 	for _, file := range changed {
 		low := fold(file)[0]
 		owned := contract.Covers(t.Owns, file)
+		// A protected path needs an owns entry that is itself protected.
+		granted := slices.ContainsFunc(t.Owns, func(o string) bool {
+			return contract.Covers([]string{o}, file) && contract.Covers(protected, fold(o)[0])
+		})
 		var i int
 		switch {
 		case contract.Covers(draoi, low):
 			i = 0
 		case contract.Covers(proofs, low):
 			i = 1
-		case contract.Covers(protected, low) && !owned:
+		case contract.Covers(protected, low) && !granted:
 			i = 2
 		case !owned:
 			i = 3

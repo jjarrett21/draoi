@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -57,16 +58,16 @@ func stopLeftover(st *store.TaskState, out io.Writer) error {
 	return nil
 }
 
-// stopRecorded stops the leftovers of a goal whose files do not load, so that
-// its tasks are known only by their folders.
+// stopRecorded removes the old report and stops the leftovers of a goal whose
+// files do not load, so that its tasks are known only by their folders.
 func stopRecorded(root, goalID string, out io.Writer) error {
 	// Both before goalID is used in a path, and so that no folder is made for a
 	// goal that is not there.
 	if !contract.ValidName(goalID) {
 		return nil
 	}
-	tasks, err := os.ReadDir(filepath.Join(root, ".draoi", "goals", goalID, "tasks"))
-	if err != nil {
+	dir := filepath.Join(root, ".draoi", "goals", goalID)
+	if _, err := os.Stat(dir); err != nil {
 		return nil // nothing recorded; loading the goal says what is wrong
 	}
 	s := store.Open(root, goalID)
@@ -75,6 +76,13 @@ func stopRecorded(root, goalID string, out io.Writer) error {
 		return err
 	}
 	defer unlock()
+	if err := os.Remove(s.ReportPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	tasks, err := os.ReadDir(filepath.Join(dir, "tasks"))
+	if err != nil {
+		return nil
+	}
 	for _, t := range tasks {
 		if !contract.ValidName(t.Name()) {
 			continue
@@ -108,7 +116,7 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 	}
 	moved := commit != "" && commit != base && r.tip == commit
 	if !moved && r.tip != base {
-		return "", needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s: run \"draoi approve %s\"", r.g.ID, base, r.g.ID)}
+		return "", r.void(needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s", r.g.ID, base)})
 	}
 	ev, evErr := r.s.LoadEvidence(r.task.ID, n)
 	if moved || evErr == nil && ev.Kind == "task" && ev.Proves(commit, r.approval.Hash) {
@@ -123,8 +131,8 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 			return r.accept(ctx, commit)
 		}
 		if moved {
-			return "", needsApproval{fmt.Errorf("branch draoi/%s is at the work of attempt %d, which does not pass: %s\nlook at it, move the branch back with \"git update-ref %s %s\", then run \"draoi approve %s\"",
-				r.g.ID, n, why, r.ref, base, r.g.ID)}
+			return "", r.void(needsApproval{fmt.Errorf("branch draoi/%s is at the work of attempt %d, which does not pass: %s\nlook at it, move the branch back with \"git update-ref %s %s\", then run \"draoi approve %s\"",
+				r.g.ID, n, why, r.ref, base, r.g.ID)})
 		}
 	}
 	fmt.Fprintf(r.out, "Attempt %d was interrupted\n", n)
@@ -194,6 +202,10 @@ func (r *run) accept(ctx context.Context, commit string) (Outcome, error) {
 	r.proven = true
 	if r.tip != commit {
 		if err := r.repo.MoveRef(r.ref, commit, r.tip); err != nil {
+			// git can report a failure for a move that it made.
+			if at, e := r.repo.Resolve(r.ref); e == nil && at == commit {
+				r.tip = commit
+			}
 			return "", err
 		}
 	}

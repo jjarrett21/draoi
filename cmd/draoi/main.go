@@ -33,6 +33,9 @@ func code(ctx context.Context, err error) int {
 	switch {
 	case err == nil:
 		return 0
+	// Before the signal: that the approval is gone matters more.
+	case errors.Is(err, engine.ErrVoided):
+		return 2
 	case ctx.Err() != nil:
 		return 130
 	case errors.As(err, &coded):

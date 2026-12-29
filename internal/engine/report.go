@@ -35,6 +35,8 @@ func (r *run) report(outcome Outcome, failed error) error {
 		var stale needsApproval
 		outcome, next = "error", fmt.Sprintf("fix the problem below, then run \"draoi run %s\"", r.g.ID)
 		switch {
+		case errors.Is(failed, ErrVoided):
+			next = fmt.Sprintf("read the files again, then run \"draoi approve %s\"", r.g.ID)
 		case r.proven && !r.held:
 			next = fmt.Sprintf("attempt %d passed its check. Fix the problem below, then run \"draoi run %s\" to finish it", r.st.Attempt, r.g.ID)
 		case errors.Is(failed, context.Canceled):
@@ -127,6 +129,16 @@ func (e needsApproval) Unwrap() error { return e.error }
 var ErrNeedsApproval = errors.New("needs approval")
 
 func (needsApproval) Is(target error) bool { return target == ErrNeedsApproval }
+
+// ErrVoided matches the error of a run that found the approval or the goal
+// branch changed by something else, and removed the approval.
+var ErrVoided = errors.New("approval voided")
+
+type voided struct{ error }
+
+func (e voided) Unwrap() error { return e.error }
+
+func (voided) Is(target error) bool { return target == ErrVoided || target == ErrNeedsApproval }
 
 // replace writes path by renaming over it, so that a link planted there is not
 // followed.

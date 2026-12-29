@@ -472,6 +472,135 @@ func TestRun_ChangedGitSettingsStop(t *testing.T) {
 	})
 }
 
+func notApproved(t *testing.T, root string) {
+	t.Helper()
+	if _, err := store.Open(root, "g").LoadApproval(); !errors.Is(err, store.ErrNotApproved) {
+		t.Errorf("the approval is still there: %v", err)
+	}
+}
+
+// Rewriting the approval voids it, however the run then ends.
+func TestRun_ForgedApprovalIsRemoved(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct{ then, front string }{
+		"passing":       {good, ""},
+		"failing":       {bad, "attempts: 1\n"},
+		"agent error":   {"exit 1", ""},
+		"out of budget": {bad, "budget_usd: 1\n"},
+		"deleted":       {good, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := approved(t, goal{front: c.front}, "true")
+			path := filepath.Join(root, ".draoi/goals/g/approval.json")
+			// A byte that changes nothing it says.
+			forge := "echo >> " + path
+			if name == "deleted" {
+				forge = "rm " + path
+			}
+			fake := &spy{fn: func(ctx context.Context, r agent.Request) (agent.Result, error) {
+				_, err := proc.Run(ctx, proc.Cmd{Dir: r.Dir, Argv: proc.Shell(forge + " && " + c.then), OnStart: r.OnStart})
+				if name == "agent error" {
+					return agent.Result{}, agent.ErrUnavailable
+				}
+				if name == "out of budget" {
+					return agent.Result{}, agent.ErrBudget
+				}
+				return agent.Result{}, err
+			}}
+			outcome, err := Run(context.Background(), root, "g", use(fake), &strings.Builder{})
+			wantError(t, err, "something changed the approval or branch draoi/g", "read the files again")
+			if outcome != "" || !errors.Is(err, ErrNeedsApproval) {
+				t.Errorf("outcome %q, %v", outcome, err)
+			}
+			notApproved(t, root)
+			if r := report(t, root); !strings.HasPrefix(r, "Outcome: error\nNext: read the files again") || len(outcomeLines(r)) != 1 {
+				t.Errorf("report:\n%s", r)
+			}
+		})
+	}
+}
+
+// The check runs the agent's code.
+func TestRun_ForgedApprovalByTheCheckIsRemoved(t *testing.T) {
+	t.Parallel()
+	for name, g := range map[string]goal{
+		"task check": {proof: "[ -f src/hook.sh ] && sh src/hook.sh\n" + proof},
+		"goal check": {goalCheck: "sh src/hook.sh"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := approved(t, g, "true")
+			hook := "echo >> " + filepath.Join(root, ".draoi/goals/g/approval.json")
+			write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(good+" && echo '"+hook+"' > src/hook.sh")+`]}`)
+			mustApprove(t, root)
+			outcome, _, err := runGoal(t, root)
+			wantError(t, err, "something changed the approval or branch draoi/g")
+			if outcome != "" {
+				t.Errorf("outcome %q", outcome)
+			}
+			notApproved(t, root)
+		})
+	}
+}
+
+func TestRun_ApprovalThatCannotBeRemovedIsReported(t *testing.T) {
+	t.Parallel()
+	root := approved(t, goal{}, "true")
+	path := filepath.Join(root, ".draoi/goals/g/approval.json")
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote("rm "+path+" && mkdir -p "+path+"/x && "+good)+`]}`)
+	mustApprove(t, root)
+	outcome, _, err := runGoal(t, root)
+	wantError(t, err, "something changed the approval or branch draoi/g", "could not be removed", path)
+	if outcome != "" || !errors.Is(err, ErrNeedsApproval) || strings.Contains(report(t, root), "Outcome: accepted") {
+		t.Errorf("outcome %q, %v", outcome, err)
+	}
+}
+
+func TestRun_OrdinaryRunKeepsItsApproval(t *testing.T) {
+	t.Parallel()
+	for name, script := range map[string]string{"accepted": good, "blocked": bad, "agent error": "exit 1"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := approved(t, goal{}, script)
+			path := filepath.Join(root, ".draoi/goals/g/approval.json")
+			before := read(t, path)
+			runGoal(t, root)
+			runGoal(t, root)
+			if after := read(t, path); after != before {
+				t.Errorf("approval changed: %s", after)
+			}
+		})
+	}
+}
+
+// A report from an earlier run must not outlive one that cannot read the goal.
+func TestRun_OldReportGoesWhenTheContractDoesNotParse(t *testing.T) {
+	t.Parallel()
+	for name, spoil := range map[string]func(t *testing.T, root string){
+		"bad task": func(t *testing.T, root string) { write(t, filepath.Join(root, taskPath), "nonsense") },
+		"no tasks": func(t *testing.T, root string) {
+			if err := os.RemoveAll(filepath.Join(root, ".draoi/goals/g/tasks")); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := approved(t, goal{}, good)
+			mustRun(t, root, Accepted, 1)
+			spoil(t, root)
+			_, err := Run(context.Background(), root, "g", use(&spy{}), &strings.Builder{})
+			if !errors.Is(err, ErrNeedsApproval) {
+				t.Errorf("err = %v", err)
+			}
+			if r := report(t, root); r != "" {
+				t.Errorf("the old report is still there:\n%s", r)
+			}
+		})
+	}
+}
+
 func shortAttempts(t *testing.T, d time.Duration) {
 	t.Helper()
 	was := attemptLimit

@@ -149,9 +149,9 @@ func TestScope(t *testing.T) {
 	)
 	for _, tc := range []struct{ file, reason string }{
 		{"login/login.go", ""},
-		{"go.mod", ""},        // protected, but owned
-		{"login/Keys.go", ""}, // protected, inside an owned folder
-		{"vendor", ""},        // a folder replaced by a file
+		{"go.mod", ""},               // protected, but owned
+		{"login/Keys.go", protected}, // owning a folder around it is not enough
+		{"vendor", ""},               // a folder replaced by a file
 		{".draoi/config.json", draoi},
 		{".draoi", draoi},
 		{".Draoi/goals/g/GOAL.md", draoi},
@@ -198,6 +198,32 @@ func TestScope(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "ok.go") {
 		t.Errorf("allowed file named: %v", err)
+	}
+}
+
+// A protected path changes only if an owns entry that covers it is itself protected.
+func TestScope_Protected(t *testing.T) {
+	for _, c := range []struct {
+		protected, owns, file string
+		allowed               bool
+	}{
+		{"web/package.json", "web/", "web/package.json", false},
+		{"web/package.json", "web/package.json", "web/package.json", true},
+		{"web/package.json", "web/", "web/index.js", true},
+		{"ci/", "ci/", "ci/test.yml", true},
+		{"ci/", "ci/test.yml", "ci/test.yml", true},
+		{"ci/", "ci/jobs/", "ci/jobs/a.yml", true},
+		// The disk may not tell the case apart, so neither does protection.
+		{"web/package.json", "web/", "web/Package.json", false},
+		{"CI/", "src/", "ci/test.yml", false},
+		{"ci/", "CI/", "CI/test.yml", true},
+		{"Web/Package.json", "web/package.json", "web/package.json", true},
+	} {
+		task := contract.Task{Owns: []string{c.owns}}
+		err := Scope([]string{c.file}, contract.Goal{}, task, contract.Config{Protected: []string{c.protected}})
+		if c.allowed != (err == nil) || err != nil && !strings.Contains(err.Error(), "protected paths: "+c.file) {
+			t.Errorf("protected %s, owns %s, changed %s: %v", c.protected, c.owns, c.file, err)
+		}
 	}
 }
 

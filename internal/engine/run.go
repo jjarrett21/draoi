@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -57,6 +58,8 @@ type run struct {
 	dogma []byte
 
 	approval store.Approval
+	saved    []byte // the approval file as this run loaded it
+	ran      bool   // setup, an agent or a check may have run
 	ref      string // the goal branch
 	tip      string // where the goal branch is, as far as this run has moved it
 	st       store.TaskState
@@ -124,7 +127,7 @@ func Run(ctx context.Context, root, goalID string, build Builder, out io.Writer)
 	if err == nil {
 		fmt.Fprintf(out, "Outcome: %s\n", outcome)
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) && !errors.Is(err, ErrVoided) {
 		fmt.Fprintf(out, "Interrupted: \"draoi run %s\" continues it\n", goalID)
 	}
 	fmt.Fprintf(out, "Report: %s\n", name(s.ReportPath()))
@@ -141,7 +144,33 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 			err = errors.Join(err, serr)
 		}
 	}
+	// Last, so that every way out of the run goes through it.
+	if r.ran && !errors.Is(err, ErrVoided) && !r.intact() {
+		return "", r.void(err)
+	}
 	return outcome, err
+}
+
+// intact reports whether the goal branch is where this run left it and the
+// approval file is what it loaded. What cannot be read is not intact.
+func (r *run) intact() bool {
+	if at, err := r.repo.Resolve(r.ref); err != nil || at != r.tip {
+		return false
+	}
+	now, err := r.s.ApprovalBytes()
+	return err == nil && bytes.Equal(now, r.saved)
+}
+
+// void removes the approval, which can no longer be trusted, and returns cause
+// with the reason added.
+func (r *run) void(cause error) error {
+	what := fmt.Sprintf("something changed the approval or branch draoi/%s during the run", r.g.ID)
+	again := fmt.Sprintf("read the files again before you run \"draoi approve %s\"", r.g.ID)
+	said := fmt.Errorf("%s, so the approval was removed: %s", what, again)
+	if err := r.s.RemoveApproval(); err != nil {
+		said = fmt.Errorf("%s, and the approval could not be removed (%w): delete it, then %s", what, err, again)
+	}
+	return voided{errors.Join(said, cause)}
 }
 
 func (r *run) proceed(ctx context.Context) (Outcome, error) {
@@ -153,6 +182,8 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	r.before = r.st.ElapsedSec
+	// Saved by an earlier run that was stopped or left a process behind.
+	unfinished := r.st.Settings != ""
 	// First, so that nothing left from a killed run is still writing.
 	if err := stopLeftover(&r.st, r.out); err != nil {
 		return "", err
@@ -161,6 +192,9 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		return "", fmt.Errorf("%w: remove stale worktrees: %w", gate.ErrEnvironment, err)
 	}
 	if r.approval, err = r.s.LoadApproval(); err != nil {
+		return "", err
+	}
+	if r.saved, err = r.s.ApprovalBytes(); err != nil {
 		return "", err
 	}
 	g, cfg, dogma, err := r.verified()
@@ -201,14 +235,22 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 			return outcome, err
 		}
 	case store.Accepted:
+		// After a clean end the branch may have been moved by hand, and the
+		// run only stops. After a stopped one it is not trusted.
+		refuse := func(why error) (Outcome, error) {
+			if unfinished {
+				return "", r.void(needsApproval{why})
+			}
+			return "", needsApproval{why}
+		}
 		ev, err := r.s.LoadEvidence(r.task.ID, r.st.Attempt)
 		if err != nil || ev.Kind != "task" || !ev.Proves(r.tip, r.approval.Hash) {
-			return "", needsApproval{errors.Join(fmt.Errorf("task %s is marked done, but its saved evidence does not prove branch draoi/%s: %s", r.task.ID, r.g.ID, again), err)}
+			return refuse(errors.Join(fmt.Errorf("task %s is marked done, but its saved evidence does not prove branch draoi/%s: %s", r.task.ID, r.g.ID, again), err))
 		}
 		if why, _, err := r.inScope(r.tip); err != nil {
 			return "", err
 		} else if why != "" {
-			return "", needsApproval{fmt.Errorf("branch draoi/%s holds work the task may not do: %s\n%s", r.g.ID, why, again)}
+			return refuse(fmt.Errorf("branch draoi/%s holds work the task may not do: %s\n%s", r.g.ID, why, again))
 		}
 		r.moved = true
 		if err := r.recheck(ctx); err != nil {
@@ -218,7 +260,11 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	}
 
 	if r.tip != r.approval.BaseCommit {
-		return "", needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s: %s", r.g.ID, r.approval.BaseCommit, again)}
+		why := needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s: %s", r.g.ID, r.approval.BaseCommit, again)}
+		if unfinished { // stopped in its baseline check, or left a process
+			return "", r.void(why)
+		}
+		return "", why
 	}
 	if r.agent, err = r.build(r.cfg); err != nil {
 		return "", err
@@ -663,6 +709,7 @@ func (r *run) save() error {
 // If that cannot be saved the context ends, which stops the process. done takes
 // what running it returned, and reports a failure to save.
 func (r *run) watch(ctx context.Context, status store.Status) (context.Context, func(int), func(error) error) {
+	r.ran = true
 	ctx, cancel := context.WithCancel(ctx)
 	var failed error
 	onStart := func(pid int) {
