@@ -30,7 +30,7 @@ var bin string
 func TestMain(m *testing.M) {
 	// approve needs a terminal, so a test that kills one runs it in a copy of itself.
 	if root := os.Getenv("DRAOI_TEST_APPROVE"); root != "" {
-		if err := engine.Approve(context.Background(), root, "g", strings.NewReader("y\n"), io.Discard); err != nil {
+		if err := engine.Approve(context.Background(), root, "g", contract.Personal{}, strings.NewReader("y\n"), io.Discard); err != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -168,7 +168,7 @@ func git(t *testing.T, dir string, args ...string) string {
 
 func approveNow(t *testing.T, root string) {
 	t.Helper()
-	if err := engine.Approve(context.Background(), root, "g", strings.NewReader("y\n"), io.Discard); err != nil {
+	if err := engine.Approve(context.Background(), root, "g", contract.Personal{}, strings.NewReader("y\n"), io.Discard); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -776,4 +776,46 @@ func TestRun_InterruptedAgainAtTheEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantExit(t, root, 0, run1, "Outcome: accepted")
+}
+
+// as runs the binary as a person with this personal config file.
+func as(t *testing.T, root, personal string, args ...string) (int, string) {
+	t.Helper()
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "draoi/config.json"), personal)
+	cmd := exec.Command(bin, args...)
+	cmd.Dir, cmd.Env = root, append(os.Environ(), "XDG_CONFIG_HOME="+dir)
+	out, _ := cmd.CombinedOutput()
+	return cmd.ProcessState.ExitCode(), string(out)
+}
+
+func TestPersonalConfig(t *testing.T) {
+	t.Parallel()
+	root := approvedRepo(t, good)
+	for _, c := range []struct {
+		personal, command string
+		code              int
+		want              string
+	}{
+		{`{"agent":"claude"}`, "run", 2, "the agents changed since approval"},
+		{`{"agent":"claude"}`, "status", 0, "the agents changed since approval"},
+		{`{"env":["HOME"]}`, "run", 2, `"env"`},
+		{`{"env":["HOME"]}`, "status", 2, `"env"`},
+		{`{}`, "status", 0, "Status: pending"},
+		{`{}`, "run", 0, "Outcome: accepted"},
+	} {
+		if code, out := as(t, root, c.personal, c.command, "g"); code != c.code || !strings.Contains(out, c.want) {
+			t.Errorf("%s with %s: exit %d, want %d saying %q:\n%s", c.command, c.personal, code, c.code, c.want, out)
+		}
+	}
+}
+
+func TestVerify_IgnoresPersonalConfig(t *testing.T) {
+	t.Parallel()
+	root := approvedRepo(t, good)
+	wantExit(t, root, 0, run1)
+	git(t, root, "checkout", "-qf", "draoi/g")
+	if code, out := as(t, root, "{ broken", "verify", "g"); code != 0 || !strings.Contains(out, "goal check: passed") {
+		t.Errorf("exit %d:\n%s", code, out)
+	}
 }

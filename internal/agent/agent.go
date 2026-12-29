@@ -37,12 +37,15 @@ var (
 	ErrBudget      = errors.New("the agent reached the budget")
 )
 
-func New(cfg contract.Config) (Agent, error) {
-	switch cfg.Agent {
-	case "fake":
-		return fake(cfg.FakeScript), nil
-	case "claude":
-		return claude{cfg.Model, cfg.AllowedTools}, nil
+func New(a contract.Agent) (Agent, error) {
+	if len(a.Command) > 0 {
+		return nil, fmt.Errorf("agent %q: running a command as an agent is not supported yet", a.Name)
 	}
-	return nil, fmt.Errorf("unknown agent %q", cfg.Agent)
+	switch a.Use {
+	case "fake":
+		return fake(a.FakeScript), nil
+	case "claude":
+		return claude{a.Model, a.AllowedTools}, nil
+	}
+	return nil, fmt.Errorf("agent %q: unknown kind %q", a.Name, a.Use)
 }

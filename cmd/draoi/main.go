@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/jjarrett21/draoi/internal/agent"
+	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/engine"
 	"github.com/jjarrett21/draoi/internal/gate"
 	"github.com/jjarrett21/draoi/internal/gitx"
@@ -80,7 +81,11 @@ func approve(ctx context.Context, goalID string) error {
 	if err != nil {
 		return err
 	}
-	return engine.Approve(ctx, repo.Root, goalID, os.Stdin, os.Stdout)
+	personal, err := contract.ReadPersonal()
+	if err != nil {
+		return exit{2, err}
+	}
+	return engine.Approve(ctx, repo.Root, goalID, personal, os.Stdin, os.Stdout)
 }
 
 func loop(ctx context.Context, goalID string) error {
@@ -88,7 +93,7 @@ func loop(ctx context.Context, goalID string) error {
 	if err != nil {
 		return err
 	}
-	outcome, err := engine.Run(ctx, repo.Root, goalID, agent.New, os.Stdout)
+	outcome, err := engine.Run(ctx, repo.Root, goalID, contract.ReadPersonal, agent.New, os.Stdout)
 	if err == nil && outcome != engine.Accepted {
 		code := 1
 		if outcome == engine.OutOfBudget {
@@ -104,7 +109,11 @@ func status(_ context.Context, goalID string) error {
 	if err != nil {
 		return err
 	}
-	return engine.Status(repo.Root, goalID, os.Stdout)
+	personal, err := contract.ReadPersonal()
+	if err != nil {
+		return exit{2, err}
+	}
+	return engine.Status(repo.Root, goalID, personal, os.Stdout)
 }
 
 func verify(ctx context.Context, goalID string) error {

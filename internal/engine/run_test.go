@@ -67,9 +67,12 @@ func (s *spy) Run(ctx context.Context, r agent.Request) (agent.Result, error) {
 }
 
 // use has Run take a, whatever the config says.
-func use(a agent.Agent) func(contract.Config) (agent.Agent, error) {
-	return func(contract.Config) (agent.Agent, error) { return a, nil }
+func use(a agent.Agent) Builder {
+	return func(contract.Agent) (agent.Agent, error) { return a, nil }
 }
+
+// noPersonal stands for a person without a config file.
+func noPersonal() (contract.Personal, error) { return contract.Personal{}, nil }
 
 // scripted is the fake agent of root's config, counted.
 func scripted(t *testing.T, root string) *spy {
@@ -78,7 +81,11 @@ func scripted(t *testing.T, root string) *spy {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := agent.New(cfg)
+	setup, err := cfg.Resolve(contract.Personal{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := agent.New(setup.Build)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +96,7 @@ func runGoal(t *testing.T, root string) (Outcome, int, error) {
 	t.Helper()
 	a := scripted(t, root)
 	var out strings.Builder
-	outcome, err := Run(context.Background(), root, "g", use(a), &out)
+	outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), &out)
 	t.Log(out.String())
 	return outcome, a.calls, err
 }
@@ -339,7 +346,7 @@ func TestRun_NeedsApproval(t *testing.T) {
 	t.Parallel()
 	root, _ := newRepo(t)
 	a := &spy{}
-	outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+	outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
 	if !errors.Is(err, store.ErrNotApproved) || outcome != "" || a.calls != 0 {
 		t.Errorf("outcome %q, %d calls, err %v", outcome, a.calls, err)
 	}
@@ -509,7 +516,7 @@ func TestRun_ForgedApprovalIsRemoved(t *testing.T) {
 				}
 				return agent.Result{}, err
 			}}
-			outcome, err := Run(context.Background(), root, "g", use(fake), &strings.Builder{})
+			outcome, err := Run(context.Background(), root, "g", noPersonal, use(fake), &strings.Builder{})
 			wantError(t, err, "something changed the approval or branch draoi/g", "read the files again")
 			if outcome != "" || !errors.Is(err, ErrNeedsApproval) {
 				t.Errorf("outcome %q, %v", outcome, err)
@@ -591,7 +598,7 @@ func TestRun_OldReportGoesWhenTheContractDoesNotParse(t *testing.T) {
 			root := approved(t, goal{}, good)
 			mustRun(t, root, Accepted, 1)
 			spoil(t, root)
-			_, err := Run(context.Background(), root, "g", use(&spy{}), &strings.Builder{})
+			_, err := Run(context.Background(), root, "g", noPersonal, use(&spy{}), &strings.Builder{})
 			if !errors.Is(err, ErrNeedsApproval) {
 				t.Errorf("err = %v", err)
 			}
@@ -705,7 +712,7 @@ func TestRun_NotCounted(t *testing.T) {
 				r.OnStart(os.Getpid())
 				return cost, c.err
 			}}
-			outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+			outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
 			notAccepted(t, root, outcome, err, c.text)
 			st := state(t, root)
 			if a.calls != 1 || st.CostUSD != 0.25 || !st.CostKnown || st.Attempt != 1 {
@@ -766,7 +773,7 @@ func TestRun_Cancel(t *testing.T) {
 					time.Sleep(10 * time.Millisecond)
 				}
 			}()
-			outcome, err := Run(ctx, root, "g", use(a), &strings.Builder{})
+			outcome, err := Run(ctx, root, "g", noPersonal, use(a), &strings.Builder{})
 			if !errors.Is(err, c.want) {
 				t.Fatalf("err = %v", err)
 			}
@@ -812,7 +819,7 @@ func TestRun_StateThatCannotBeSavedStops(t *testing.T) {
 		return agent.Result{}, err
 	}}
 	start := time.Now()
-	outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+	outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
 	wantError(t, err, "permission denied")
 	if outcome != "" || time.Since(start) > 20*time.Second {
 		t.Errorf("outcome %q after %s", outcome, time.Since(start))
@@ -832,7 +839,7 @@ func TestRun_Budget(t *testing.T) {
 		}
 		return agent.Result{CostUSD: 0.75, CostKnown: true}, fmt.Errorf("%w: spent", agent.ErrBudget)
 	}
-	outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+	outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
 	if err != nil || outcome != OutOfBudget || fmt.Sprint(passed) != "[1 0.75]" {
 		t.Fatalf("outcome %q, budgets %v, err %v", outcome, passed, err)
 	}
@@ -844,7 +851,7 @@ func TestRun_Budget(t *testing.T) {
 		t.Errorf("report:\n%s", r)
 	}
 	// Nothing left: 0 would mean no limit, so no agent starts.
-	outcome, err = Run(context.Background(), root, "g", use(a), &strings.Builder{})
+	outcome, err = Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
 	if err != nil || outcome != OutOfBudget || a.calls != 2 {
 		t.Errorf("outcome %q, %d calls, err %v", outcome, a.calls, err)
 	}
@@ -972,7 +979,7 @@ func TestRun_SwappedContractIsNeverRun(t *testing.T) {
 		if err := opened(root).SaveTask("t", store.TaskState{Status: store.Pending, Attempt: i * 3}); err != nil {
 			t.Fatal(err)
 		}
-		outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+		outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
 		if outcome == Accepted || tip(t, root) != base {
 			t.Fatalf("run %d accepted work that fails the approved check: %v\n%s", i, err, report(t, root))
 		}
@@ -982,22 +989,22 @@ func TestRun_SwappedContractIsNeverRun(t *testing.T) {
 func TestRun_AgentIsBuiltFromTheApprovedConfig(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{}, good)
-	var built []contract.Config
-	build := func(cfg contract.Config) (agent.Agent, error) {
-		built = append(built, cfg)
-		return agent.New(cfg)
+	var built []contract.Agent
+	build := func(a contract.Agent) (agent.Agent, error) {
+		built = append(built, a)
+		return agent.New(a)
 	}
 	config := filepath.Join(root, ".draoi/config.json")
 	approvedConfig := read(t, config)
 	write(t, config, `{"agent":"fake","fake_script":["true"]}`)
-	_, err := Run(context.Background(), root, "g", build, &strings.Builder{})
+	_, err := Run(context.Background(), root, "g", noPersonal, build, &strings.Builder{})
 	wantError(t, err, "changed since approval")
 	wantNext(t, root, "draoi approve g")
 	if len(built) != 0 {
 		t.Errorf("built %+v", built)
 	}
 	write(t, config, approvedConfig)
-	outcome, err := Run(context.Background(), root, "g", build, &strings.Builder{})
+	outcome, err := Run(context.Background(), root, "g", noPersonal, build, &strings.Builder{})
 	if err != nil || outcome != Accepted || len(built) != 1 || built[0].FakeScript[0] != good {
 		t.Errorf("outcome %q, %v, built %+v", outcome, err, built)
 	}
@@ -1027,7 +1034,7 @@ func TestRun_SettingsAreComparedWhenStateCannotBeSaved(t *testing.T) {
 		git(t, r.Dir, "config", "core.autocrlf", "true")
 		return agent.Result{}, os.Chmod(dir, 0o500)
 	}}
-	_, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+	_, err := Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
 	wantError(t, err, "permission denied", "git settings changed")
 }
 
@@ -1104,7 +1111,7 @@ func TestRun_LateErrorIsNotATimeout(t *testing.T) {
 		<-ctx.Done()
 		return agent.Result{}, agent.ErrUnavailable
 	}}
-	outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+	outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
 	notAccepted(t, root, outcome, err, "could not run")
 }
 
@@ -1180,7 +1187,7 @@ func TestRun_CheckLogSwappedForAPipe(t *testing.T) {
 		a := scripted(t, root)
 		done := make(chan Outcome, 1)
 		go func() {
-			outcome, _ := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+			outcome, _ := Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
 			done <- outcome
 		}()
 		select {
@@ -1318,4 +1325,161 @@ func TestRun_StateNotSavedAfterTheBranchMoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustRun(t, root, Accepted, 0)
+}
+
+// from reads the personal config at path each time, as the command does.
+func from(path string) func() (contract.Personal, error) {
+	return func() (contract.Personal, error) { return contract.LoadPersonal(path) }
+}
+
+const mine = `{"agents":{"mine":{"use":"claude","model":"m"}},"roles":{"build":"mine"}}`
+
+func TestRun_PersonalConfigChangedNeedsApproval(t *testing.T) {
+	t.Parallel()
+	for name, body := range map[string]string{
+		"another model": strings.Replace(mine, `"m"`, `"n"`, 1), "another agent": `{"agent":"claude"}`, "broken": `{`, "gone": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, marker := newRepo(t)
+			path := person(t, mine)
+			approveAs(t, root, path)
+			if err := os.Remove(marker); err != nil { // approving ran setup
+				t.Fatal(err)
+			}
+			if body == "" {
+				os.Remove(path)
+			} else {
+				write(t, path, body)
+			}
+			var out strings.Builder
+			build := func(contract.Agent) (agent.Agent, error) { t.Error("an agent was built"); return &spy{}, nil }
+			outcome, err := Run(context.Background(), root, "g", from(path), build, &out)
+			notAccepted(t, root, outcome, err, "the agents changed since approval", "draoi approve g")
+			if !errors.Is(err, ErrNeedsApproval) {
+				t.Errorf("err = %v", err)
+			}
+			wantNext(t, root, "draoi approve g")
+			notRun(t, marker)
+			if st := state(t, root); st.Attempt != 0 {
+				t.Errorf("state = %+v", st)
+			}
+		})
+	}
+}
+
+func TestRun_PersonalConfigChangedBetweenAttempts(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	path := person(t, mine)
+	approveAs(t, root, path)
+	a := &spy{fn: func(ctx context.Context, r agent.Request) (agent.Result, error) {
+		write(t, path, `{"agent":"claude"}`)
+		write(t, filepath.Join(r.Dir, "src/x"), "x")
+		return agent.Result{}, nil
+	}}
+	outcome, err := Run(context.Background(), root, "g", from(path), use(a), &strings.Builder{})
+	wantError(t, err, "the agents changed since approval")
+	if outcome != "" || !errors.Is(err, ErrNeedsApproval) || a.calls != 1 {
+		t.Errorf("outcome %q, %d calls, %v", outcome, a.calls, err)
+	}
+	if st := state(t, root); st.Attempt != 1 || st.Counted != 1 || st.Status != store.Pending {
+		t.Errorf("state = %+v", st)
+	}
+	var out strings.Builder
+	if err := Status(root, "g", personalAt(t, path), &out); err != nil {
+		t.Fatal(err)
+	}
+	wantAll(t, out.String(), "the agents changed since approval", "draoi approve g")
+	write(t, path, mine)
+	out.Reset()
+	if err := Status(root, "g", personalAt(t, path), &out); err != nil || strings.Contains(out.String(), "agents changed") {
+		t.Errorf("%v\n%s", err, out.String())
+	}
+}
+
+// As one that an earlier version saved.
+func TestRun_ApprovalWithoutASetup(t *testing.T) {
+	t.Parallel()
+	root := approved(t, goal{}, good)
+	path := filepath.Join(root, ".draoi/goals/g/approval.json")
+	var kept []string
+	for _, line := range strings.Split(read(t, path), "\n") {
+		if !strings.Contains(line, `"setup"`) {
+			kept = append(kept, line)
+		}
+	}
+	write(t, path, strings.Join(kept, "\n"))
+	outcome, calls, err := runGoal(t, root)
+	notAccepted(t, root, outcome, err, "the agents changed since approval")
+	if calls != 0 || !errors.Is(err, ErrNeedsApproval) {
+		t.Errorf("%d calls, %v", calls, err)
+	}
+	wantAll(t, status(t, root), "the agents changed since approval", "draoi approve g")
+	mustApprove(t, root)
+	mustRun(t, root, Accepted, 1)
+}
+
+func TestRun_ReportNamesTheAgent(t *testing.T) {
+	t.Parallel()
+	root := approved(t, goal{}, good)
+	mustRun(t, root, Accepted, 1)
+	wantAll(t, report(t, root), "\nBuilt by: fake (fake)\n")
+
+	root, _ = newRepo(t)
+	path := person(t, mine)
+	approveAs(t, root, path)
+	a := &spy{fn: func(_ context.Context, r agent.Request) (agent.Result, error) {
+		write(t, filepath.Join(r.Dir, "src/done"), "")
+		return agent.Result{}, nil
+	}}
+	if outcome, err := Run(context.Background(), root, "g", from(path), use(a), &strings.Builder{}); err != nil || outcome != Accepted {
+		t.Fatalf("outcome %q, %v", outcome, err)
+	}
+	wantAll(t, report(t, root), "\nBuilt by: mine (claude, model m), from your personal config\n")
+
+	// Work that is kept was not built by the agent approved since.
+	other := person(t, `{"agent":"claude"}`)
+	approveAs(t, root, other)
+	if outcome, err := Run(context.Background(), root, "g", from(other), use(a), &strings.Builder{}); err != nil || outcome != Accepted || a.calls != 1 {
+		t.Fatalf("outcome %q, %d calls, %v", outcome, a.calls, err)
+	}
+	if r := report(t, root); strings.Contains(r, "Built by") {
+		t.Errorf("report:\n%s", r)
+	}
+}
+
+// Not parallel, because it changes the environment.
+func TestAgentEnv_NotGivenToChecks(t *testing.T) {
+	t.Setenv("DRAOI_TEST_KEY", "for the agent")
+	t.Setenv("DRAOI_TEST_ALL", "for all")
+	const alone = `test -z "$DRAOI_TEST_KEY" && test "$DRAOI_TEST_ALL" = "for all"`
+	root, _ := newRepo(t)
+	write(t, filepath.Join(root, "proof_test.sh"), alone+" || { echo leaked; exit 1; }\n"+proof)
+	write(t, filepath.Join(root, goalPath), "---\ncheck: "+alone+"\n---\nThe goal.\n")
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"setup":`+quote(alone)+`,"env":["DRAOI_TEST_ALL"],"agents":{"a":{"use":"fake","env":["DRAOI_TEST_KEY"],"fake_script":[`+
+		quote(`test "$DRAOI_TEST_KEY$DRAOI_TEST_ALL" = "for the agentfor all" && `+good)+`]}}}`)
+	if out := mustApprove(t, root); strings.Contains(out, "for the agent\"") || !strings.Contains(out, "for this agent only: DRAOI_TEST_KEY") {
+		t.Errorf("output:\n%s", out)
+	}
+	mustRun(t, root, Accepted, 1)
+}
+
+func TestVerify_NoAgentConfigured(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	write(t, filepath.Join(root, ".draoi/config.json"), `{}`)
+	write(t, filepath.Join(root, "src/done"), "")
+	git(t, root, "add", "-A")
+	git(t, root, "commit", "-qm", "contract and work")
+	if ok, err := Verify(context.Background(), root, "g", &strings.Builder{}); !ok || err != nil {
+		t.Errorf("ok %v, %v", ok, err)
+	}
+	a := &spy{}
+	_, err := Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
+	wantError(t, err, "not approved", `no agent is set: add "agent" to .draoi/config.json`)
+	if a.calls != 0 || !errors.Is(err, store.ErrNotApproved) {
+		t.Errorf("%d calls, %v", a.calls, err)
+	}
+	wantAll(t, status(t, root), "not approved")
 }

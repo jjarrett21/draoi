@@ -60,6 +60,7 @@ type TaskState struct {
 
 type Approval struct {
 	Hash       string    `json:"hash"`
+	Setup      string    `json:"setup"` // the agents' hash; "" in one saved before there was any
 	BaseCommit string    `json:"base_commit"`
 	At         time.Time `json:"at"`
 }
@@ -245,7 +246,7 @@ func checkStatus(path string, st Status) error {
 }
 
 func (s *Store) LoadApproval() (Approval, error) {
-	a, err := load[Approval](s.approvalFile())
+	a, err := load[Approval](s.approvalFile(), "setup")
 	if errors.Is(err, fs.ErrNotExist) {
 		return Approval{}, ErrNotApproved
 	}
@@ -365,9 +366,9 @@ func (s *Store) saveEvidence(path string, e Evidence) error {
 	return s.save(path, e)
 }
 
-// load reads a JSON file that holds exactly the keys of T, besides any of old,
-// which it ignores.
-func load[T any](path string, old ...string) (T, error) {
+// load reads a JSON file that holds exactly the keys of T, besides any of loose,
+// which may be missing, or there although T has no such key.
+func load[T any](path string, loose ...string) (T, error) {
 	var v, zero T
 	b, err := safefile.ReadFile(path, 0)
 	if err != nil {
@@ -384,8 +385,9 @@ func load[T any](path string, old ...string) (T, error) {
 			err = json.Unmarshal(full, &want)
 		}
 	}
-	for _, key := range old {
+	for _, key := range loose {
 		delete(got, key)
+		delete(want, key)
 	}
 	// encoding/json matches keys loosely and zeroes absent ones: a missing exit_code would read as a pass.
 	if err == nil && !maps.EqualFunc(got, want, func(json.RawMessage, json.RawMessage) bool { return true }) {

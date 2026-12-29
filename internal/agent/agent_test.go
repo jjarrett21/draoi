@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,13 +13,16 @@ import (
 )
 
 func TestNew(t *testing.T) {
-	if _, err := New(contract.Config{Agent: "other"}); err == nil {
+	if _, err := New(contract.Agent{Use: "other"}); err == nil {
 		t.Error("an unknown agent was built")
+	}
+	if _, err := New(contract.Agent{Name: "x", Command: []string{"true"}}); err == nil || !strings.Contains(err.Error(), "command") {
+		t.Errorf("err = %v", err)
 	}
 }
 
 func TestFake(t *testing.T) {
-	a, err := New(contract.Config{Agent: "fake", FakeScript: []string{"echo one >> ran", "echo two >> ran", "exit 3"}})
+	a, err := New(contract.Agent{Use: "fake", FakeScript: []string{"echo one >> ran", "echo two >> ran", "exit 3"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +48,7 @@ func TestFake(t *testing.T) {
 }
 
 func TestFake_Deadline(t *testing.T) {
-	a, err := New(contract.Config{Agent: "fake", FakeScript: []string{"sleep 30"}})
+	a, err := New(contract.Agent{Use: "fake", FakeScript: []string{"sleep 30"}})
 	if err != nil {
 		t.Fatal(err)
 	}

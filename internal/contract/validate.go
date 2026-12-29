@@ -45,25 +45,31 @@ func (g Goal) ProofFiles() []string {
 
 func validateConfig(c Config) []error {
 	var errs []error
-	switch c.Agent {
-	case "claude":
-	case "fake":
-		if len(c.FakeScript) == 0 {
-			errs = append(errs, errors.New(`agent "fake" needs a non-empty "fake_script"`))
-		}
-	default:
-		errs = append(errs, fmt.Errorf(`"agent" must be claude or fake, got %q`, c.Agent))
+	if c.Agent == "fake" && len(c.FakeScript) == 0 {
+		errs = append(errs, errors.New(`agent "fake" needs a non-empty "fake_script"`))
 	}
-	for i, name := range c.Env {
+	errs = append(errs, validateEnv(c.Env)...)
+	errs = append(errs, validateTools(c.AllowedTools)...)
+	return append(errs, validatePaths("protected", c.Protected)...)
+}
+
+func validateEnv(names []string) []error {
+	var errs []error
+	for i, name := range names {
 		// The entry is not printed: "NAME=value" would put a secret in the output.
 		if !validEnv(name) {
 			errs = append(errs, fmt.Errorf(`"env" entry %d is not a variable name`, i+1))
 		}
 	}
-	for i, tool := range c.AllowedTools {
+	return errs
+}
+
+func validateTools(tools []string) []error {
+	var errs []error
+	for i, tool := range tools {
 		errs = append(errs, validateArgument(fmt.Sprintf(`"allowed_tools" entry %d`, i+1), tool)...)
 	}
-	return append(errs, validatePaths("protected", c.Protected)...)
+	return errs
 }
 
 // validateArgument rejects a value that the agent's command line would take for a

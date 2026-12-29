@@ -40,7 +40,7 @@ func setState(t *testing.T, root string, change func(st *store.TaskState)) {
 func status(t *testing.T, root string) string {
 	t.Helper()
 	var out strings.Builder
-	if err := Status(root, "g", &out); err != nil {
+	if err := Status(root, "g", contract.Personal{}, &out); err != nil {
 		t.Fatal(err)
 	}
 	t.Log(out.String())
@@ -285,7 +285,7 @@ func TestLimit_Money(t *testing.T) {
 		write(t, filepath.Join(r.Dir, "src/x"), "x")
 		return agent.Result{CostUSD: 1.5, CostKnown: true}, nil
 	}}
-	outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+	outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
 	if err != nil || outcome != OutOfBudget || a.calls != 1 {
 		t.Fatalf("outcome %q, %d calls, %v", outcome, a.calls, err)
 	}
@@ -312,7 +312,7 @@ func TestCost_AnAttemptDidNotReport(t *testing.T) {
 			}
 			return res, err
 		}
-		if outcome, err := Run(context.Background(), root, "g", use(a), io.Discard); err != nil || outcome != Blocked || a.calls != 3 {
+		if outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), io.Discard); err != nil || outcome != Blocked || a.calls != 3 {
 			t.Fatal(outcome, a.calls, err)
 		}
 		wantAll(t, report(t, root), "Cost: at least $0.1000"+partly+"\n")
@@ -329,7 +329,7 @@ func TestCost_AnAttemptDidNotReport(t *testing.T) {
 			time.AfterFunc(500*time.Millisecond, cancel)
 			return run(c, r)
 		}
-		if _, err := Run(ctx, root, "g", use(a), io.Discard); !errors.Is(err, context.Canceled) {
+		if _, err := Run(ctx, root, "g", noPersonal, use(a), io.Discard); !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
 		wantAll(t, report(t, root), "Cost: at least $0.1000"+partly)
@@ -348,7 +348,7 @@ func TestCost_AnAttemptDidNotReport(t *testing.T) {
 		a := &spy{fn: func(context.Context, agent.Request) (agent.Result, error) {
 			return agent.Result{}, agent.ErrUnavailable
 		}}
-		if _, err := Run(context.Background(), root, "g", use(a), io.Discard); !errors.Is(err, agent.ErrUnavailable) {
+		if _, err := Run(context.Background(), root, "g", noPersonal, use(a), io.Discard); !errors.Is(err, agent.ErrUnavailable) {
 			t.Fatal(err)
 		}
 		wantAll(t, report(t, root), "Cost: $0.1000\n")
@@ -361,7 +361,7 @@ func TestCost_AnAttemptDidNotReport(t *testing.T) {
 			_, err := run(ctx, r)
 			return agent.Result{CostUSD: 0.1, CostKnown: true}, err
 		}
-		if _, err := Run(context.Background(), root, "g", use(a), io.Discard); !errors.Is(err, agent.ErrUnavailable) {
+		if _, err := Run(context.Background(), root, "g", noPersonal, use(a), io.Discard); !errors.Is(err, agent.ErrUnavailable) {
 			t.Fatal(err)
 		}
 		wantAll(t, report(t, root), "Cost: $0.1000\n")
@@ -372,7 +372,7 @@ func TestLimit_UnknownCost(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{front: "budget_usd: 1\n"}, good)
 	var out strings.Builder
-	outcome, err := Run(context.Background(), root, "g", use(scripted(t, root)), &out)
+	outcome, err := Run(context.Background(), root, "g", noPersonal, use(scripted(t, root)), &out)
 	if err != nil || outcome != Accepted {
 		t.Fatal(outcome, err)
 	}
@@ -453,7 +453,7 @@ func TestRun_NeedsAUsablePS(t *testing.T) {
 	}
 	a := &spy{}
 	t.Setenv("PATH", bin)
-	outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+	outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
 	wantError(t, err, "ps")
 	if outcome != "" || a.calls != 0 || !errors.Is(err, gate.ErrEnvironment) {
 		t.Errorf("outcome %q, %d calls, %v", outcome, a.calls, err)
@@ -520,7 +520,7 @@ func TestRun_KeepsPassingWork(t *testing.T) {
 			write(t, filepath.Join(r.Dir, "src/done"), "")
 			return agent.Result{}, nil
 		}
-		outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+		outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
 		wantError(t, err, "checked out")
 		keptThenFinished(t, root, outcome, err, func() { git(t, root, "worktree", "remove", "--force", dir) })
 	})
@@ -539,7 +539,7 @@ func TestRun_KeepsPassingWork(t *testing.T) {
 		base := tip(t, root)
 		t.Setenv("PATH", bin+string(os.PathListSeparator)+path)
 		a := scripted(t, root)
-		outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+		outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
 		if tip(t, root) == base {
 			t.Fatal("the branch did not move")
 		}
@@ -565,7 +565,7 @@ func TestApprove_ContractProblemsNeedApproval(t *testing.T) {
 	t.Run("deleted while asking", func(t *testing.T) {
 		root, _ := newRepo(t)
 		out := &hook{fn: func() { os.Remove(filepath.Join(root, "proof_test.sh")) }}
-		err := Approve(context.Background(), root, "g", strings.NewReader("y\n"), out)
+		err := Approve(context.Background(), root, "g", contract.Personal{}, strings.NewReader("y\n"), out)
 		if !errors.Is(err, ErrNeedsApproval) {
 			t.Errorf("err = %v", err)
 		}
@@ -602,7 +602,7 @@ func TestLimit_NoCostNoticeUnlessAnAgentFinished(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{front: "budget_usd: 1\n"}, "exit 3")
 	var out strings.Builder
-	if _, err := Run(context.Background(), root, "g", use(scripted(t, root)), &out); err == nil {
+	if _, err := Run(context.Background(), root, "g", noPersonal, use(scripted(t, root)), &out); err == nil {
 		t.Fatal("no error")
 	}
 	for _, s := range []string{out.String(), report(t, root), status(t, root)} {
@@ -628,7 +628,7 @@ func TestRun_SurvivorStaysRecorded(t *testing.T) {
 
 	for range 3 {
 		var out strings.Builder
-		if _, err := Run(context.Background(), root, "g", use(&spy{}), &out); err != nil {
+		if _, err := Run(context.Background(), root, "g", noPersonal, use(&spy{}), &out); err != nil {
 			t.Fatal(err)
 		}
 		wantAll(t, out.String(), fmt.Sprintf("warning: process %d", pid))

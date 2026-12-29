@@ -43,7 +43,7 @@ func open(repo gitx.Repo, goalID string) (*store.Store, error) {
 // Approve shows a goal under root, asks on in, and on a yes commits what it
 // showed to the goal branch, once that commit has behaved as the task expects.
 // The user's checkout is only read, apart from Draoi's own files under .draoi/.
-func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writer) (err error) {
+func Approve(ctx context.Context, root, goalID string, personal contract.Personal, in io.Reader, out io.Writer) (err error) {
 	r, err := gitx.Find(root)
 	if err != nil {
 		return err
@@ -84,6 +84,10 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 		return needsApproval{err}
 	}
 	g, cfg, hash, err := parse(files, goalID)
+	if err != nil {
+		return needsApproval{err}
+	}
+	setup, setupHash, err := resolve(cfg, personal)
 	if err != nil {
 		return needsApproval{err}
 	}
@@ -129,7 +133,7 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	}
 
 	var shown bytes.Buffer
-	show(&shown, g, cfg, files, removed, dirty, base, from, modes)
+	show(&shown, g, cfg, setup, files, removed, dirty, base, from, modes)
 	moved := headNote(r, g, cfg, noted(rec, root))
 	if moved != "" {
 		fmt.Fprintf(&shown, "\nwarning: %s", moved)
@@ -148,6 +152,13 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	}
 	if changed := differing(files, now); len(changed) > 0 {
 		return needsApproval{fmt.Errorf("%s changed while the question was open: run approve again", names(changed))}
+	}
+	var nowHash string
+	if personal, err = personal.Again(); err == nil {
+		_, nowHash, err = resolve(cfg, personal)
+	}
+	if err != nil || nowHash != setupHash {
+		return needsApproval{errors.Join(errors.New("the agents changed while the question was open: run approve again"), err)}
 	}
 	at, err := seeHead(r)
 	if err != nil {
@@ -262,7 +273,7 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 		return err
 	}
 	saving = true
-	if err := s.SaveApproval(store.Approval{Hash: hash, BaseCommit: commit, At: time.Now()}); err != nil {
+	if err := s.SaveApproval(store.Approval{Hash: hash, Setup: setupHash, BaseCommit: commit, At: time.Now()}); err != nil {
 		return err
 	}
 	// Only now: until an approval is saved, the next one must show them again.
@@ -392,6 +403,14 @@ func parse(files []file, goalID string) (g contract.Goal, cfg contract.Config, h
 	}
 	hash, err = contract.Hash(dir, g)
 	return
+}
+
+// resolve returns the agent of each role, and their hash.
+func resolve(cfg contract.Config, p contract.Personal) (setup contract.Setup, hash string, err error) {
+	if setup, err = cfg.Resolve(p); err == nil {
+		hash, err = setup.Hash()
+	}
+	return setup, hash, err
 }
 
 // writeFiles writes files under root, never through a symlink.
@@ -546,7 +565,7 @@ func mismatch(err error) error {
 	return needsApproval{fmt.Errorf("the new commit does not hold the files you were shown (%w); a likely cause is .gitignore keeping a contract or proof file out of the commit", err)}
 }
 
-func show(out io.Writer, g contract.Goal, cfg contract.Config, files []file, removed, dirty []string, base, from string, modes bool) {
+func show(out io.Writer, g contract.Goal, cfg contract.Config, setup contract.Setup, files []file, removed, dirty []string, base, from string, modes bool) {
 	task := g.Tasks[0]
 	fmt.Fprintf(out, "Goal %s, task %s, on top of commit %s (%s)\n\nFiles to be committed to draoi/%s:\n", g.ID, task.ID, base, from, g.ID)
 	for _, f := range files {
@@ -570,16 +589,35 @@ func show(out io.Writer, g contract.Goal, cfg contract.Config, files []file, rem
 	}
 	fmt.Fprintf(out, "  task check, now and after every attempt: %s\n", name(task.Check))
 	fmt.Fprintf(out, "  goal check, after the task passes: %s\n", name(g.Check))
-	fmt.Fprintf(out, "  agent: %s", cfg.Agent)
-	if cfg.Model != "" {
-		fmt.Fprintf(out, ", model %s", name(cfg.Model))
+	agent, source := setup.Build, "the repo's config"
+	if agent.Personal {
+		source = "your personal config"
 	}
-	if len(cfg.AllowedTools) > 0 {
-		fmt.Fprintf(out, ", allowed tools %s", names(cfg.AllowedTools))
+	fmt.Fprintf(out, "  agent: %s (%s, from %s)", name(agent.Name), kind(agent), source)
+	if agent.Model != "" {
+		fmt.Fprintf(out, ", model %s", name(agent.Model))
+	}
+	if len(agent.AllowedTools) > 0 {
+		fmt.Fprintf(out, ", allowed tools %s", names(agent.AllowedTools))
 	}
 	fmt.Fprintln(out)
-	for i, command := range cfg.FakeScript {
+	if len(agent.Command) > 0 {
+		// Quoted, so that it shows where each argument ends.
+		fmt.Fprintf(out, "  agent command: %s\n", name(fmt.Sprintf("%q", agent.Command)))
+	}
+	for i, command := range agent.FakeScript {
 		fmt.Fprintf(out, "  fake agent, attempt %d: %s\n", i+1, name(command))
+	}
+	if len(agent.Env) > 0 {
+		fmt.Fprintf(out, "  extra environment variables, for this agent only: %s\n", names(agent.Env))
+	}
+	for _, other := range []struct {
+		role  string
+		agent contract.Agent
+	}{{"plan", setup.Plan}, {"review", setup.Review}, {"takeover", setup.Takeover}} {
+		if other.agent.Name != agent.Name {
+			fmt.Fprintf(out, "  %s: %s (this version does not use this role yet)\n", other.role, name(other.agent.Name))
+		}
 	}
 	if len(cfg.Env) > 0 {
 		fmt.Fprintf(out, "  extra environment variables passed in: %s\n", names(cfg.Env))
@@ -601,6 +639,14 @@ func show(out io.Writer, g contract.Goal, cfg contract.Config, files []file, rem
 			fmt.Fprintf(out, "  %s\n", name(p))
 		}
 	}
+}
+
+// kind is what runs a, in a word.
+func kind(a contract.Agent) string {
+	if len(a.Command) > 0 {
+		return "command"
+	}
+	return a.Use
 }
 
 // ask writes shown and the question, and returns nil only for y or yes. It does

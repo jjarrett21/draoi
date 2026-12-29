@@ -40,9 +40,9 @@ func request(t *testing.T) Request {
 	return Request{Dir: t.TempDir(), Prompt: "Do it.\n", Attempt: 1, Log: log}
 }
 
-func runClaude(t *testing.T, ctx context.Context, cfg contract.Config, r Request) (Result, error) {
+func runClaude(t *testing.T, ctx context.Context, cfg contract.Agent, r Request) (Result, error) {
 	t.Helper()
-	cfg.Agent = "claude"
+	cfg.Use = "claude"
 	a, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -58,12 +58,12 @@ func TestClaude_Args(t *testing.T) {
 	base := []string{"-p", "--output-format", "stream-json", "--verbose", "--setting-sources", "project", "--strict-mcp-config", "--permission-mode", "acceptEdits"}
 	push := []string{"--disallowedTools", "Bash(git push:*)"}
 	for name, c := range map[string]struct {
-		cfg    contract.Config
+		cfg    contract.Agent
 		budget float64
 		want   []string
 	}{
-		"plain": {contract.Config{}, 0, slices.Concat(base, push)},
-		"all": {contract.Config{Model: "haiku", AllowedTools: []string{"Bash(go test:*)", "WebFetch"}}, 0.25,
+		"plain": {contract.Agent{}, 0, slices.Concat(base, push)},
+		"all": {contract.Agent{Model: "haiku", AllowedTools: []string{"Bash(go test:*)", "WebFetch"}}, 0.25,
 			slices.Concat(base, []string{"--allowedTools", "Bash(go test:*)", "WebFetch"}, push, []string{"--model", "haiku", "--max-budget-usd", "0.25"})},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -123,7 +123,7 @@ func TestClaude_ReadsCost(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			stub(t, c.script)
-			if got, err := runClaude(t, context.Background(), contract.Config{}, request(t)); err != nil || got != c.want {
+			if got, err := runClaude(t, context.Background(), contract.Agent{}, request(t)); err != nil || got != c.want {
 				t.Errorf("result = %+v, %v; want %+v", got, err, c.want)
 			}
 		})
@@ -148,7 +148,7 @@ func TestClaude_Errors(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			stub(t, c.script)
-			got, err := runClaude(t, context.Background(), contract.Config{}, request(t))
+			got, err := runClaude(t, context.Background(), contract.Agent{}, request(t))
 			if !errors.Is(err, c.is) || errors.Is(err, ErrBudget) != (c.is == ErrBudget) || got != c.cost {
 				t.Fatalf("result = %+v, %v", got, err)
 			}
@@ -159,7 +159,7 @@ func TestClaude_Errors(t *testing.T) {
 	}
 	t.Run("missing", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
-		if _, err := runClaude(t, context.Background(), contract.Config{}, request(t)); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "claude") {
+		if _, err := runClaude(t, context.Background(), contract.Agent{}, request(t)); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "claude") {
 			t.Errorf("err = %v", err)
 		}
 	})
@@ -169,7 +169,7 @@ func TestClaude_Errors(t *testing.T) {
 func TestClaude_LogCutShort(t *testing.T) {
 	r := request(t)
 	stub(t, `echo '{"type":"result","total_cost_usd":0.3}'; : > '`+r.Log.Name()+`'`)
-	if got, err := runClaude(t, context.Background(), contract.Config{}, r); !errors.Is(err, ErrUnavailable) || got != (Result{}) {
+	if got, err := runClaude(t, context.Background(), contract.Agent{}, r); !errors.Is(err, ErrUnavailable) || got != (Result{}) {
 		t.Errorf("result = %+v, %v", got, err)
 	}
 }
@@ -197,7 +197,7 @@ func TestClaude_Excludes(t *testing.T) {
 	r := request(t)
 	r.Dir = filepath.Join(link, "me [x]*", "cache", "w")
 	r.Env = append(proc.Env(nil), "HOME="+home, "CLAUDE_CONFIG_DIR="+config)
-	if _, err := runClaude(t, context.Background(), contract.Config{}, r); err != nil {
+	if _, err := runClaude(t, context.Background(), contract.Agent{}, r); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "settings"))
@@ -238,7 +238,7 @@ func TestClaude_Survivors(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got, err := runClaude(t, context.Background(), contract.Config{}, request(t))
+	got, err := runClaude(t, context.Background(), contract.Agent{}, request(t))
 	if !errors.Is(err, proc.ErrSurvivors) || got != (Result{0.3, true}) {
 		t.Errorf("result = %+v, %v", got, err)
 	}
@@ -253,7 +253,7 @@ func TestClaude_Stopped(t *testing.T) {
 		if want == context.Canceled {
 			r.OnStart = func(int) { time.AfterFunc(500*time.Millisecond, cancel) }
 		}
-		got, err := runClaude(t, ctx, contract.Config{}, r)
+		got, err := runClaude(t, ctx, contract.Agent{}, r)
 		cancel()
 		if !errors.Is(err, want) || errors.Is(err, ErrUnavailable) || got != (Result{0.3, true}) {
 			t.Errorf("result = %+v, %v; want %v", got, err, want)

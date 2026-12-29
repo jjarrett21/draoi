@@ -124,7 +124,7 @@ func (h *hook) Write(p []byte) (int, error) {
 
 func approve(root, answer string) (string, error) {
 	out := &hook{}
-	err := Approve(context.Background(), root, "g", strings.NewReader(answer), out)
+	err := Approve(context.Background(), root, "g", contract.Personal{}, strings.NewReader(answer), out)
 	return out.String(), err
 }
 
@@ -399,7 +399,7 @@ func TestApprove_EditWhileAsking(t *testing.T) {
 				write(t, filepath.Join(root, file), string(b)+"\n")
 				before = snapshot(t, root)
 			}}
-			err := Approve(context.Background(), root, "g", strings.NewReader("y\n"), out)
+			err := Approve(context.Background(), root, "g", contract.Personal{}, strings.NewReader("y\n"), out)
 			wantError(t, err, file, "changed")
 			notRun(t, marker)
 			unchanged(t, root, before)
@@ -494,7 +494,7 @@ func TestApprove_CancelWhileWaiting(t *testing.T) {
 	defer w.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- Approve(ctx, root, "g", in, &hook{fn: cancel}) }()
+	go func() { done <- Approve(ctx, root, "g", contract.Personal{}, in, &hook{fn: cancel}) }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {
@@ -1028,7 +1028,7 @@ func TestApprove_OutputFails(t *testing.T) {
 	t.Parallel()
 	root, marker := newRepo(t)
 	before := snapshot(t, root)
-	err := Approve(context.Background(), root, "g", unread{t}, failingWriter{})
+	err := Approve(context.Background(), root, "g", contract.Personal{}, unread{t}, failingWriter{})
 	wantError(t, err, "disk full")
 	notRun(t, marker)
 	unchanged(t, root, before)
@@ -1089,5 +1089,133 @@ func TestVerify_DroppedExecutableBit(t *testing.T) {
 	wantError(t, verify(r, g, commit, hash, files, true), "proof_test.sh")
 	if err := verify(r, g, commit, hash, files, false); err != nil {
 		t.Error(err)
+	}
+}
+
+// person writes a personal config file and returns its path.
+func person(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "draoi/config.json")
+	write(t, path, body)
+	return path
+}
+
+func personalAt(t *testing.T, path string) contract.Personal {
+	t.Helper()
+	p, err := contract.LoadPersonal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// approveAs approves "g" as the person whose config file is at path.
+func approveAs(t *testing.T, root, path string) string {
+	t.Helper()
+	var out strings.Builder
+	if err := Approve(context.Background(), root, "g", personalAt(t, path), strings.NewReader("y\n"), &out); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	return out.String()
+}
+
+func TestApprove_ShowsSetup(t *testing.T) {
+	t.Parallel()
+	const none = "(this version does not use this role yet)"
+	for name, c := range map[string]struct {
+		config, personal string
+		want, not        []string
+	}{
+		"old form": {config: `{"agent":"claude","model":"m","allowed_tools":["Read","Bash(go test:*)"],"env":["E"]}`, personal: `{}`,
+			want: []string{"  agent: claude (claude, from the repo's config), model m, allowed tools Read, Bash(go test:*)\n", "  extra environment variables passed in: E\n"},
+			not:  []string{none, "for this agent only"}},
+		"personal": {config: `{"agent":"claude"}`,
+			personal: `{"agents":{"mine":{"use":"claude","model":"m\u001b[2K","env":["MY_KEY"]},"other":{"use":"claude"}},"roles":{"build":"mine","review":"other","plan":"mine","takeover":"mine"}}`,
+			want: []string{"  agent: mine (claude, from your personal config), model \"m\\x1b[2K\"\n", "  extra environment variables, for this agent only: MY_KEY\n",
+				"  review: other " + none + "\n"},
+			not: []string{"plan: ", "takeover: "}},
+		"command": {config: `{"agents":{"x":{"command":["tool","a b\u001b[2K\n  setup: fake"]}}}`, personal: `{}`,
+			want: []string{"  agent: x (command, from the repo's config)\n", `  agent command: ["tool" "a b\x1b[2K\n  setup: fake"]` + "\n"},
+			not:  []string{none}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, _ := newRepo(t)
+			write(t, filepath.Join(root, ".draoi/config.json"), c.config)
+			out := &strings.Builder{}
+			err := Approve(context.Background(), root, "g", personalAt(t, person(t, c.personal)), strings.NewReader("n\n"), out)
+			if !errors.Is(err, ErrDeclined) {
+				t.Fatal(err)
+			}
+			_, commands, _ := strings.Cut(out.String(), "Commands that will run:")
+			wantAll(t, commands, c.want...)
+			for _, s := range append(c.not, "\x1b") {
+				if strings.Contains(commands, s) {
+					t.Errorf("shows %q:\n%s", s, commands)
+				}
+			}
+		})
+	}
+}
+
+// What is approved is what was shown, as for the goal's own files.
+func TestApprove_PersonalConfigChangesWhileAsking(t *testing.T) {
+	t.Parallel()
+	for name, body := range map[string]string{"another agent": `{"agent":"fake"}`, "broken": `{`, "gone": ""} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, marker := newRepo(t)
+			path := person(t, `{"agent":"claude"}`)
+			before := snapshot(t, root)
+			out := &hook{fn: func() {
+				if body == "" {
+					os.Remove(path)
+				} else {
+					write(t, path, body)
+				}
+			}}
+			err := Approve(context.Background(), root, "g", personalAt(t, path), strings.NewReader("y\n"), out)
+			wantError(t, err, "the agents changed while the question was open")
+			if !errors.Is(err, ErrNeedsApproval) {
+				t.Errorf("err = %v", err)
+			}
+			notRun(t, marker)
+			unchanged(t, root, before)
+		})
+	}
+}
+
+func TestApprove_NoAgent(t *testing.T) {
+	t.Parallel()
+	root, marker := newRepo(t)
+	write(t, filepath.Join(root, ".draoi/config.json"), `{}`)
+	_, err := approve(root, "y\n")
+	wantError(t, err, "no agent is set", ".draoi/config.json", filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "draoi/config.json"))
+	if !errors.Is(err, ErrNeedsApproval) {
+		t.Errorf("err = %v", err)
+	}
+	notRun(t, marker)
+}
+
+func TestApprove_PersonalNotCommitted(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	approveAs(t, root, person(t, `{"agents":{"zebra":{"use":"claude","model":"quagga","env":["OKAPI"]}},"roles":{"build":"zebra"}}`))
+	for _, file := range strings.Split(git(t, root, "ls-tree", "-r", "--name-only", branch), "\n") {
+		content := git(t, root, "show", branch+":"+file)
+		for _, s := range []string{"zebra", "quagga", "OKAPI"} {
+			if strings.Contains(file+content, s) {
+				t.Errorf("%s holds %q", file, s)
+			}
+		}
+	}
+	first, err := opened(root).LoadApproval()
+	if err != nil {
+		t.Fatal(err)
+	}
+	approveAs(t, root, person(t, `{"agent":"claude"}`))
+	second, err := opened(root).LoadApproval()
+	if err != nil || first.Hash != second.Hash || first.Setup == second.Setup {
+		t.Errorf("approvals %+v and %+v, %v", first, second, err)
 	}
 }

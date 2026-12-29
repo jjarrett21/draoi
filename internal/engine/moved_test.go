@@ -390,7 +390,7 @@ func TestRecord_OtherWorktree(t *testing.T) {
 	defer unlock()
 	_, err = approve(other, "n\n")
 	wantError(t, err, "already running here or in another worktree of this repo")
-	_, err = Run(context.Background(), other, "g", nil, &strings.Builder{})
+	_, err = Run(context.Background(), other, "g", noPersonal, nil, &strings.Builder{})
 	wantError(t, err, "already running here or in another worktree of this repo")
 }
 

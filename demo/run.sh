@@ -13,6 +13,8 @@ echo "Building draoi ..."
 
 # Draoi's record of the demo goes there too.
 export XDG_STATE_HOME="$work/state"
+# No personal config, which could put a real agent in place of the scripted one.
+export XDG_CONFIG_HOME="$work/config"
 
 cp -R "$here/project" "$work/project"
 cd "$work/project"

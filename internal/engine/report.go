@@ -98,6 +98,18 @@ func (r *run) report(outcome Outcome, failed error) error {
 	}
 
 	fmt.Fprintf(&b, "\n## Attempts\nLast attempt number: %d. Failed since approval: %d.\n", r.st.Attempt, r.st.Counted)
+	// Accepted work can be older than this approval, and then another agent's.
+	if a := r.entry; len(r.tries) > 0 {
+		fmt.Fprintf(&b, "Built by: %s (%s", name(a.Name), kind(a))
+		if a.Model != "" {
+			fmt.Fprintf(&b, ", model %s", name(a.Model))
+		}
+		b.WriteString(")")
+		if a.Personal {
+			b.WriteString(", from your personal config")
+		}
+		b.WriteString("\n")
+	}
 	if r.note != "" {
 		fmt.Fprintln(&b, r.note)
 	}

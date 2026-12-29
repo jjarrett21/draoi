@@ -14,7 +14,7 @@ import (
 
 // Status prints where the goal's task stands. It takes no lock and changes
 // nothing, so what it reads can be from the middle of a run.
-func Status(root, goalID string, out io.Writer) error {
+func Status(root, goalID string, personal contract.Personal, out io.Writer) error {
 	repo, err := gitx.Find(root)
 	if err != nil {
 		return err
@@ -27,7 +27,7 @@ func Status(root, goalID string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	r := &run{repo: repo, s: s, g: g, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID}
+	r := &run{repo: repo, s: s, personal: func() (contract.Personal, error) { return personal, nil }, g: g, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID}
 	if r.st, err = r.s.LoadTask(r.task.ID); err != nil {
 		return err
 	}
@@ -75,8 +75,12 @@ func (r *run) standing() (status, next string, err error) {
 	if r.st.Status == store.Accepted {
 		marked = "marked done"
 	}
-	if _, _, _, err := r.verified(); err != nil {
+	_, cfg, _, err := r.verified()
+	if err != nil {
 		return marked + ", but the goal's files changed since approval", approve, nil
+	}
+	if _, err := r.approved(cfg); err != nil {
+		return marked + ", but the agents changed since approval", approve, nil
 	}
 
 	during := fmt.Sprintf("attempt %d", r.st.Attempt)

@@ -43,6 +43,10 @@ type Config struct {
 	Env          []string `json:"env"`
 	Protected    []string `json:"protected"`
 	FakeScript   []string `json:"fake_script"`
+
+	// Named agents, and which has each role: see parseAgents.
+	Agents map[string]Agent  `json:"-"`
+	Roles  map[string]string `json:"-"`
 }
 
 const (
@@ -114,7 +118,7 @@ func loadConfig(root string) (Config, error) {
 	var errs []error
 	for _, k := range sortedKeys(raw) {
 		switch k {
-		case "agent", "model", "setup", "allowed_tools", "env", "protected", "fake_script":
+		case "agent", "agents", "roles", "model", "setup", "allowed_tools", "env", "protected", "fake_script":
 		default:
 			errs = append(errs, fmt.Errorf("unknown key %q", k))
 		}
@@ -125,8 +129,20 @@ func loadConfig(root string) (Config, error) {
 		if _, ok := raw["model"]; ok {
 			errs = append(errs, validateArgument(`"model"`, c.Model)...)
 		}
+		if _, ok := raw["agent"]; !ok {
+			for _, key := range []string{"model", "allowed_tools", "fake_script"} {
+				if _, ok := raw[key]; ok {
+					errs = append(errs, fmt.Errorf(`%q needs "agent" beside it, or belongs in an entry of "agents"`, key))
+				}
+			}
+		} else if c.Agent != "claude" && c.Agent != "fake" {
+			errs = append(errs, fmt.Errorf(`"agent" must be claude or fake, got %q`, c.Agent))
+		}
 		errs = append(errs, validateConfig(c)...)
 	}
+	var problems []error
+	c.Agents, c.Roles, problems = parseAgents(raw)
+	errs = append(errs, problems...)
 	return c, inFile(configFile, errs)
 }
 

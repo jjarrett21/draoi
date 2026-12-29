@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/jjarrett21/draoi/internal/agent"
+	"github.com/jjarrett21/draoi/internal/contract"
 )
 
 // mergeCommands are the commands that s gives under its "Next:" line.
@@ -166,10 +167,10 @@ func TestMerge_AsTheReadmeSays(t *testing.T) {
 	git(t, root, "add", "-A")
 	git(t, root, "commit", "-qm", "A tiny project")
 	var out strings.Builder
-	if err := Approve(context.Background(), root, "add", strings.NewReader("y\n"), &out); err != nil {
+	if err := Approve(context.Background(), root, "add", contract.Personal{}, strings.NewReader("y\n"), &out); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
-	if outcome, err := Run(context.Background(), root, "add", agent.New, &out); err != nil || outcome != Accepted {
+	if outcome, err := Run(context.Background(), root, "add", noPersonal, agent.New, &out); err != nil || outcome != Accepted {
 		t.Fatalf("%q, %v\n%s", outcome, err, out.String())
 	}
 	b, err := os.ReadFile(filepath.Join(root, ".draoi/goals/add/REPORT.md"))

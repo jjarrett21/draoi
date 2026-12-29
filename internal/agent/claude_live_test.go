@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/jjarrett21/draoi/internal/agent"
+	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/engine"
 	"github.com/jjarrett21/draoi/internal/store"
 )
@@ -24,6 +25,7 @@ func TestLive_Claude(t *testing.T) {
 		t.Skip("spends money: set DRAOI_LIVE=1 to run it")
 	}
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	root := t.TempDir()
 	for path, content := range map[string]string{
 		"go.mod":                    "module example.com/calc\n\ngo 1.22\n",
@@ -61,11 +63,11 @@ func TestLive_Claude(t *testing.T) {
 	git("commit", "-qm", "base")
 
 	var out strings.Builder
-	if err := engine.Approve(context.Background(), root, "calc", strings.NewReader("y\n"), &out); err != nil {
+	if err := engine.Approve(context.Background(), root, "calc", contract.Personal{}, strings.NewReader("y\n"), &out); err != nil {
 		t.Fatalf("approve: %v\n%s", err, out.String())
 	}
 	out.Reset()
-	outcome, err := engine.Run(context.Background(), root, "calc", agent.New, &out)
+	outcome, err := engine.Run(context.Background(), root, "calc", contract.ReadPersonal, agent.New, &out)
 	t.Logf("run: %q, %v\n%s", outcome, err, out.String())
 
 	dir := filepath.Join(root, ".draoi/goals/calc")

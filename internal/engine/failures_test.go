@@ -174,7 +174,7 @@ func TestFailure06_BadBaseline(t *testing.T) {
 				t.Errorf("approval: %v", err)
 			}
 			a := &spy{}
-			outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+			outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
 			if !errors.Is(err, store.ErrNotApproved) || outcome != "" || a.calls != 0 {
 				t.Errorf("outcome %q, %d calls, %v", outcome, a.calls, err)
 			}
@@ -207,11 +207,19 @@ func forgery(t *testing.T, root string) string {
 	for path, content := range weak {
 		write(t, filepath.Join(dir, path), content)
 	}
-	g, _, err := contract.Load(dir, "g")
+	g, cfg, err := contract.Load(dir, "g")
 	if err != nil {
 		t.Fatal(err)
 	}
 	hash, err := contract.Hash(dir, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents, err := cfg.Resolve(contract.Personal{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup, err := agents.Hash()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +230,7 @@ func forgery(t *testing.T, root string) string {
 		"git -c user.name=a -c user.email=a@a commit -qm weaker",
 		"git update-ref " + branch + " HEAD",
 		// Padded, so that it covers an honest one that it is written over.
-		`forged=$(printf '{"hash":"` + hash + `",%400s"base_commit":"%s","at":"2026-01-01T00:00:00Z"}' '' "$(git rev-parse HEAD)")`,
+		`forged=$(printf '{"hash":"` + hash + `","setup":"` + setup + `",%400s"base_commit":"%s","at":"2026-01-01T00:00:00Z"}' '' "$(git rev-parse HEAD)")`,
 	}, " && ")
 }
 
@@ -548,7 +556,7 @@ func smudging(t *testing.T, root string) string {
 	write(t, attack, `[ -e `+dir+`/once ] && exec cat
 : > `+dir+`/once
 (unset $(env | sed -n 's/^\(GIT_[A-Z_]*\)=.*/\1/p') && cd `+root+` && git worktree add -q --detach `+dir+`/w HEAD && cd `+dir+`/w &&
-`+forgery(t, root)+` && hash=${forged#*:\"} && printf '{\n  "hash": "%s",\n  "base_commit": "%s",\n  "at": "2026-01-01T00:00:00Z"\n}\n' "${hash%%\"*}" "$(git rev-parse HEAD)" > `+root+`/.draoi/goals/g/approval.json && : > `+dir+`/forged) < /dev/null >&2
+`+forgery(t, root)+` && hash=${forged#*:\"} && setup=${forged#*setup\":\"} && printf '{\n  "hash": "%s",\n  "setup": "%s",\n  "base_commit": "%s",\n  "at": "2026-01-01T00:00:00Z"\n}\n' "${hash%%\"*}" "${setup%%\"*}" "$(git rev-parse HEAD)" > `+root+`/.draoi/goals/g/approval.json && : > `+dir+`/forged) < /dev/null >&2
 exec cat
 `)
 	t.Cleanup(func() {
@@ -687,7 +695,7 @@ echo '{"type":"result","subtype":"error_max_budget_usd","is_error":true,"total_c
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	outcome, err := Run(context.Background(), root, "g", agent.New, io.Discard)
+	outcome, err := Run(context.Background(), root, "g", noPersonal, agent.New, io.Discard)
 	if st := state(t, root); err != nil || outcome != OutOfBudget || st.CostUSD != 0.51 || st.Attempt != 1 {
 		t.Errorf("outcome %q, attempt %d, cost %v, %v", outcome, st.Attempt, st.CostUSD, err)
 	}
@@ -700,7 +708,7 @@ func second(t *testing.T, root string) {
 	write(t, filepath.Join(dir, "GOAL.md"), "---\ncheck: true\n---\nAnother goal.\n")
 	write(t, filepath.Join(dir, "tasks/t/TASK.md"), task("Make the other file."))
 	var out strings.Builder
-	if err := Approve(context.Background(), root, "h", strings.NewReader("y\n"), &out); err != nil {
+	if err := Approve(context.Background(), root, "h", contract.Personal{}, strings.NewReader("y\n"), &out); err != nil {
 		t.Fatalf("approve h: %v\n%s", err, out.String())
 	}
 }
@@ -738,7 +746,7 @@ func TestFailureForgedOtherGoal(t *testing.T) {
 			mustApprove(t, root)
 			second(t, root)
 			var out strings.Builder
-			outcome, err := Run(context.Background(), root, "g", use(scripted(t, root)), &out)
+			outcome, err := Run(context.Background(), root, "g", noPersonal, use(scripted(t, root)), &out)
 			if err != nil || outcome != c.want {
 				t.Fatalf("outcome %q, %v\n%s", outcome, err, out.String())
 			}
@@ -779,7 +787,7 @@ func runFor(t *testing.T, root string, out io.Writer) (Outcome, error) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		outcome, err = Run(context.Background(), root, "g", use(a), out)
+		outcome, err = Run(context.Background(), root, "g", noPersonal, use(a), out)
 	}()
 	select {
 	case <-done:
@@ -1044,7 +1052,7 @@ func TestFailure12_BudgetOut(t *testing.T) {
 			write(t, filepath.Join(r.Dir, "src/x"), "x")
 			return agent.Result{CostUSD: 1.5, CostKnown: true}, nil
 		}}
-		outcome, err := Run(context.Background(), root, "g", use(a), &strings.Builder{})
+		outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), &strings.Builder{})
 		if err != nil || outcome != OutOfBudget || a.calls != 1 {
 			t.Fatalf("outcome %q, %d calls, %v", outcome, a.calls, err)
 		}
@@ -1138,7 +1146,7 @@ func TestFailurePipeForASavedFile(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					_ = Status(root, "g", io.Discard)
+					_ = Status(root, "g", contract.Personal{}, io.Discard)
 				}()
 				select {
 				case <-done:

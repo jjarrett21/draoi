@@ -94,7 +94,7 @@ Install Claude Code, log in once with `claude`, and use this as `.draoi/config.j
 }
 ```
 
-Only `agent` is required. Without `model`, Claude Code picks one. Draoi was tried with Claude Code 2.1.358 on macOS.
+Only `agent` is required, and `draoi verify` works without it. Without `model`, Claude Code picks one. Draoi was tried with Claude Code 2.1.358 on macOS.
 
 - It uses your normal login, and what it does counts as your usage. An API key in your environment is passed on only if you name it in `env`.
 - Your personal settings, hooks, plugins and MCP servers are not loaded. Neither are your personal instructions: Draoi excludes the `CLAUDE.md` and `rules/` of your Claude config folder, and any `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` or `.claude/rules/` in a folder above the worktree. Auto memory is off. Instructions that your organization manages still apply. The target repo's own `.claude` settings and hooks and its `CLAUDE.md` are loaded, and Claude Code does not ask first whether you trust the folder. The repo's MCP servers are not.

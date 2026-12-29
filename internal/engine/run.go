@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -38,8 +39,8 @@ var checkLimit = func(g contract.Goal) time.Duration { return g.CheckTimeout }
 // goalLimit is a variable for the same reason.
 var goalLimit = func(g contract.Goal) time.Duration { return g.GoalTimeout }
 
-// Builder makes the agent for an approved config; agent.New is one.
-type Builder func(contract.Config) (agent.Agent, error)
+// Builder makes an approved agent ready to run; agent.New is one.
+type Builder func(contract.Agent) (agent.Agent, error)
 
 // run is one Run. What it holds in memory is the truth: an agent can write to
 // the user's .draoi, so nothing saved there is read back once one has run.
@@ -49,10 +50,14 @@ type run struct {
 	build Builder
 	agent agent.Agent
 	out   io.Writer
+	// Reads the personal config afresh. An agent can write to that file, so it is
+	// used only where it gives the approved agents.
+	personal func() (contract.Personal, error)
 
 	// From one copy of the files, verified against the approval.
 	g     contract.Goal
 	cfg   contract.Config
+	entry contract.Agent // the config of agent
 	task  contract.Task
 	dogma []byte
 
@@ -88,16 +93,16 @@ type run struct {
 
 // Run loops a on the approved task of goalID until its check passes on a commit
 // that the goal branch is then moved to, and the goal check passes there too.
-// An outcome is returned only with a nil error. build is given the approved
-// config, so that the agent cannot differ from what was approved.
-func Run(ctx context.Context, root, goalID string, build Builder, out io.Writer) (Outcome, error) {
+// An outcome is returned only with a nil error. personal reads the person's own
+// config. build is given the approved agent, so that it cannot differ from that.
+func Run(ctx context.Context, root, goalID string, personal func() (contract.Personal, error), build Builder, out io.Writer) (Outcome, error) {
 	repo, err := gitx.Find(root)
 	if err != nil {
 		return "", err
 	}
 	// Validates goalID before it is used in a path. What it reads is not yet
 	// verified: do adopts the contract.
-	g, _, err := contract.Load(repo.Root, goalID)
+	g, cfg, err := contract.Load(repo.Root, goalID)
 	if err != nil {
 		if serr := stopRecorded(repo, goalID, out); serr != nil {
 			return "", errors.Join(serr, err)
@@ -114,7 +119,7 @@ func Run(ctx context.Context, root, goalID string, build Builder, out io.Writer)
 	}
 	defer unlock()
 
-	r := &run{repo: repo, s: s, build: build, out: out, g: g, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID, start: time.Now()}
+	r := &run{repo: repo, s: s, build: build, personal: personal, out: out, g: g, cfg: cfg, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID, start: time.Now()}
 	// An old report must not outlive a run that dies before writing its own.
 	if err := os.Remove(s.ReportPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
@@ -234,6 +239,11 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		return "", ctx.Err()
 	}
 	if r.approval, err = r.s.LoadApproval(); err != nil {
+		if errors.Is(err, store.ErrNotApproved) { // say now what approving would find
+			if _, _, rerr := r.resolved(r.cfg); rerr != nil {
+				err = errors.Join(err, rerr)
+			}
+		}
 		return "", err
 	}
 	if r.saved = r.s.SeeApproval(); r.saved.Err != nil {
@@ -244,6 +254,11 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	r.g, r.cfg, r.task, r.dogma = g, cfg, g.Tasks[0], dogma
+	setup, err := r.approved(r.cfg)
+	if err != nil {
+		return "", err
+	}
+	r.entry = setup.Build
 	again := fmt.Sprintf("run \"draoi approve %s\"", r.g.ID)
 	if r.tip, err = r.repo.Resolve(r.ref); err != nil {
 		return "", needsApproval{fmt.Errorf("branch draoi/%s: %w: %s", r.g.ID, err, again)}
@@ -317,7 +332,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		}
 		return "", why
 	}
-	if r.agent, err = r.build(r.cfg); err != nil {
+	if r.agent, err = r.build(r.entry); err != nil {
 		return "", err
 	}
 	// MoveRef would refuse too, but only after the work is done.
@@ -376,10 +391,32 @@ func (r *run) verified() (contract.Goal, contract.Config, []byte, error) {
 	return g, cfg, nil, needsApproval{err}
 }
 
-// unedited requires the checkout to still hold the approved files. Nothing read
-// here is adopted.
+func (r *run) resolved(cfg contract.Config) (contract.Setup, string, error) {
+	p, err := r.personal()
+	if err != nil {
+		return contract.Setup{}, "", err
+	}
+	return resolve(cfg, p)
+}
+
+// approved returns the agents of cfg and the personal config, and requires them to
+// be those that were approved.
+func (r *run) approved(cfg contract.Config) (contract.Setup, error) {
+	setup, hash, err := r.resolved(cfg)
+	if err != nil || hash != r.approval.Setup {
+		err = errors.Join(fmt.Errorf("the agents changed since approval: run \"draoi approve %s\"", r.g.ID), err)
+		return contract.Setup{}, needsApproval{err}
+	}
+	return setup, nil
+}
+
+// unedited requires the checkout and the personal config to still hold what was
+// approved. Nothing read here is adopted.
 func (r *run) unedited() error {
 	_, _, _, err := r.verified()
+	if err == nil {
+		_, err = r.approved(r.cfg)
+	}
 	return err
 }
 
@@ -512,7 +549,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		onStart(pid)
 	}
 	res, agentErr := r.agent.Run(timed, agent.Request{
-		Dir: dir, Prompt: text, Attempt: n, Env: proc.Env(r.cfg.Env),
+		Dir: dir, Prompt: text, Attempt: n, Env: proc.Env(slices.Concat(r.cfg.Env, r.entry.Env)),
 		BudgetUSD: budget, Log: log, OnStart: started, OnEnd: onEnd,
 	})
 	timedOut := errors.Is(agentErr, context.DeadlineExceeded)
