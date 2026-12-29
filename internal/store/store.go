@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -202,16 +203,22 @@ func (s *Store) SaveApproval(a Approval) error {
 	return s.save(s.approvalFile(), a)
 }
 
-// ApprovalBytes returns the saved approval as it is on disk.
+// ApprovalBytes returns the saved approval as it is on disk. It never follows a
+// link there, and never waits on a pipe.
 func (s *Store) ApprovalBytes() ([]byte, error) {
-	info, err := os.Lstat(s.approvalFile())
+	f, err := os.OpenFile(s.approvalFile(), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() { // reading a pipe would never return
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", s.approvalFile())
 	}
-	return os.ReadFile(s.approvalFile())
+	return io.ReadAll(f)
 }
 
 // RemoveApproval leaves the goal unapproved.

@@ -66,6 +66,13 @@ func (r *run) report(outcome Outcome, failed error) error {
 		fmt.Fprintf(&b, "\n## Why\n%s", block([]byte(r.why)))
 	}
 
+	if len(r.warnings) > 0 {
+		b.WriteString("\n## Other goals\n")
+		for _, w := range r.warnings {
+			fmt.Fprintf(&b, "- %s\n", w)
+		}
+	}
+
 	b.WriteString("\n## Checks\n")
 	for _, c := range r.checks {
 		result := "failed"

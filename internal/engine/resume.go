@@ -119,10 +119,13 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 		return "", r.void(needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s", r.g.ID, base)})
 	}
 	ev, evErr := r.s.LoadEvidence(r.task.ID, n)
-	if moved || evErr == nil && ev.Kind == "task" && ev.Proves(commit, r.approval.Hash) {
+	proved := evErr == nil && ev.Kind == "task" && ev.Proves(commit, r.approval.Hash)
+	// What accept leaves when it is stopped after moving the branch.
+	ours := moved && proved && r.st.Status == store.Verifying
+	if moved || proved {
 		// approve can drop an attempt only while the branch does not hold it.
 		r.judging = !moved
-		why, err := r.judge(ctx, n, commit)
+		why, err := r.judge(ctx, n, commit, ours)
 		if err != nil {
 			return "", err
 		}
@@ -131,8 +134,12 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 			return r.accept(ctx, commit)
 		}
 		if moved {
-			return "", r.void(needsApproval{fmt.Errorf("branch draoi/%s is at the work of attempt %d, which does not pass: %s\nlook at it, move the branch back with \"git update-ref %s %s\", then run \"draoi approve %s\"",
-				r.g.ID, n, why, r.ref, base, r.g.ID)})
+			held := needsApproval{fmt.Errorf("branch draoi/%s is at the work of attempt %d, which does not pass: %s\nlook at it, move the branch back with \"git update-ref %s %s\", then run \"draoi approve %s\"",
+				r.g.ID, n, why, r.ref, base, r.g.ID)}
+			if ours {
+				return "", held // Draoi put it there: a later run may find that it passes
+			}
+			return "", r.void(held)
 		}
 	}
 	fmt.Fprintf(r.out, "Attempt %d was interrupted\n", n)
@@ -159,8 +166,9 @@ func (r *run) inScope(commit string) (why string, changed int, err error) {
 }
 
 // judge puts an attempt's commit through the gates without an agent, and says
-// why it does not pass, or "".
-func (r *run) judge(ctx context.Context, n int, commit string) (string, error) {
+// why it does not pass, or "". With keep, a failure does not replace the saved
+// evidence, which records why Draoi moved the branch.
+func (r *run) judge(ctx context.Context, n int, commit string, keep bool) (string, error) {
 	why, changed, err := r.inScope(commit)
 	if err != nil || why != "" {
 		return why, err
@@ -185,8 +193,10 @@ func (r *run) judge(ctx context.Context, n int, commit string) (string, error) {
 		return "", checkErr
 	}
 	r.checks = append(r.checks, checked{"task check", ev, path})
-	if err := r.s.SaveEvidence(r.task.ID, n, ev); err != nil {
-		return "", err
+	if !keep || ev.Proves(commit, r.approval.Hash) {
+		if err := r.s.SaveEvidence(r.task.ID, n, ev); err != nil {
+			return "", err
+		}
 	}
 	if !ev.Proves(commit, r.approval.Hash) {
 		return "the check " + describe(ev, r.approval.Hash), nil

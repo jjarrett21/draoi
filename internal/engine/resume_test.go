@@ -189,6 +189,39 @@ func TestResume_BranchElsewhereVoidsTheApproval(t *testing.T) {
 	}
 }
 
+// Draoi was killed between moving the branch and saving that the task is
+// accepted, so it put the branch there itself.
+func TestResume_MovedByDraoiAndTheCheckFails(t *testing.T) {
+	t.Parallel()
+	flag := filepath.Join(t.TempDir(), "flag")
+	root := approved(t, goal{proof: "[ -e " + flag + " ] && exit 1\n" + proof}, good)
+	mustRun(t, root, Accepted, 1)
+	commit := tip(t, root)
+	settings, err := gitx.Repo{Root: root}.SettingsFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setState(t, root, func(st *store.TaskState) { st.Status, st.Settings = store.Verifying, settings })
+	write(t, flag, "")
+	for range 2 {
+		outcome, calls, err := runGoal(t, root)
+		wantError(t, err, "which does not pass", "draoi approve g")
+		if outcome != "" || calls != 0 || !errors.Is(err, ErrNeedsApproval) || errors.Is(err, ErrVoided) {
+			t.Errorf("outcome %q, %d calls, %v", outcome, calls, err)
+		}
+		if _, err := store.Open(root, "g").LoadApproval(); err != nil {
+			t.Errorf("approval: %v", err)
+		}
+	}
+	if err := os.Remove(flag); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, root, Accepted, 0)
+	if tip(t, root) != commit {
+		t.Errorf("branch at %s, not %s", tip(t, root), commit)
+	}
+}
+
 func TestResume_ChangedSettings(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{}, "git config core.quotepath false && "+good, good)

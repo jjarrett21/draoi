@@ -241,6 +241,65 @@ func TestFailureForgedApproval(t *testing.T) {
 	}
 }
 
+// second adds an approved goal "h" to root.
+func second(t *testing.T, root string) {
+	t.Helper()
+	dir := filepath.Join(root, ".draoi/goals/h")
+	write(t, filepath.Join(dir, "GOAL.md"), "---\ncheck: true\n---\nAnother goal.\n")
+	write(t, filepath.Join(dir, "tasks/t/TASK.md"), task("Make the other file."))
+	var out strings.Builder
+	if err := Approve(context.Background(), root, "h", strings.NewReader("y\n"), &out); err != nil {
+		t.Fatalf("approve h: %v\n%s", err, out.String())
+	}
+}
+
+// The agent leaves its own goal alone and forges another one.
+func TestFailureForgedOtherGoal(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		attack, work string // %s is the folder of goal h
+		want         Outcome
+		warned       string // the goal warned about, or ""
+	}{
+		"approval and branch": {"git update-ref refs/heads/draoi/h HEAD~1 && echo >> %s/approval.json", good, Accepted, "h"},
+		"branch only":         {"git update-ref refs/heads/draoi/h HEAD~1 && : %s", good, Accepted, "h"},
+		"branch removed":      {"git update-ref -d refs/heads/draoi/h && : %s", good, Accepted, "h"},
+		"approval removed":    {"rm -f %s/approval.json", good, Accepted, "h"},
+		"goal removed":        {"rm -rf %s", good, Accepted, "h"},
+		"goal added":          {"mkdir %s/../i && echo forged > %s/../i/approval.json", good, Accepted, "i"},
+		"pipe":                {"rm -f %s/approval.json && mkfifo %s/approval.json", good, Accepted, "h"},
+		"symlink, same bytes": {"mv %s/approval.json %s/moved && ln -s moved %s/approval.json", good, Accepted, "h"},
+		"blocked run":         {"rm -f %s/approval.json", bad, Blocked, "h"},
+		"untouched":           {": %s", good, Accepted, ""},
+		"pipe from nothing":   {"mkdir %s/../i && mkfifo %s/../i/approval.json", good, Accepted, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := approved(t, goal{}, "true")
+			dir := filepath.Join(root, ".draoi/goals/h")
+			attack := strings.ReplaceAll(c.attack, "%s", dir)
+			write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(attack+" && "+c.work)+`]}`)
+			mustApprove(t, root)
+			second(t, root)
+			var out strings.Builder
+			outcome, err := Run(context.Background(), root, "g", use(scripted(t, root)), &out)
+			if err != nil || outcome != c.want {
+				t.Fatalf("outcome %q, %v\n%s", outcome, err, out.String())
+			}
+			if c.warned == "" {
+				if said := out.String() + report(t, root); strings.Contains(said, "changed while this run was going") {
+					t.Errorf("warned:\n%s", said)
+				}
+				return
+			}
+			want := "goal " + c.warned + ": its approval or branch draoi/" + c.warned + " changed while this run was going"
+			advice := "read its files and approve it again before you run it"
+			wantAll(t, out.String(), "warning: "+want, advice)
+			wantAll(t, report(t, root), want, advice)
+		})
+	}
+}
+
 // hangs starts a child, records its PID in file, and waits for it.
 func hangs(file string) string { return "{ sleep 300 & echo $! > " + file + "; wait; }" }
 

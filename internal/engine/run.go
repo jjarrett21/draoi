@@ -58,7 +58,9 @@ type run struct {
 	dogma []byte
 
 	approval store.Approval
-	saved    []byte // the approval file as this run loaded it
+	saved    []byte           // the approval file as this run loaded it
+	atStart  map[string]other // the other goals, before anything ran
+	warnings []string
 	ran      bool   // setup, an agent or a check may have run
 	ref      string // the goal branch
 	tip      string // where the goal branch is, as far as this run has moved it
@@ -145,6 +147,9 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 		}
 	}
 	// Last, so that every way out of the run goes through it.
+	if r.ran {
+		r.warnOthers()
+	}
 	if r.ran && !errors.Is(err, ErrVoided) && !r.intact() {
 		return "", r.void(err)
 	}
@@ -191,6 +196,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	if err := r.repo.PruneWorktrees(); err != nil {
 		return "", fmt.Errorf("%w: remove stale worktrees: %w", gate.ErrEnvironment, err)
 	}
+	r.atStart = r.others(nil)
 	if r.approval, err = r.s.LoadApproval(); err != nil {
 		return "", err
 	}
