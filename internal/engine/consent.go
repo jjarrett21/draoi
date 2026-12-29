@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -20,7 +21,8 @@ import (
 
 // consent returns nil only if the person has said yes, now or earlier, to what cfg makes
 // Draoi run in this repo and to agents. Until it does, nothing that cfg or agents name
-// may run, and no git call may check out files, which can run a filter.
+// may run, and no git call may check out files, which can run a filter. in is nil if no
+// person can answer.
 func consent(ctx context.Context, repo gitx.Repo, cfg contract.Config, agents []contract.Agent, in *bufio.Reader, out io.Writer) error {
 	shown, hash, err := consentTo(cfg, agents)
 	if err != nil {
@@ -32,6 +34,9 @@ func consent(ctx context.Context, repo gitx.Repo, cfg contract.Config, agents []
 	}
 	if known, err := store.Consented(common, hash); err != nil || known {
 		return err
+	}
+	if in == nil {
+		return needsApproval{errors.New("you have not yet agreed to what Draoi runs in this repo, and standard input is not a terminal to ask on: run this once in a terminal")}
 	}
 	shown = append([]byte("You have not yet agreed to what Draoi runs in this repo, or it has changed:\n"), shown...)
 	if err := ask(ctx, in, out, shown, "Let Draoi run these in this repo?"); err != nil {

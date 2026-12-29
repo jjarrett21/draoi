@@ -112,6 +112,8 @@ func TestRefusals(t *testing.T) {
 		{[]string{"run", "g", "1-1"}, 2, "usage"},
 		{[]string{"init"}, 2, "terminal"},
 		{[]string{"init", "g"}, 2, "draoi init"},
+		{[]string{"doctor"}, 3, "not in a git"},
+		{[]string{"doctor", "g"}, 2, "doctor"},
 	} {
 		cmd := exec.Command(bin, c.args...)
 		cmd.Dir = dir
@@ -895,6 +897,40 @@ func TestInit(t *testing.T) {
 		out, _ := typed(t, cmd, "make test\n\n\n")
 		if code := cmd.ProcessState.ExitCode(); code != c.code || !strings.Contains(out, c.want) {
 			t.Errorf("exit %d, want %d saying %q:\n%s", code, c.code, c.want, out)
+		}
+	}
+}
+
+func TestDoctor(t *testing.T) {
+	t.Parallel()
+	root := approvedRepo(t, good)
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"claude","check":"exit 1"}`)
+	in := t.TempDir()
+	if err := os.WriteFile(filepath.Join(in, "claude"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		typed, path string // typed is "" for no terminal
+		code        int
+		want        string
+	}{
+		{"", "", 2, "not a terminal"},
+		{"n\n", "", 1, "not looked at"},
+		{"y\n", "", 3, "claude auth login"},
+		{"", in + ":", 0, "exit code 1"},
+	} {
+		cmd := exec.Command(bin, "doctor")
+		cmd.Dir, cmd.Env = root, append(os.Environ(), "PATH="+c.path+os.Getenv("PATH"))
+		var out string
+		if c.typed == "" {
+			cmd.Stdin = strings.NewReader("y\n")
+			b, _ := cmd.CombinedOutput()
+			out = string(b)
+		} else {
+			out, _ = typed(t, cmd, c.typed)
+		}
+		if code := cmd.ProcessState.ExitCode(); code != c.code || !strings.Contains(out, c.want) {
+			t.Errorf("%q: exit %d, want %d saying %q:\n%s", c.typed, code, c.code, c.want, out)
 		}
 	}
 }

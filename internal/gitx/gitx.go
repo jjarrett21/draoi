@@ -169,6 +169,12 @@ func Find(dir string) (Repo, error) {
 	return Repo{Root: root}, err
 }
 
+// Version returns the version of git, such as "2.50.1 (Apple Git-155)".
+func (r Repo) Version() (string, error) {
+	out, err := r.git("version")
+	return strings.TrimPrefix(out, "git version "), err
+}
+
 func (r Repo) Head() (string, error) {
 	h, err := r.Resolve("HEAD")
 	if errors.Is(err, ErrNoRef) {

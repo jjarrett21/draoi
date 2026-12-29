@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -59,12 +60,12 @@ func run(args []string) int {
 		commands["waive"] = func(ctx context.Context, goalID string) error { return waive(ctx, goalID, finding) }
 		args = args[:2]
 	}
-	if len(args) == 1 && args[0] == "init" {
-		commands["init"] = setUp
-		args = append(args, "") // it has no goal
+	if len(args) == 1 && (args[0] == "init" || args[0] == "doctor") {
+		commands["init"], commands["doctor"] = setUp, doctor
+		args = append(args, "") // they have no goal
 	}
 	if len(args) != 2 || commands[args[0]] == nil {
-		fmt.Fprintln(os.Stderr, "usage: draoi init\n       draoi approve|run|status|verify <goal>\n       draoi waive <goal> <finding>")
+		fmt.Fprintln(os.Stderr, "usage: draoi init|doctor\n       draoi approve|run|status|verify <goal>\n       draoi waive <goal> <finding>")
 		return 2
 	}
 	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
@@ -94,6 +95,18 @@ func setUp(ctx context.Context, _ string) error {
 		return err
 	}
 	return engine.Init(ctx, ".", os.Stdin, os.Stdout)
+}
+
+func doctor(ctx context.Context, _ string) error {
+	personal, err := contract.ReadPersonal()
+	if err != nil {
+		return exit{2, err}
+	}
+	var in io.Reader // nil unless a person can answer
+	if person("doctor") == nil {
+		in = os.Stdin
+	}
+	return engine.Doctor(ctx, ".", personal, in, os.Stdout)
 }
 
 func waive(ctx context.Context, goalID, findingID string) error {

@@ -82,18 +82,30 @@ func bare(t *testing.T, commit bool, files ...string) string {
 	return root
 }
 
-// onPath makes git and agents, such as "claude codex", the only programs on the PATH.
+// onPath makes git, ps and agents, such as "claude codex", the only programs on the PATH.
 func onPath(t *testing.T, agents string) {
 	t.Helper()
-	real, err := exec.LookPath("git")
-	if err != nil {
-		t.Fatal(err)
+	scripts := map[string]string{}
+	for _, name := range strings.Fields(agents) {
+		scripts[name] = "exit 1"
 	}
+	onlyOnPath(t, scripts)
+}
+
+// onlyOnPath makes git, ps and scripts, by name, the only programs on the PATH.
+func onlyOnPath(t *testing.T, scripts map[string]string) {
+	t.Helper()
 	dir := t.TempDir()
-	for name, script := range map[string]string{"git": "exec '" + real + "' \"$@\"", "claude": "exit 1", "codex": "exit 1"} {
-		if name != "git" && !strings.Contains(agents, name) {
-			continue
+	for _, name := range []string{"git", "ps"} { // Draoi needs both
+		real, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatal(err)
 		}
+		if _, ok := scripts[name]; !ok {
+			scripts[name] = "exec '" + real + "' \"$@\""
+		}
+	}
+	for name, script := range scripts {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -284,6 +296,10 @@ func TestInit_ConsentDoesNotAskAgain(t *testing.T) {
 			agents := []contract.Agent{setup.Plan, setup.Build, setup.Review, setup.Takeover}
 			if out, err := agreed(root, "", cfg, agents...); err != nil || out != "" {
 				t.Errorf("asked again: %v\n%s", err, out)
+			}
+			said, err = doctor(root, p, nil)
+			if errors.Is(err, ErrNeedsApproval) || !strings.Contains(said, "make deps") {
+				t.Errorf("doctor asked: %v\n%s", err, said)
 			}
 			cfg.Setup = "make other"
 			if _, err := agreed(root, "", cfg, agents...); !errors.Is(err, ErrDeclined) {
