@@ -51,7 +51,7 @@ git merge draoi/add
 
 1. You write a goal and a task: what to do, a check command, the files the agent may change, and the proof files (usually tests) it may not change.
 2. `draoi approve <goal>` shows you those files and every command that will run, and asks. On a yes it commits those files, runs the check on that commit before any work, and only then points the branch `draoi/<goal>` at it. The check must fail, with the text you said to expect. If it passes, or fails for another reason, the approval is refused and the branch does not move. With `baseline: pass` the check must pass instead. When you approve again after a task was accepted, work that still passes stays accepted.
-3. `draoi run <goal>` gives the agent a new git worktree and the task.
+3. `draoi run <goal>` gives the agent a new git worktree and the task. Worktrees are in your user cache folder: `~/Library/Caches/draoi` on macOS, `~/.cache/draoi` on Linux unless `XDG_CACHE_HOME` says otherwise. Draoi deletes each one after use.
 4. When the agent stops, Draoi commits what it left. A change to proof files, to `.draoi/`, or outside the files the task owns fails the attempt.
 5. Draoi runs the check in another new worktree of that commit. A pass moves `draoi/<goal>` to the commit. Then the goal check runs on the branch.
 6. A failure is given to the next attempt. That attempt starts from the failed work, or from the goal branch if the work broke a rule.
@@ -60,6 +60,8 @@ git merge draoi/add
 Draoi never merges or pushes. Your checkout is left as it was, apart from Draoi's files under `.draoi/`. Look over the branch and [merge it](#merging) yourself.
 
 If the files you approved change, `run` stops until you approve again. Once setup, an agent or a check has run, Draoi looks again before the run ends. If something else has moved the goal branch or changed the saved approval, it removes the approval and exits with code 2. It also compares the saved approval as soon as each of those processes ends. Read the files before you approve again.
+
+If `draoi/<goal>` exists, approving again builds on it, whoever put commits there. Before the question, `approve` lists every file outside the contract that the branch adds, changes or removes since it left your `HEAD`. Files that the task does not own come first, with a warning, because no scope check has covered them. It also gives the `git diff` command to read them. To start over from your `HEAD`, run `git branch -D draoi/<goal>`, which drops that branch, and approve again. The list trusts your own branch: if something moved that too, look for files that `approve` lists as uncommitted and that you did not touch.
 
 If a run is killed, the next `run` stops what was left running and carries on. If it finds that the goal branch is not where the killed run could have left it, it removes the approval too.
 
@@ -92,6 +94,7 @@ Only `agent` is required. Without `model`, Claude Code picks one. Draoi was trie
 
 - It uses your normal login, and what it does counts as your usage. An API key in your environment is passed on only if you name it in `env`.
 - Your personal settings, hooks, plugins and MCP servers are not loaded. Neither are your personal instructions: Draoi excludes the `CLAUDE.md` and `rules/` of your Claude config folder, and any `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` or `.claude/rules/` in a folder above the worktree. Auto memory is off. Instructions that your organization manages still apply. The target repo's own `.claude` settings and hooks and its `CLAUDE.md` are loaded, and Claude Code does not ask first whether you trust the folder. The repo's MCP servers are not.
+- A repo that has an `AGENTS.md` and no `CLAUDE.md` was not tried. A `CLAUDE.md` that contains `@AGENTS.md` avoids the question.
 - It runs with `--permission-mode acceptEdits`, so it can edit files without asking. Nobody is there to answer other questions, so what would need one is refused. Claude Code lets some shell commands through by itself, such as ones that only read. List any others it needs in `allowed_tools`, one permission rule per entry. The repo's own settings can allow more.
 - `git push` is refused, whatever `allowed_tools` says. That rule matches the command's text, so it is not a sandbox.
 - With `budget_usd`, each attempt is told what is left of it. Claude Code checks that during the attempt. Between attempts Draoi checks the total of the costs that were reported. See [Limits](#limits) for what that misses.
@@ -213,7 +216,7 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 **Trust**
 
 - Draoi runs the repo's own shell commands. Running it on a repo you do not trust runs that repo's code. `verify` runs them without asking.
-- Agents are not sandboxed. They run as you, with your files, ports, databases and network.
+- Agents are not sandboxed. They run as you, with your files, ports, databases and network. The worktrees of agents and checks share a parent folder. So a file that an agent writes next to its worktree can be read during a check by a tool that looks in parent folders for its settings.
 - Draoi detects changes to the repo's settings that can alter what git checks out or commits, to the goal branch and saved approval during a run, and to the proof files. It does not detect every write elsewhere.
 - It does not check remotes, credentials, aliases, or hooks in `.git/hooks`. A hook that an agent leaves there runs the next time you use git yourself.
 - An agent that kills Draoi during its attempt can still forge the local approval, because it runs as you. After any run that did not end by itself or with one Ctrl-C, including `kill -9`, read the approved files on `draoi/<goal>` before running again.
@@ -247,7 +250,7 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 **Cost and logs**
 
 - `budget_usd` works only if the agent reports its cost, and one attempt can go past it. The scripted agent reports none. Claude Code reports it at the end, so an attempt that is stopped before that, by a time limit or by you, adds nothing to the total. The report and `status` then say "at least", or "not reported" if no attempt reported a cost.
-- The cost comes from the agent's log. A process that the agent started and that writes there after Claude Code's last line can forge it.
+- The cost comes from the agent's log. A process that the agent started and that writes there around the time of Claude Code's last line, or after it, can forge it.
 - Claude Code keeps its own record of each session under `~/.claude`.
 - If Draoi is killed during an attempt, the time in that attempt is not counted.
 - Logs may contain secrets. They stay in `.draoi/`, where Draoi tells git to ignore them.
