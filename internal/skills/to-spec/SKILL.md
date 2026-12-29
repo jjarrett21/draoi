@@ -6,7 +6,8 @@ Licence: MIT, see LICENSE
 Adapted for Draoi: removed the frontmatter, the issue tracker and its labels,
 checking the seams with a person, and the exception for prototypes. The spec is the
 body of GOAL.md. The long list of user stories is gone: the requirements in the
-frontmatter take its place. Further Notes became Assumptions. A section with nothing
+frontmatter take its place. Further Notes became Assumptions,
+which also holds what was Out of Scope. A section with nothing
 to say is left out. Headings are lower, and the template is a list.
 -->
 
@@ -26,5 +27,4 @@ Take the issue, the answers and your understanding of the codebase and produce a
 - **Solution**: the solution to the problem, from the same perspective.
 - **Implementation Decisions**: a list of implementation decisions that were made. This can include the modules that will be built or modified and their interfaces, architectural decisions, schema changes, API contracts, technical clarifications from the answers, and specific interactions. Do NOT include specific file paths or code snippets. They may end up being outdated very quickly.
 - **Testing Decisions**: a list of testing decisions that were made. Include a description of what makes a good test (only test external behavior, not implementation details), which modules will be tested, and prior art for the tests (i.e. similar types of tests in the codebase).
-- **Out of Scope**: a description of the things that are out of scope for this spec.
-- **Assumptions**: everything you decided that neither the issue nor an answer settles.
+- **Assumptions**: everything you decided that neither the issue nor an answer settles, and what you left out, one line each.

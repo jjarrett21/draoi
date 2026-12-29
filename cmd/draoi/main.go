@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"github.com/jjarrett21/draoi/internal/agent"
 	"github.com/jjarrett21/draoi/internal/contract"
@@ -164,6 +165,8 @@ func issue(ctx context.Context, args []string) (string, error) {
 	if len(args) == 1 {
 		if info, err := os.Stat(args[0]); args[0] == "-" {
 			from = os.Stdin
+		} else if (err != nil || !info.Mode().IsRegular()) && args[0] != "" && !strings.ContainsFunc(args[0], unicode.IsSpace) {
+			return "", exit{2, fmt.Errorf(`there is no file %s: to plan a single word, send it on standard input with "-"`, args[0])}
 		} else if err == nil && info.Mode().IsRegular() {
 			f, err := safefile.Open(args[0], os.O_RDONLY, 0)
 			if err != nil {

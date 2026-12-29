@@ -63,7 +63,7 @@ type planner struct {
 	dir      string   // the worktree that every start of the agent shares
 	log      *os.File // of setup and the agent
 	keepLog  bool
-	starts   int
+	spent    spent
 	draft    plan.Draft
 	last     []file // what the last draft changed, for a person to look at
 
@@ -73,6 +73,14 @@ type planner struct {
 	commit string   // holds files, and no ref leads to it
 	extra  []string // changed files that are not part of the draft
 	misses []string // bugs that its tests would miss
+}
+
+// spent is what the agents were started for so far.
+type spent struct {
+	starts   int
+	usd      float64
+	known    bool // a start told its cost
+	uncosted bool // a start did not
 }
 
 // Plan has the agent of the plan role draft a goal from an issue, in a worktree of HEAD
@@ -122,6 +130,8 @@ func Plan(ctx context.Context, root string, req PlanRequest, personal contract.P
 	if err != nil {
 		return err
 	}
+	// The config in the checkout is the one in force.
+	dirty = slices.DeleteFunc(dirty, func(p string) bool { return p == ".draoi/config.json" })
 	if len(dirty) > 0 {
 		fmt.Fprintln(out, "Uncommitted files, which the planner does not see:")
 		for _, p := range dirty {
@@ -161,11 +171,9 @@ func Plan(ctx context.Context, root string, req PlanRequest, personal contract.P
 	if err == nil {
 		written, err = p.copyIn(ctx)
 	}
-	if ctx.Err() != nil && err != nil {
-		return errors.Join(ctx.Err(), err)
-	}
+	p.showCost()
 	if err != nil {
-		return p.keep(err)
+		return errors.Join(ctx.Err(), p.keep(err))
 	}
 
 	id := p.goal.ID
@@ -191,6 +199,17 @@ func Plan(ctx context.Context, root string, req PlanRequest, personal contract.P
 
 func (p *planner) showSize() {
 	fmt.Fprintf(p.out, "\nGoal: %s\nSize: %s\nWhy:\n%s", name(p.draft.Goal), name(p.draft.Size), block([]byte(p.draft.Why)))
+}
+
+func (p *planner) showCost() {
+	if !p.spent.known {
+		return
+	}
+	least := ""
+	if p.spent.uncosted {
+		least = "at least "
+	}
+	fmt.Fprintf(p.out, "Total cost: %s$%.4f\n", least, p.spent.usd)
 }
 
 // assumptions returns the part of a goal's body under "## Assumptions", cut if it is
@@ -273,7 +292,11 @@ func (p *planner) work(ctx context.Context, req PlanRequest, in *bufio.Reader, t
 		}
 	}
 
-	task := draftPrompt(p.dogma(), p.cfg, req.Issue, questions, answers, req.Small)
+	taken, err := p.takenNames()
+	if err != nil {
+		return errors.Join(ctx.Err(), err)
+	}
+	task := draftPrompt(p.dogma(), p.cfg, req.Issue, questions, answers, taken, req.Small)
 	text, revised := task, false
 	for bad := 0; ; {
 		fmt.Fprintf(p.out, "The planner writes the draft, for at most %s\n", planLimit)
@@ -310,7 +333,7 @@ func (p *planner) work(ctx context.Context, req PlanRequest, in *bufio.Reader, t
 			if bad++; bad == maxDrafts {
 				return fmt.Errorf("%w: %d drafts did not count, the last one for the reason above", ErrNotPlanned, bad)
 			}
-			text = task + againPrompt(why)
+			text = task + againPrompt(why, plan.DraftFile)
 			continue
 		}
 		fmt.Fprintln(p.out, "The check fails now, for the reason that the draft gives")
@@ -365,7 +388,7 @@ func (p *planner) committable() error {
 // with the draft, or "". An error is nothing that the planner could put right.
 func (p *planner) prove(ctx context.Context) (why string, err error) {
 	id := p.draft.Goal
-	p.last, p.extra, p.misses = nil, nil, nil
+	p.extra, p.misses = nil, nil
 	changed, err := p.changed()
 	if err != nil {
 		return "", errors.Join(ctx.Err(), err)
@@ -552,6 +575,28 @@ func (p *planner) taken(id string) (bool, error) {
 	return err == nil, err
 }
 
+// takenNames lists goals that there are in the checkout or as a branch. taken decides.
+func (p *planner) takenNames() ([]string, error) {
+	refs, err := p.repo.Refs("refs/heads/draoi/")
+	if err != nil {
+		return nil, err
+	}
+	var goals []string
+	for ref := range refs {
+		goals = append(goals, strings.TrimPrefix(ref, "refs/heads/draoi/"))
+	}
+	entries, _ := safefile.ReadDir(filepath.Join(p.repo.Root, ".draoi/goals"))
+	for _, e := range entries {
+		if e.IsDir() {
+			goals = append(goals, e.Name())
+		}
+	}
+	slices.Sort(goals)
+	goals = slices.Compact(goals)
+	const most = 200
+	return goals[:min(len(goals), most)], nil
+}
+
 func (p *planner) committed(goal string) bool {
 	return slices.ContainsFunc(p.tracked, func(path string) bool { return strings.HasPrefix(path, ".draoi/goals/"+goal+"/") })
 }
@@ -583,8 +628,8 @@ func (p *planner) review(ctx context.Context) (misses []string, err error) {
 	}
 	defer func() { err = errors.Join(err, remove()) }()
 	// With a log of its own too: what the planner said is not for it.
-	rev := &planner{repo: p.repo, cfg: p.cfg, agent: p.reviewer, build: p.build, out: p.out, settings: p.settings, dir: dir, starts: p.starts}
-	defer func() { p.starts = rev.starts }()
+	rev := &planner{repo: p.repo, cfg: p.cfg, agent: p.reviewer, build: p.build, out: p.out, settings: p.settings, dir: dir, spent: p.spent}
+	defer func() { p.spent = rev.spent }()
 	done, err := rev.openLog()
 	if err != nil {
 		return nil, err
@@ -804,6 +849,8 @@ func (p *planner) targets() (files []file, old map[string]file, err error) {
 		}
 	}
 	if len(unusable) > 0 {
+		slices.Sort(unusable) // files of one folder share a reason
+		unusable = slices.Compact(unusable)
 		return nil, nil, fmt.Errorf("%w: the draft has files that cannot go into your checkout: %s", ErrNotPlanned, strings.Join(unusable, "; "))
 	}
 	if len(unsaved) > 0 {
@@ -844,7 +891,7 @@ func (p *planner) write(ctx context.Context, what, file, text string, read func(
 		}
 		told := text
 		if len(whys) > 0 {
-			told += againPrompt(whys[len(whys)-1])
+			told += againPrompt(whys[len(whys)-1], file)
 		}
 		why, err := p.start(ctx, what, told)
 		if err != nil {
@@ -878,11 +925,15 @@ func (p *planner) start(ctx context.Context, what, text string) (why string, err
 	}
 	timed, cancel := context.WithTimeout(ctx, planLimit)
 	defer cancel()
-	p.starts++
+	p.spent.starts++
 	res, agentErr := worker.Run(timed, agent.Request{
-		Dir: p.dir, Prompt: text, Attempt: p.starts, Env: proc.Env(slices.Concat(p.cfg.Env, p.agent.Env)), Log: p.log,
+		Dir: p.dir, Prompt: text, Attempt: p.spent.starts, Env: proc.Env(slices.Concat(p.cfg.Env, p.agent.Env)), Log: p.log,
 	})
-	if res.CostKnown {
+	if !res.CostKnown {
+		p.spent.uncosted = true
+	} else {
+		p.spent.usd += res.CostUSD
+		p.spent.known = true
 		fmt.Fprintf(p.out, "Cost of %s: $%.4f\n", what, res.CostUSD)
 	}
 	// Before any other git call, which the agent's settings could steer.

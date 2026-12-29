@@ -1051,15 +1051,29 @@ fi
 		}
 	}
 
+	for _, arg := range []string{"isue.md", ".draoi"} { // a typing error, and a folder
+		if code, screen, out := planned(t, root, "", "", arg); code != 2 || screen != "" || !strings.Contains(out, "there is no file "+arg) || !strings.Contains(out, `with "-"`) {
+			t.Errorf("exit %d:\n%s\n%s", code, screen, out)
+		}
+	}
+	if code, _, out := planned(t, root, "word", "\n", "-"); code != 0 {
+		t.Errorf("a word on standard input: exit %d:\n%s", code, out)
+	}
+	for _, made := range []string{".draoi/goals", "tests"} {
+		if err := os.RemoveAll(filepath.Join(root, made)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	// The test that the draft would write is there already.
 	write(t, filepath.Join(root, "tests/login.sh"), "mine")
-	if code, _, out := planned(t, root, "", "\n", "x"); code != 1 || !strings.Contains(out, "not committed: tests/login.sh") {
+	if code, _, out := planned(t, root, "", "\n", "fix it"); code != 1 || !strings.Contains(out, "not committed: tests/login.sh") {
 		t.Errorf("exit %d:\n%s", code, out)
 	}
 
 	write(t, filepath.Join(told, "size"), "large")
 	write(t, filepath.Join(told, "split"), `["the server","the page"]`)
-	if code, _, out := planned(t, root, "", "\n", "x"); code != 1 || !strings.Contains(out, "  | the server\n  | the page\n") {
+	if code, _, out := planned(t, root, "", "\n", "fix it"); code != 1 || !strings.Contains(out, "  | the server\n  | the page\n") {
 		t.Errorf("exit %d:\n%s", code, out)
 	}
 

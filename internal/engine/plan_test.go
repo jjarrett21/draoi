@@ -217,7 +217,7 @@ func TestPlan_Questions(t *testing.T) {
 		}
 		wantAll(t, p.prompts[0], "  | the issue\n", plan.QuestionsFile)
 		wantAll(t, p.prompts[1], "  | the issue\n", plan.DraftFile)
-		inOrder(t, out, "Cost of the questions: $0.2500\n", "Cost of the draft: $0.2500\n", "login-session", "small", "  | One file changes.\n")
+		inOrder(t, out, "Cost of the questions: $0.2500\n", "Cost of the draft: $0.2500\n", "Total cost: $0.5000\n", "login-session", "small", "  | One file changes.\n")
 	})
 	t.Run("two", func(t *testing.T) {
 		t.Parallel()
@@ -344,6 +344,28 @@ func TestPlan_SecondTryKnowsWhy(t *testing.T) {
 			t.Errorf("prompt %d lost what the first try was told", i+1)
 		}
 	}
+	const mayGoOn = "a goal it began"
+	lacks(t, p.prompts[1], mayGoOn, "change or delete")
+	wantAll(t, p.prompts[3], mayGoOn)
+}
+
+func TestPlan_ToldWhichNamesAreTaken(t *testing.T) {
+	t.Parallel()
+	root := planRepo(t, claudeOnly)
+	git(t, root, "branch", "draoi/a-branch")
+	for i := 0; i < 250; i++ { // no goal has such a name, so git is not asked about them
+		write(t, filepath.Join(root, fmt.Sprintf(".draoi/goals/zZ%d/GOAL.md", i)), "")
+	}
+	write(t, filepath.Join(root, ".draoi/goals/b-folder/GOAL.md"), "")
+	write(t, filepath.Join(root, ".draoi/goals/c\x1b/GOAL.md"), "")
+	p, _, _, err := planWith(t, root, "", false, asks(), drafts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAll(t, p.prompts[1], "\n## Goal names that are taken\n- a-branch\n- b-folder\n- \"c\\x1b\"\n- zZ0\n")
+	if n := strings.Count(p.prompts[1], "\n- zZ"); n != 197 {
+		t.Errorf("%d more names, want 197", n)
+	}
 }
 
 // What the commit holds is not what the planner wrote.
@@ -412,11 +434,13 @@ func TestPlan_ListsUncommittedFiles(t *testing.T) {
 	t.Parallel()
 	root := planRepo(t, claudeOnly)
 	write(t, filepath.Join(root, "new\nfile"), "")
+	write(t, filepath.Join(root, ".draoi/other"), "")
 	_, _, out, err := planWith(t, root, "", false, asks(), drafts())
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantAll(t, out, "planner does not see", "  .draoi/config.json\n", `  "new\nfile"`+"\n")
+	wantAll(t, out, "planner does not see", "  .draoi/other\n", `  "new\nfile"`+"\n")
+	lacks(t, out, "config.json") // the planner's config is the one in the checkout
 }
 
 func TestPlan_Refused(t *testing.T) {
@@ -729,6 +753,7 @@ func TestPlan_NeverFixed(t *testing.T) {
 	if n := strings.Count(out, "This draft does not count"); n != 3 {
 		t.Errorf("%d bad drafts are told of", n)
 	}
+	wantAll(t, out, "Total cost: at least $1.0000\n") // one try did not say
 	wantAll(t, read(t, filepath.Join(kept(t, err), draftGoal)), "three")
 	if got := read(t, filepath.Join(kept(t, err), draftTest)); got != proof {
 		t.Errorf("kept test: %q", got)
@@ -950,7 +975,8 @@ func TestPlan_Risky(t *testing.T) {
 	missesFile := draftDir + "/tasks/login/misses.json"
 	t.Run("nothing missed", func(t *testing.T) {
 		t.Parallel()
-		p, _, _, err := planWith(t, planRepo(t, riskyConfig), "", false, asks(), drafts(), says())
+		p, _, out, err := planWith(t, planRepo(t, riskyConfig), "", false, asks(), drafts(), says())
+		wantAll(t, out, "Total cost: $0.7500\n")
 		if err != nil || len(p.prompts) != 3 || p.dirs[2] == p.dirs[1] {
 			t.Fatalf("%v, folders %q", err, p.dirs)
 		}
@@ -1048,7 +1074,7 @@ func TestPlan_Risky(t *testing.T) {
 	})
 }
 
-// Ctrl-C while the draft's check runs leaves nothing behind.
+// Ctrl-C while the draft's check runs leaves nothing behind but the draft, outside the repo.
 func TestPlan_LeavesNoTrace(t *testing.T) {
 	temp := t.TempDir()
 	t.Setenv("TMPDIR", temp)
@@ -1058,9 +1084,9 @@ func TestPlan_LeavesNoTrace(t *testing.T) {
 	root := planRepo(t, claudeOnly)
 	before, was := snapshot(t, root), history(t, root)
 	p := &planAgent{steps: []step{asks(), drafts(edit(t, draftTest, proof, "sleep 60\n"))}}
-	err := Plan(ctx, root, PlanRequest{Issue: "x"}, contract.Personal{}, use(p), &console{Reader: strings.NewReader("y\n")}, &onText{text: "runs the check", fn: func() {
-		time.AfterFunc(300*time.Millisecond, cancel)
-	}})
+	out := &onText{text: "runs the check", fn: func() { time.AfterFunc(300*time.Millisecond, cancel) }}
+	err := Plan(ctx, root, PlanRequest{Issue: "x"}, contract.Personal{}, use(p), &console{Reader: strings.NewReader("y\n")}, out)
+	wantAll(t, out.String(), "Total cost: $0.5000\n")
 	if !errors.Is(err, context.Canceled) {
 		t.Error(err)
 	}
@@ -1072,8 +1098,9 @@ func TestPlan_LeavesNoTrace(t *testing.T) {
 	if left, err := filepath.Glob(filepath.Join(temp, "draoi-*")); err != nil || len(left) != 0 {
 		t.Errorf("left %v, %v", left, err)
 	}
-	if _, err := os.Stat(filepath.Join(temp, "state/draoi/drafts")); err == nil {
-		t.Error("a draft is kept")
+	dir := kept(t, err)
+	if filepath.Dir(dir) != filepath.Join(temp, "state/draoi/drafts") || read(t, filepath.Join(dir, draftTest)) != "sleep 60\n" || read(t, filepath.Join(dir, draftGoal)) != aDraftGoal {
+		t.Errorf("kept in %s", dir)
 	}
 }
 
@@ -1200,8 +1227,14 @@ func TestPlan_FolderInAnotherCase(t *testing.T) {
 		if err := os.Rename(filepath.Join(r.Dir, "Tests"), filepath.Join(r.Dir, "tests")); err != nil {
 			t.Error(err)
 		}
-		return drafts()(ctx, r)
+		return drafts(func(dir string) {
+			write(t, filepath.Join(dir, "tests/second.sh"), "")
+			edit(t, draftTask, "proof:\n", "proof:\n  - tests/second.sh\n")(dir)
+		})(ctx, r)
 	})
+	if n := strings.Count(fmt.Sprint(err), "another letter case"); n != 1 {
+		t.Errorf("said %d times", n)
+	}
 	wantError(t, err, "tests is there under a name in another letter case")
 	if !errors.Is(err, ErrNotPlanned) {
 		t.Error(err)
