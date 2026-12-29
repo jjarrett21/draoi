@@ -29,9 +29,13 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 	ctx, seal := newGuard(ctx, store.Open(repo.Root, goalID), goalID)
 	defer warnSettings(repo, out)()
 	defer seal.cancel()
+	restore := remember(repo, seal.s, g)
 	defer func() {
 		if err = seal.leave(err); err != nil {
 			passed = false
+		}
+		if seal.err != nil {
+			err = errors.Join(err, restore())
 		}
 	}()
 	files, err := readContract(repo.Root, g)
@@ -84,6 +88,29 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 		fmt.Fprintf(out, "%s check: %s\n%s", c.kind, describe(ev, hash), block([]byte(output)))
 	}
 	return passed, nil
+}
+
+// remember returns a function that puts the saved state back as it is now, with
+// where the goal branch is if it does not say.
+func remember(repo gitx.Repo, s *store.Store, g contract.Goal) func() error {
+	task := g.Tasks[0].ID
+	st, err := s.LoadTask(task)
+	if err == nil && st.Tip == "" {
+		if st.Tip, err = repo.Resolve("refs/heads/draoi/" + g.ID); errors.Is(err, gitx.ErrNoRef) {
+			err = nil
+		}
+	}
+	return func() error {
+		if err != nil {
+			return fmt.Errorf("where branch draoi/%s was is not saved: %w", g.ID, err)
+		}
+		unlock, err := s.Lock()
+		if err != nil {
+			return fmt.Errorf("where branch draoi/%s was is not saved: %w", g.ID, err)
+		}
+		defer unlock()
+		return s.SaveTask(task, st)
+	}
 }
 
 // holdsContract requires commit to hold the contract that the checkout does.

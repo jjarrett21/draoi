@@ -57,9 +57,12 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	defer warnSettings(r, out)()
 	defer seal.cancel()
 	saving := false
+	restore := func() error { return nil }
 	defer func() {
 		if !saving {
-			err = seal.leave(err)
+			if err = seal.leave(err); err != nil {
+				err = errors.Join(err, restore())
+			}
 		}
 	}()
 
@@ -111,8 +114,12 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 
 	var shown bytes.Buffer
 	show(&shown, g, cfg, files, removed, dirty, base, from, modes)
+	moved := headNote(r, g, cfg, noted(state))
+	if moved != "" {
+		fmt.Fprintf(&shown, "\nwarning: %s", moved)
+	}
 	if old != "" {
-		if err := showBranch(&shown, r, g, cfg, files, removed, old); err != nil {
+		if err := showBranch(&shown, r, g, cfg, files, removed, old, state.Tip, moved != ""); err != nil {
 			return err
 		}
 	}
@@ -125,6 +132,24 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	}
 	if changed := differing(files, now); len(changed) > 0 {
 		return needsApproval{fmt.Errorf("%s changed while the question was open: run approve again", names(changed))}
+	}
+	at, err := seeHead(r)
+	if err != nil {
+		return err
+	}
+	// What runs from here on can be an agent's code, which can write to the saved
+	// state and move HEAD.
+	restore = func() error {
+		if now, _ := r.Resolve(ref); (seal.err != nil || now != old) && (old == "" || state.Tip == "") {
+			state.Tip = base
+		}
+		if noted(state) == (headAt{}) && headNote(r, g, cfg, at) != "" {
+			note(&state, at)
+		}
+		if now, err := s.LoadTask(task.ID); err == nil && now == state {
+			return nil
+		}
+		return s.SaveTask(task.ID, state)
 	}
 	// Before anything runs: an orphan of a killed run could disturb it.
 	if err := stopLeftover(&state, out); err != nil {
@@ -208,7 +233,9 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 		err = errors.Join(s.SaveTask(task.ID, state), s.SaveEvidence(task.ID, state.Attempt, ev))
 	} else {
 		// A process that could not be stopped stays recorded.
-		err = s.SaveTask(task.ID, store.TaskState{Status: store.Pending, Attempt: state.Attempt, LeftPID: state.LeftPID, LeftPIDStart: state.LeftPIDStart})
+		state = store.TaskState{Status: store.Pending, Attempt: state.Attempt, LeftPID: state.LeftPID, LeftPIDStart: state.LeftPIDStart,
+			Tip: state.Tip, Head: state.Head, HeadBranch: state.HeadBranch}
+		err = s.SaveTask(task.ID, state)
 		if err == nil {
 			err = replace(s.BaselineLog(task.ID), string(output))
 		}
@@ -218,6 +245,16 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	}
 	saving = true
 	if err := s.SaveApproval(store.Approval{Hash: hash, BaseCommit: commit, At: time.Now()}); err != nil {
+		return err
+	}
+	// Only now: until an approval is saved, the next one must show them again.
+	state.Tip = commit
+	note(&state, headAt{})
+	if moved := headNote(r, g, cfg, at); moved != "" {
+		note(&state, at)
+		fmt.Fprintf(out, "\nwarning: %s", moved)
+	}
+	if err := s.SaveTask(task.ID, state); err != nil {
 		return err
 	}
 	if kept {
@@ -546,78 +583,6 @@ func show(out io.Writer, g contract.Goal, cfg contract.Config, files []file, rem
 			fmt.Fprintf(out, "  %s\n", name(p))
 		}
 	}
-}
-
-// showBranch says what the goal branch, which is at old, holds besides the files
-// shown. An agent can have moved it, and no gate looks below the approved commit.
-func showBranch(out io.Writer, r gitx.Repo, g contract.Goal, cfg contract.Config, files []file, removed []string, old string) error {
-	head, err := r.Head()
-	if err != nil {
-		return err
-	}
-	left, err := r.MergeBase(head, old)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(out, "\nBranch draoi/%s already exists, and approving builds on what it holds.\n", g.ID)
-	switch left {
-	case "":
-		left = head
-		fmt.Fprintln(out, "It shares no history with your HEAD, so it is compared with HEAD.")
-	case head:
-	default:
-		fmt.Fprintf(out, "It left your HEAD at commit %s. HEAD has moved on since.\n", left)
-	}
-
-	changed, err := r.ChangedFiles(left, old)
-	if err != nil {
-		return err
-	}
-	before, err := r.Files(left)
-	if err != nil {
-		return err
-	}
-	after, err := r.Files(old)
-	if err != nil {
-		return err
-	}
-	slices.Sort(before)
-	slices.Sort(after)
-	var outside, owned []string
-	for _, p := range changed {
-		if slices.Contains(removed, p) || slices.ContainsFunc(files, func(f file) bool { return f.path == p }) {
-			continue
-		}
-		what := "changed"
-		if _, was := slices.BinarySearch(before, p); !was {
-			what = "added"
-		} else if _, is := slices.BinarySearch(after, p); !is {
-			what = "removed"
-		}
-		line := "  " + what + ": " + name(p) + "\n"
-		if gate.Scope([]string{p}, g, g.Tasks[0], cfg) != nil {
-			outside = append(outside, line)
-		} else {
-			owned = append(owned, line)
-		}
-	}
-	if len(outside) > 0 {
-		fmt.Fprintf(out, "\nWARNING: it also changes files that the task does not own. No scope check has covered them:\n%s", strings.Join(outside, ""))
-	}
-	if len(owned) > 0 {
-		fmt.Fprintf(out, "\nFiles it changes that the task owns:\n%s", strings.Join(owned, ""))
-	}
-	if len(outside)+len(owned) == 0 {
-		fmt.Fprintf(out, "Compared with commit %s, it changes no files besides the ones shown above.\n", left)
-		return nil
-	}
-	// Without what an agent can set up to have git show something else.
-	fmt.Fprintf(out, "\nTo read the changes:\n  git --no-replace-objects diff --no-ext-diff --no-textconv %s %s\n", left, old)
-	fmt.Fprintf(out, "To start over from your HEAD, answer no, drop the branch and approve again:\n  git branch -D draoi/%s\n", g.ID)
-	if len(outside) > 0 { // again, since a long list can have pushed the first one off the screen
-		fmt.Fprintf(out, "\nWARNING: files outside what the task owns: %d. They are listed above. Read them before you say yes.\n", len(outside))
-	}
-	return nil
 }
 
 // ask writes shown and the question, and returns nil only for y or yes. It does

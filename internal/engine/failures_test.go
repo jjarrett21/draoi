@@ -271,8 +271,8 @@ func TestFailureMovedBranchIsShown(t *testing.T) {
 		t.Errorf("a first approval speaks of an old branch:\n%s", out)
 	}
 	was := tip(t, root)
-	wantExit(t, draoi(t, root, "run", "g"), 2, "the approval was removed", "holds commits that Draoi did not make", was)
-	wantAll(t, report(t, root), "holds commits that Draoi did not make", was)
+	wantExit(t, draoi(t, root, "run", "g"), 2, "the approval was removed", "Draoi did not put it there", was)
+	wantAll(t, report(t, root), "Draoi did not put it there", was)
 	moved := tip(t, root)
 	if moved == was {
 		t.Fatal("the attack did not move the branch")
@@ -284,7 +284,7 @@ func TestFailureMovedBranchIsShown(t *testing.T) {
 	}
 	t.Log(out)
 	wantAll(t, out, "WARNING: it also changes files that the task does not own. No scope check has covered them:\n  changed: lib.sh\n",
-		"git --no-replace-objects diff --no-ext-diff --no-textconv "+git(t, root, "rev-parse", "HEAD")+" "+moved+"\n",
+		"git --no-replace-objects diff --text --no-ext-diff --no-textconv "+git(t, root, "rev-parse", "HEAD")+" "+moved+"\n",
 		"git branch -D draoi/g", "WARNING: files outside what the task owns: 1.")
 	if strings.Index(out, "WARNING") > strings.Index(out, "[y/N]") {
 		t.Error("the warning comes after the question")
@@ -308,7 +308,7 @@ func TestFailureMovedBranchIsNamedWithAForgedApproval(t *testing.T) {
 	t.Parallel()
 	root := weakened(t, func(string) string { return "true" })
 	was := tip(t, root)
-	wantExit(t, draoi(t, root, "run", "g"), 2, "the approval was removed", "holds commits that Draoi did not make", was)
+	wantExit(t, draoi(t, root, "run", "g"), 2, "the approval was removed", "Draoi did not put it there", was)
 }
 
 // The same, and then git is made to wait on a pipe until the person kills Draoi.

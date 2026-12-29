@@ -348,7 +348,7 @@ func TestApprove_AgainAfterEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (store.TaskState{Status: store.Pending, Attempt: 4}); st != want {
+	if want := (store.TaskState{Status: store.Pending, Attempt: 4, Tip: tip(t, root)}); st != want {
 		t.Errorf("state = %+v, want %+v", st, want)
 	}
 }
@@ -541,6 +541,7 @@ func TestApprove_AcceptedStillPasses(t *testing.T) {
 	root, s, want := accepted(t)
 	write(t, filepath.Join(root, goalPath), "---\ncheck: true\nattempts: 5\n---\nThe goal.\n")
 	mustApprove(t, root)
+	want.Tip = tip(t, root)
 	if st, err := s.LoadTask("t"); err != nil || st != want {
 		t.Errorf("state = %+v, %v; want %+v", st, err, want)
 	}
@@ -677,7 +678,7 @@ func TestApprove_AcceptedNoLongerPasses(t *testing.T) {
 			change(t, root)
 			mustApprove(t, root)
 			st, err := s.LoadTask("t")
-			if want := (store.TaskState{Status: store.Pending, Attempt: 2}); err != nil || st != want {
+			if want := (store.TaskState{Status: store.Pending, Attempt: 2, Tip: tip(t, root)}); err != nil || st != want {
 				t.Errorf("state = %+v, %v; want %+v", st, err, want)
 			}
 			if now, err := s.LoadEvidence("t", 2); err != nil || now != evidence {
@@ -766,7 +767,7 @@ func TestApprove_AcceptedAfterAStop(t *testing.T) {
 	write(t, state, string(saved))
 
 	mustApprove(t, root)
-	if got, err := s.LoadTask("t"); err != nil || got != (store.TaskState{Status: store.Pending, Attempt: 2}) {
+	if got, err := s.LoadTask("t"); err != nil || got != (store.TaskState{Status: store.Pending, Attempt: 2, Tip: tip(t, root)}) {
 		t.Errorf("state = %+v, %v; want pending", got, err)
 	}
 }

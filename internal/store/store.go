@@ -51,6 +51,12 @@ type TaskState struct {
 	// An agent that started since approval ended, or was left, without reporting a
 	// cost.
 	Uncosted bool `json:"uncosted"`
+	// Where Draoi last left the goal branch.
+	Tip string `json:"tip"`
+	// The person's HEAD when a run started that did not end with it still there,
+	// until an approval; both "" if none did. The branch is "" if detached.
+	Head       string `json:"head"`
+	HeadBranch string `json:"head_branch"`
 	// A process of an earlier run that could not be stopped.
 	LeftPID      int    `json:"left_pid"`
 	LeftPIDStart string `json:"left_pid_start"`

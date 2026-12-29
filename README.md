@@ -61,7 +61,11 @@ Draoi never merges or pushes. Your checkout is left as it was, apart from Draoi'
 
 If the files you approved change, `run` stops until you approve again. Once setup, an agent or a check has run, Draoi looks again before the run ends. If something else has moved the goal branch or changed the saved approval, it removes the approval and exits with code 2. It also compares the saved approval as soon as each of those processes ends. Read the files before you approve again.
 
-If `draoi/<goal>` exists, approving again builds on it, whoever put commits there. Before the question, `approve` lists every file outside the contract that the branch adds, changes or removes since it left your `HEAD`. Files that the task does not own come first, with a warning, because no scope check has covered them. It also gives the `git diff` command to read them. To start over from your `HEAD`, run `git branch -D draoi/<goal>`, which drops that branch, and approve again. The list trusts your own branch: if something moved that too, look for files that `approve` lists as uncommitted and that you did not touch.
+If `draoi/<goal>` exists, approving again builds on it, whoever put commits there. Before the question, `approve` lists the files outside the contract that differ from where the branch left your `HEAD`, and from where Draoi last left the branch. Files that the task does not own come first, with a warning, because no scope check has covered them. It also gives the `git diff` commands to read them.
+
+A run, and the check at approval, also note where your `HEAD` is. If it is somewhere else at the end, Draoi says so, with both commits and the changed files. The report says it too, and so does `approve`, until an approval succeeds. If you committed meanwhile, that is all it means.
+
+To start over from your `HEAD`, run `git branch -D draoi/<goal>`, which drops that branch, and approve again. That builds on whatever `HEAD` holds. So if `approve` says that it moved and that was not you, put it right first.
 
 If a run is killed, the next `run` stops what was left running and carries on. If it finds that the goal branch is not where the killed run could have left it, it removes the approval too.
 
@@ -220,6 +224,7 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 - Draoi detects changes to the repo's settings that can alter what git checks out or commits, to the goal branch and saved approval during a run, and to the proof files. It does not detect every write elsewhere.
 - It does not check remotes, credentials, aliases, or hooks in `.git/hooks`. A hook that an agent leaves there runs the next time you use git yourself.
 - An agent that kills Draoi during its attempt can still forge the local approval, because it runs as you. After any run that did not end by itself or with one Ctrl-C, including `kill -9`, read the approved files on `draoi/<goal>` before running again.
+- Where Draoi last left the goal branch, and where your `HEAD` was, are saved in `state.json` under `.draoi/`. A run puts its own record back once its processes have ended. A process that outlives the run, an agent that kills Draoi, or an agent working on another goal can still change it, and then `approve` may miss a moved branch. Code that a check runs in `verify` can too, unless `verify` notices that the approval changed. `verify` does not watch your `HEAD`.
 - An agent that changes your global git config, or puts a program such as `git` in a folder on your `PATH`, can still forge an approval. Draoi looks at neither.
 - An agent can also forge the approval of another goal in the same repo. Draoi warns when another goal's approval or branch changed during a run, but cannot tell whether that was you.
 - Removing the approval can fail, for example if the file was made immutable or given an access control list. Draoi says so. Do not run again until you have deleted it.

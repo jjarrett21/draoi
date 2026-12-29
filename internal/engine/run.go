@@ -70,13 +70,15 @@ type run struct {
 	start    time.Time
 	before   float64 // seconds spent before this run
 
-	moved   bool   // the goal branch holds passing work: the task is not pending again
-	proven  bool   // an attempt's commit passed every gate: the task is not pending again
-	held    bool   // the goal branch holds work that passed the task check
-	judging bool   // a resume is judging an attempt that approving would drop
-	dir     string // the current attempt's worktree
-	limit   string // the GOAL.md limit that ended the run
-	note    string // what an earlier run left that the report should mention
+	moved    bool   // the goal branch holds passing work: the task is not pending again
+	proven   bool   // an attempt's commit passed every gate: the task is not pending again
+	held     bool   // the goal branch holds work that passed the task check
+	judging  bool   // a resume is judging an attempt that approving would drop
+	dir      string // the current attempt's worktree
+	limit    string // the GOAL.md limit that ended the run
+	recorded bool   // where HEAD was is in st
+	headNote string // that HEAD moved, or ""
+	note     string // what an earlier run left that the report should mention
 
 	checks []checked
 	tries  []tried
@@ -164,6 +166,17 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 		}
 		r.warnOthers(ctx) // after the approval is safe: looking at other goals can be slow
 	}
+	if r.recorded {
+		if r.headNote = headNote(r.repo, r.g, r.cfg, noted(r.st)); r.headNote == "" {
+			note(&r.st, headAt{})
+		} else {
+			fmt.Fprintf(r.out, "warning: %s", r.headNote)
+		}
+		// From memory, after every process: an agent can write to the saved state.
+		if serr := r.save(); serr != nil {
+			outcome, err = "", errors.Join(err, serr)
+		}
+	}
 	return outcome, err
 }
 
@@ -240,8 +253,20 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		r.why = r.st.Reason
 		return Blocked, nil
 	}
-	// Saved before any process starts, so that a kill cannot lose it.
+	// Saved before any process starts, so that a kill cannot lose them. What an
+	// earlier run left stands until an approval.
 	r.st.Settings = r.settings
+	if r.st.Tip == "" {
+		r.st.Tip = r.approval.BaseCommit
+	}
+	if noted(r.st) == (headAt{}) {
+		at, err := seeHead(r.repo)
+		if err != nil {
+			return "", err
+		}
+		note(&r.st, at)
+	}
+	r.recorded = true
 	if err := r.save(); err != nil {
 		return "", err
 	}
@@ -282,7 +307,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	}
 
 	if r.tip != r.approval.BaseCommit {
-		why := needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s, so it %s: %s", r.g.ID, r.approval.BaseCommit, strange, again)}
+		why := needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s: Draoi did not put it there: %s", r.g.ID, r.approval.BaseCommit, again)}
 		if unfinished { // stopped in its baseline check, or left a process
 			return "", r.void(why)
 		}
@@ -826,13 +851,11 @@ func (r *run) unchanged() error {
 
 var errMoved = errors.New("moved during the run")
 
-const strange = "holds commits that Draoi did not make"
-
 // stayed fails if something else moved the goal branch.
 func (r *run) stayed() error {
 	at, err := r.repo.Resolve(r.ref)
 	if err == nil && at != r.tip {
-		err = fmt.Errorf("it is now at %s, so it %s", at, strange)
+		err = fmt.Errorf("it is now at %s: Draoi did not put it there", at)
 	}
 	if err != nil {
 		return needsApproval{fmt.Errorf("branch draoi/%s %w: it was at %s: %w: look at it, then run \"draoi approve %s\"", r.g.ID, errMoved, r.tip, err, r.g.ID)}

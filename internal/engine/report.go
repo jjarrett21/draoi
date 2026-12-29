@@ -74,6 +74,10 @@ func (r *run) report(outcome Outcome, failed error) error {
 		}
 	}
 
+	if r.headNote != "" {
+		fmt.Fprintf(&b, "\n## Your HEAD\n%s", r.headNote)
+	}
+
 	b.WriteString("\n## Checks\n")
 	for _, c := range r.checks {
 		result := "failed"

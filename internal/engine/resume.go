@@ -117,7 +117,7 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 	}
 	moved := commit != "" && commit != base && r.tip == commit
 	if !moved && r.tip != base {
-		return "", r.void(needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s, so it %s", r.g.ID, base, strange)})
+		return "", r.void(needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s: Draoi did not put it there", r.g.ID, base)})
 	}
 	ev, evErr := r.s.LoadEvidence(r.task.ID, n)
 	proved := evErr == nil && ev.Kind == "task" && ev.Proves(commit, r.approval.Hash)
@@ -222,7 +222,7 @@ func (r *run) accept(ctx context.Context, commit string) (Outcome, error) {
 	}
 	r.moved, r.held, r.tip = true, true, commit
 	r.tries[len(r.tries)-1].result = "passed"
-	r.st.Status, r.st.Reason = store.Accepted, ""
+	r.st.Status, r.st.Reason, r.st.Tip = store.Accepted, "", commit
 	if err := r.save(); err != nil {
 		return "", err
 	}

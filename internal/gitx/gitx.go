@@ -88,7 +88,7 @@ func limit(args []string) time.Duration {
 		}
 		i++
 	}
-	if i < len(args) && args[i] == "rev-parse" {
+	if i < len(args) && (args[i] == "rev-parse" || args[i] == "symbolic-ref") {
 		return ReadLimit
 	}
 	return WorkLimit
@@ -160,6 +160,16 @@ func (r Repo) Head() (string, error) {
 		return "", fmt.Errorf("%s has no commits", r.Root)
 	}
 	return h, err
+}
+
+// HeadBranch returns the ref that HEAD is on, or "" if it is detached.
+func (r Repo) HeadBranch() (string, error) {
+	out, err := r.git("symbolic-ref", "--quiet", "HEAD")
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return "", nil
+	}
+	return out, err
 }
 
 // Resolve returns the full hash of the commit ref names.
