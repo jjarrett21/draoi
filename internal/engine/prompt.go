@@ -134,6 +134,7 @@ Every value is a string. Use no other keys, and write nothing before or after th
 
 - "severity":
   - ` + "`blocking`" + ` is only for a concrete situation in which the change gives a wrong result (a crash is one), loses data, is unsafe, breaks a caller, or misses something the goal or task asks for. The work is sent back for it. A problem that you can follow in the code, from a concrete input or state to one of these, is confirmed and blocking, whether or not you could run anything.
+  - An extreme input that no real caller of this code would plausibly send, and that the goal and task do not mention, such as numbers at the very limit of their type, is a ` + "`note`" + `. It blocks only if it loses data or is unsafe, or if the input can come from someone who is not trusted. An ordinary edge case, such as an empty list, zero, a negative number or a missing file, is plausible.
   - ` + "`note`" + ` is for everything else: a smell, a matter of taste, a broken standard or a missing test that causes none of those, or a doubt that you can neither trace in the code nor show by running it. Behaviour that the goal and task did not ask for is a ` + "`note` of kind `standards`" + `, unless it causes something in the list for ` + "`blocking`" + `. It needs no quoted line.
 - "kind": one of ` + "`" + strings.Join(review.Kinds, "`, `") + "`" + `. Any other kind makes the whole file invalid.
 - "file": one file, as its path from the top of the repo, such as src/total.sh. For something missing, the file it belongs in.

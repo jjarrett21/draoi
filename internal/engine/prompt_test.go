@@ -121,7 +121,7 @@ func TestReviewPrompt(t *testing.T) {
 // whole file invalid.
 func TestReviewPrompt_SaysWhatCounts(t *testing.T) {
 	t.Parallel()
-	wantAll(t, aReviewPrompt(), "whether or not you could run anything", "run what helps, if you can",
+	wantAll(t, aReviewPrompt(), "whether or not you could run anything", "no real caller of this code would plausibly send", "It blocks only if it loses data or is unsafe", "run what helps, if you can",
 		"The finding blocks without one", "did not ask for is a `note` of kind `standards`", "makes the whole file invalid",
 		fmt.Sprintf("At most %d findings", review.MaxFindings),
 		fmt.Sprintf("at most %d KiB for a situation and %d KiB for a script", review.MaxSituation>>10, review.MaxScript>>10))

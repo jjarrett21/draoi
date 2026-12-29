@@ -76,7 +76,7 @@ With Claude Code, `init` also writes a rule to [`allowed_tools`](#claude-code) t
 
 `init` does not ask about money or models. Two settings are worth adding by hand: [`model`](#agents) in `.draoi/config.json`, because otherwise the agent picks one, and [`budget_usd`](#files) in each goal's `GOAL.md`, because otherwise there is no money limit.
 
-It runs neither command. It needs a terminal. If the repo has a `.draoi/config.json` already, it changes nothing. If neither agent is installed, it stops: to use [a command of your own](#a-command-of-your-own), write the config by hand.
+`init` runs neither the check nor the setup. It needs a terminal. If the repo has a `.draoi/config.json` already, it changes nothing. If neither agent is installed, it stops: to use [a command of your own](#a-command-of-your-own), write the config by hand.
 
 ## Doctor
 
@@ -182,7 +182,7 @@ If the files or agents you approved change, or something else moves the goal bra
 
 The review agent is a new process in its own new worktree. Draoi gives it the goal, the task, the whole change since approval and the check's output. It does not give it the builder's prompt, log or explanation. Whatever the reviewer changes is thrown away. Only its findings count.
 
-- A **blocking** finding is a concrete case where the change is wrong. It fails the attempt. A **note** goes into the report and blocks nothing.
+- A **blocking** finding is a concrete case where the change is wrong. It fails the attempt. An extreme input that nobody would plausibly send does not count, unless it loses data or is unsafe. A **note** goes into the report and blocks nothing.
 - A blocking finding can come with a small shell script that fails while the bug is there. Draoi runs it on the commit. If it fails there, it joins the checks: every later attempt has to pass it, until you waive the finding or a new approval starts the task again. If it passes, times out or cannot run, it is not used, but the finding still blocks.
 - A review can only block. Work that fails a check is never reviewed, and never accepted.
 - If the reviewer fails, times out or leaves no valid findings, Draoi tries once more. Then it stops with exit code 3 and keeps the work. The next `run` reviews the same commit and starts no builder.
@@ -309,7 +309,7 @@ Log in once with `claude`. Draoi was tried with Claude Code 2.1.358 on macOS.
 
 ### Codex
 
-Log in once with `codex login`. On 2026-12-29 two tiny goals ran from start to finish with the real agents: Claude Code 2.1.358 (haiku) built and codex-cli 0.177.4 reviewed, and the other way round. Both were accepted, with no findings. No live run has yet shown a real reviewer blocking work, or a takeover. Those are tested with scripted agents.
+Log in once with `codex login`. On 2026-12-29 two tiny goals ran from start to finish with the real agents: Claude Code 2.1.358 (haiku) built and codex-cli 0.177.4 reviewed, and the other way round. Both were accepted, with no findings. In a later run on the same day, with Claude Code alone, the reviewer blocked two attempts and the takeover's work was accepted.
 
 - It uses your normal login, and what it does counts as your usage.
 - What this section says about what is loaded and what the sandbox stops was seen in a trial with codex-cli 0.177.4 on macOS.
