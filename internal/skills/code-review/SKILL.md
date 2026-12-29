@@ -31,7 +31,7 @@ Go through the goal and task line by line. Look for:
 - (b) behaviour in the diff that wasn't asked for (scope creep);
 - (c) requirements that look implemented but where the implementation looks wrong.
 
-Quote the line of the goal or task for each finding. For (c), read the code around the diff and the callers of what changed, and try concrete inputs: empty, zero, negative, very large, repeated, malformed, failing halfway.
+Quote the line of the goal or task for each finding, except for (b), which has none. For (c), read the code around the diff and the callers of what changed, and try concrete inputs: empty, zero, negative, very large, repeated, malformed, failing halfway.
 
 #### Standards
 

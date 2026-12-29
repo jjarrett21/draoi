@@ -28,9 +28,9 @@ var Kinds = []string{"wrong-result", "crash", "data-loss", "security", "missing-
 
 const (
 	maxFile      = 256 << 10
-	maxFindings  = 50
-	maxSituation = 4 << 10
-	maxScript    = 16 << 10
+	MaxFindings  = 50
+	MaxSituation = 4 << 10
+	MaxScript    = 16 << 10
 )
 
 // Read returns the findings in the file under root, numbered for attempt after
@@ -95,8 +95,8 @@ func parse(b []byte) ([]map[string]string, error) {
 	}
 	var list []map[string]string
 	for dec.More() {
-		if len(list) == maxFindings {
-			return nil, fmt.Errorf("more than %d findings", maxFindings)
+		if len(list) == MaxFindings {
+			return nil, fmt.Errorf("more than %d findings", MaxFindings)
 		}
 		if !next(json.Delim('{')) {
 			return nil, wrong
@@ -154,10 +154,10 @@ func toFinding(m map[string]string) (store.Finding, error) {
 	// NUL is in no path, and separates a kind from a file elsewhere.
 	case !filepath.IsLocal(f.File), path.Clean(f.File) != f.File, f.File == ".", strings.ContainsRune(f.File, 0):
 		return f, fmt.Errorf(`"file" must be a clean path inside the repo, got %.80q`, f.File)
-	case len(f.Situation) > maxSituation:
-		return f, fmt.Errorf(`"situation" is longer than %d bytes`, maxSituation)
-	case len(f.Script) > maxScript:
-		return f, fmt.Errorf(`"script" is longer than %d bytes`, maxScript)
+	case len(f.Situation) > MaxSituation:
+		return f, fmt.Errorf(`"situation" is longer than %d bytes`, MaxSituation)
+	case len(f.Script) > MaxScript:
+		return f, fmt.Errorf(`"script" is longer than %d bytes`, MaxScript)
 	}
 	if strings.TrimSpace(f.Situation) == "" {
 		f.Severity = "note"

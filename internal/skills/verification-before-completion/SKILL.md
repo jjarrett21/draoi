@@ -4,7 +4,8 @@ Path: skills/verification-before-completion/SKILL.md
 Commit: 522986dabe61efd8bee711a6ffe30df679cf6195
 Licence: MIT, see LICENSE
 Adapted for Draoi: removed the frontmatter, what is about commits, pull requests
-and handing work to other agents, and the lists that repeat the gate. A claim
+and handing work to other agents, and the lists that repeat the gate. "In this
+message" became "since your last change", since an attempt has no messages. A claim
 that does not hold means more work, and a command that cannot run here is said
 to be so. Headings are two levels lower.
 -->

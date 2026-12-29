@@ -83,7 +83,7 @@ func TestRead_IDsGoOnFromUsed(t *testing.T) {
 }
 
 func TestRead_AtTheLimits(t *testing.T) {
-	full := make([]map[string]any, maxFindings)
+	full := make([]map[string]any, MaxFindings)
 	for i := range full {
 		full[i] = finding("", nil)
 	}
@@ -91,8 +91,8 @@ func TestRead_AtTheLimits(t *testing.T) {
 	for name, body := range map[string]string{
 		"findings":  body,
 		"file":      body + strings.Repeat(" ", maxFile-len(body)),
-		"situation": doc(finding("situation", strings.Repeat("a", maxSituation))),
-		"script":    doc(finding("script", strings.Repeat("a", maxScript))),
+		"situation": doc(finding("situation", strings.Repeat("a", MaxSituation))),
+		"script":    doc(finding("script", strings.Repeat("a", MaxScript))),
 	} {
 		if _, err := Read(written(t, body), 1, 0); err != nil {
 			t.Errorf("%s: %v", name, err)
@@ -101,12 +101,12 @@ func TestRead_AtTheLimits(t *testing.T) {
 }
 
 func TestRead_Refused(t *testing.T) {
-	many := make([]map[string]any, maxFindings+1)
+	many := make([]map[string]any, MaxFindings+1)
 	for i := range many {
 		many[i] = finding("", nil)
 	}
 	note := finding("severity", "note")
-	note["script"] = strings.Repeat("a", maxScript+1)
+	note["script"] = strings.Repeat("a", MaxScript+1)
 	bodies := map[string]string{
 		"empty":                  "",
 		"not json":               "no findings",
@@ -146,8 +146,8 @@ func TestRead_Refused(t *testing.T) {
 		"invalid UTF-8":          strings.Replace(doc(finding("", nil)), "2+2", "\xff", 1),
 		"too large":              `{"findings": []}` + strings.Repeat(" ", maxFile-len(`{"findings": []}`)+1),
 		"too many":               doc(many...),
-		"situation too long":     doc(finding("situation", strings.Repeat("a", maxSituation+1))),
-		"script too long":        doc(finding("script", strings.Repeat("a", maxScript+1))),
+		"situation too long":     doc(finding("situation", strings.Repeat("a", MaxSituation+1))),
+		"script too long":        doc(finding("script", strings.Repeat("a", MaxScript+1))),
 		"script on a note, long": doc(note),
 	}
 	roots := map[string]string{}
