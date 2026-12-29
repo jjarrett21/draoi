@@ -82,7 +82,7 @@ type run struct {
 	goalEv   store.Evidence // of the goal check that gates ran last
 	held     bool           // the goal branch holds work that passed the task check
 	judging  bool           // a resume is judging an attempt that approving would drop
-	dir      string         // the current attempt's worktree
+	dir      string         // the current attempt's worktree, which may be gone
 	limit    string         // the GOAL.md limit that ended the run
 	recorded bool           // where HEAD was is in rec
 	headNote string         // that HEAD moved, or ""
@@ -731,11 +731,11 @@ func (r *run) judge(ctx context.Context, kind, command, commit, path string) (ev
 	}
 	r.checks = append(r.checks, checked{kind + " check", ev, path})
 	if !ev.Proves(commit, r.approval.Hash) {
-		what := "the check "
-		if kind == "goal" {
-			what = "the goal check "
+		why := "the check " + describe(ev, r.approval.Hash)
+		if kind == "goal" { // the prompt has only the task check's command
+			why = "the goal check " + describe(ev, r.approval.Hash) + "; its command: " + name(command)
 		}
-		return ev, verdict{why: what + describe(ev, r.approval.Hash), log: log}, nil
+		return ev, verdict{why: why, log: log}, nil
 	}
 	return ev, v, nil
 }

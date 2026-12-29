@@ -228,7 +228,7 @@ func (r Repo) at(dir string) (abs, admin string, args, env []string, err error) 
 	if abs, err = filepath.Abs(dir); err != nil {
 		return
 	}
-	cache, err := r.cacheDir()
+	cache, err := r.CacheDir()
 	if err != nil || filepath.Dir(abs) != cache {
 		return
 	}

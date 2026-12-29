@@ -18,8 +18,8 @@ import (
 // Worktrees live in <cache>/<repo>/<name>, and their locks apart from them in
 // <cache>/<repo>.locks/<name>.lock.
 
-// cacheDir is where this repo's worktrees live. It may not exist yet.
-func (r Repo) cacheDir() (string, error) {
+// CacheDir is the folder where this repo's worktrees live. It may not exist yet.
+func (r Repo) CacheDir() (string, error) {
 	base, err := os.UserCacheDir()
 	if err != nil {
 		return "", err
@@ -73,7 +73,7 @@ func (r Repo) AddWorktree(commit string) (dir string, remove func() error, err e
 	if err != nil {
 		return "", nil, err
 	}
-	cache, err := r.cacheDir()
+	cache, err := r.CacheDir()
 	if err != nil {
 		return "", nil, err
 	}
@@ -225,7 +225,7 @@ func (r Repo) PruneWorktrees() error {
 	if err != nil {
 		return err
 	}
-	cache, err := r.cacheDir()
+	cache, err := r.CacheDir()
 	if err != nil {
 		return err
 	}

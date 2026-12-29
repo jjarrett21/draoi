@@ -121,12 +121,19 @@ func TestResume_ForgedEvidence(t *testing.T) {
 			root := approved(t, goal{}, good)
 			base := tip(t, root)
 			commit := forged(t, root, script, store.Verifying, false)
-			mustRun(t, root, Accepted, 1) // the attempt was only interrupted
+			mustRun(t, root, Accepted, 1) // the forged attempt is judged and fails
 			if tip(t, root) == commit || git(t, root, "rev-parse", "refs/draoi/g/t/2") != tip(t, root) {
 				t.Errorf("branch at %s, forged %s, base %s", tip(t, root), commit, base)
 			}
-			if st := state(t, root); st.Counted != 0 || st.Attempt != 2 || st.LastCounted != 0 {
+			want := 1
+			if name == "breaks scope" { // never a start point
+				want = 0
+			}
+			if st := state(t, root); st.Counted != 1 || st.Attempt != 2 || st.LastCounted != want {
 				t.Errorf("state = %+v", st)
+			}
+			if git(t, root, "ls-tree", "-r", "--name-only", tip(t, root), "outside") != "" {
+				t.Error("the change out of scope was accepted")
 			}
 		})
 		for _, saved := range []store.Status{store.Running, store.Accepted} {

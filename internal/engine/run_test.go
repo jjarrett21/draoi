@@ -1157,7 +1157,7 @@ func TestRun_GoalCheckKeepsTheTaskDone(t *testing.T) {
 	seen := filepath.Join(t.TempDir(), "state")
 	root, _ := newRepo(t)
 	state := filepath.Join(root, ".draoi/goals/g/tasks/t/state.json")
-	write(t, filepath.Join(root, goalPath), "---\ncheck: sleep 0.2; cp "+state+" "+seen+"\n---\nThe goal.\n")
+	write(t, filepath.Join(root, goalPath), "---\ncheck: until grep -q '\"pid\".*[1-9]' "+state+"; do sleep 0.05; done; cp "+state+" "+seen+"\n---\nThe goal.\n")
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(good)+`]}`)
 	mustApprove(t, root)
 	for _, c := range []struct {

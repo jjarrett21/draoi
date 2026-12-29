@@ -132,7 +132,7 @@ func TestTakeover_AlsoStuck(t *testing.T) {
 		why   string
 	}{
 		"nowhere":    {goal{front: "attempts: 5\n"}, bad, 2, "two attempts in a row got nowhere: the check failed with exit code 1"},
-		"goal check": {goal{goalCheck: "false"}, good, 2, "two attempts in a row got nowhere: the goal check failed with exit code 1"},
+		"goal check": {goal{goalCheck: "false"}, good, 2, "two attempts in a row got nowhere: the goal check failed with exit code 1; its command: false"},
 		"used up":    {goal{proof: changingProof}, changing, 3, "the attempts are used up: the check failed with exit code 1"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -185,12 +185,14 @@ func TestTakeover_SharesLimits(t *testing.T) {
 		}
 	})
 	t.Run("goal_minutes", func(t *testing.T) {
-		shortGoal(t, 10*time.Second)
-		root := crew(t, goal{}, []string{bad + "; sleep 2"}, []string{"sleep 60"})
+		// The takeover's attempt fits in the whole limit, but not in what is left.
+		shortGoal(t, 12*time.Second)
+		root := crew(t, goal{}, []string{bad + "; sleep 3"}, []string{"sleep 9; " + good})
 		mustRunCrew(t, root, OutOfBudget, 2, 1)
-		if st := state(t, root); !st.Takeover || st.ElapsedSec > 13.5 {
+		if st := state(t, root); !st.Takeover {
 			t.Errorf("state = %+v", st)
 		}
+		wantAll(t, report(t, root), "cut attempt 3 short")
 		mustRunCrew(t, root, OutOfBudget, 0, 0)
 	})
 }
@@ -284,7 +286,7 @@ func TestGoalCheck_FailureIsRepaired(t *testing.T) {
 		t.Errorf("the branch during each goal check, want twice %s:\n%s", base, got)
 	}
 	_, failure, _ := strings.Cut(read(t, attemptFile(root, 2, "prompt.md")), "\n## Last failure\n")
-	wantAll(t, failure, "the goal check failed with exit code 1", "  | goal says no")
+	wantAll(t, failure, "the goal check failed with exit code 1; its command: git rev-parse "+branch, "  | goal says no")
 	wantAll(t, read(t, attemptFile(root, 1, "goal.log")), "goal says no")
 	if st := state(t, root); st.Counted != 1 || st.Status != store.Accepted {
 		t.Errorf("state = %+v", st)
@@ -341,6 +343,61 @@ func TestGoalCheck_CutShortKeepsTheWork(t *testing.T) {
 	}
 }
 
+// Work that the next run judges and refuses is a failed attempt like any other, and
+// has the same hash as one that no run was stopped in.
+func TestGoalCheck_CutShortThenFails(t *testing.T) {
+	t.Parallel()
+	marker, flag := filepath.Join(t.TempDir(), "started"), filepath.Join(t.TempDir(), "flag")
+	root := approved(t, goal{front: "attempts: 5\n", goalCheck: "if rm " + flag + " 2>/dev/null; then touch " + marker + "; sleep 30; fi; echo goal says no in $PWD; false"},
+		good+" && echo $$ >> src/n")
+	base := tip(t, root)
+	write(t, flag, "")
+	killedAt(t, root, marker, draoi(t, root, "run", "g"))
+	mustRun(t, root, Blocked, 3) // attempts 1 and 2 got nowhere, and then 3 and 4
+	notTaken(t, root, base)
+	_, failure, _ := strings.Cut(read(t, attemptFile(root, 2, "prompt.md")), "\n## Last failure\n")
+	wantAll(t, failure, "the goal check failed with exit code 1", "  | goal says no in ")
+	git(t, root, "merge-base", "--is-ancestor", "refs/draoi/g/t/1", "refs/draoi/g/t/2")
+	wantAll(t, report(t, root), "- attempt 1: failed\n")
+}
+
+// Runs that are always stopped in the goal check still use up the attempts.
+func TestGoalCheck_CutShortEachTime(t *testing.T) {
+	t.Parallel()
+	marker, seen := filepath.Join(t.TempDir(), "started"), t.TempDir()
+	// It hangs the first time it sees some work, and then refuses it.
+	root := approved(t, goal{front: "attempts: 2\n", goalCheck: "if mkdir " + seen + "/$(cat src/n) 2>/dev/null; then touch " + marker + "; sleep 30; fi; echo no to $(cat src/n); false"},
+		good+" && echo $$ > src/n")
+	base := tip(t, root)
+	for i, want := range []store.TaskState{{Counted: 0}, {Counted: 1}, {Counted: 0, Takeover: true}, {Counted: 1, Takeover: true}} {
+		os.Remove(marker)
+		killedAt(t, root, marker, draoi(t, root, "run", "g"))
+		if st := state(t, root); st.Attempt != i+1 || st.Counted != want.Counted || st.Takeover != want.Takeover {
+			t.Fatalf("stopped %d times: state = %+v", i+1, st)
+		}
+	}
+	mustRun(t, root, Blocked, 0)
+	if st := state(t, root); st.Attempt != 4 || st.Counted != 2 || !strings.Contains(st.Reason, "the attempts are used up") {
+		t.Errorf("state = %+v", st)
+	}
+	notTaken(t, root, base)
+}
+
+// What attempt 1 passed says nothing of attempt 2.
+func TestGoalCheck_FailureThenABrokenAgent(t *testing.T) {
+	t.Parallel()
+	root := approved(t, goal{goalCheck: "test -e src/more"}, good, "exit 1")
+	outcome, calls, err := runGoal(t, root)
+	wantError(t, err, "could not run")
+	if st := state(t, root); outcome != "" || calls != 2 || st.Status != store.Pending || st.Counted != 1 || st.Attempt != 2 {
+		t.Errorf("outcome %q, %d calls, state %+v", outcome, calls, st)
+	}
+	wantNext(t, root, "fix the problem below", "draoi run g")
+	if r := report(t, root); strings.Contains(r, "passed its check") {
+		t.Errorf("report:\n%s", r)
+	}
+}
+
 // A stopped run's work passes the task check again but not the goal check.
 func TestGoalCheck_ResumeRunsIt(t *testing.T) {
 	t.Parallel()
@@ -368,7 +425,7 @@ func TestGoalCheck_ResumeRunsIt(t *testing.T) {
 			write(t, flag, "")
 			if !c.moved {
 				mustRun(t, root, Accepted, 1)
-				if st := state(t, root); tip(t, root) == first || st.Attempt != 2 || st.Counted != 0 {
+				if st := state(t, root); tip(t, root) == first || st.Attempt != 2 || st.Counted != 1 {
 					t.Errorf("branch at %s, state %+v", tip(t, root), st)
 				}
 				return

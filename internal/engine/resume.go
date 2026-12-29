@@ -110,8 +110,8 @@ func stopRecorded(repo gitx.Repo, goalID string, out io.Writer) error {
 
 // resume deals with a task whose run was killed during an attempt. Saved files
 // only suggest that the attempt may be finished: its commit goes through every
-// gate again. Neither an outcome nor an error means the attempt was only
-// interrupted, and another is due.
+// gate again, and if one refuses it, it is a failed attempt. Neither an outcome
+// nor an error means that another attempt is due.
 func (r *run) resume(ctx context.Context) (Outcome, error) {
 	n, base := r.st.Attempt, r.approval.BaseCommit
 	commit, err := r.repo.Resolve(r.attemptRef(n))
@@ -139,19 +139,29 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 		if err != nil {
 			return "", err
 		}
-		v.log.Close()
-		if v.why == "" {
+		defer v.log.Close()
+		r.judging = false
+		if !moved || v.why == "" { // accept and fail fill in how it went
 			r.tries = append(r.tries, tried{n: n, agent: r.worker()})
+		}
+		if v.why == "" {
 			return r.accept(commit)
 		}
-		if moved {
-			held := needsApproval{fmt.Errorf("branch draoi/%s is at the work of attempt %d, which does not pass: %s\nlook at it, move the branch back with \"git update-ref %s %s\", then run \"draoi approve %s\"",
-				r.g.ID, n, v.why, r.ref, base, r.g.ID)}
-			if ours {
-				return "", held // Draoi put it there: a later run may find that it passes
+		if !moved {
+			cache, err := r.repo.CacheDir()
+			if err != nil {
+				return "", err
 			}
-			return "", r.void(held)
+			// Its worktree is gone, but fail has to know paths of the check's there.
+			r.dir = filepath.Join(cache, "no-worktree")
+			return r.fail(v, tree, false)
 		}
+		held := needsApproval{fmt.Errorf("branch draoi/%s is at the work of attempt %d, which does not pass: %s\nlook at it, move the branch back with \"git update-ref %s %s\", then run \"draoi approve %s\"",
+			r.g.ID, n, v.why, r.ref, base, r.g.ID)}
+		if ours {
+			return "", held // Draoi put it there: a later run may find that it passes
+		}
+		return "", r.void(held)
 	}
 	fmt.Fprintf(r.out, "Attempt %d was interrupted\n", n)
 	r.tries = append(r.tries, tried{n: n, agent: r.worker(), result: "interrupted"})
