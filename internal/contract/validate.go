@@ -60,7 +60,19 @@ func validateConfig(c Config) []error {
 			errs = append(errs, fmt.Errorf(`"env" entry %d is not a variable name`, i+1))
 		}
 	}
+	for i, tool := range c.AllowedTools {
+		errs = append(errs, validateArgument(fmt.Sprintf(`"allowed_tools" entry %d`, i+1), tool)...)
+	}
 	return append(errs, validatePaths("protected", c.Protected)...)
+}
+
+// validateArgument rejects a value that the agent's command line would take for a
+// flag, which could skip its permissions.
+func validateArgument(what, value string) []error {
+	if value = strings.TrimSpace(value); value == "" || value[0] == '-' {
+		return []error{fmt.Errorf("%s must not be empty or start with -, got %q", what, value)}
+	}
+	return nil
 }
 
 func validateGoal(g Goal) []error {

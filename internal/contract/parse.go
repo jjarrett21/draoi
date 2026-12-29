@@ -37,7 +37,7 @@ type Goal struct {
 
 type Config struct {
 	Agent        string   `json:"agent"`
-	Model        string   `json:"model"`
+	Model        string   `json:"model,omitempty"`
 	Setup        string   `json:"setup"`
 	AllowedTools []string `json:"allowed_tools"`
 	Env          []string `json:"env"`
@@ -122,6 +122,9 @@ func loadConfig(root string) (Config, error) {
 	if err := json.Unmarshal(b, &c); err != nil {
 		errs = append(errs, err)
 	} else {
+		if _, ok := raw["model"]; ok {
+			errs = append(errs, validateArgument(`"model"`, c.Model)...)
+		}
 		errs = append(errs, validateConfig(c)...)
 	}
 	return c, inFile(configFile, errs)

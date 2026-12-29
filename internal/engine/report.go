@@ -110,7 +110,7 @@ func (r *run) report(outcome Outcome, failed error) error {
 
 	cost := "not reported by this agent"
 	if r.st.CostKnown {
-		cost = fmt.Sprintf("$%.2f", r.st.CostUSD)
+		cost = fmt.Sprintf("$%.4f", r.st.CostUSD)
 	}
 	if r.g.BudgetUSD > 0 && r.st.Unpriced {
 		cost += "\nBudget: budget_usd is set" + unenforced

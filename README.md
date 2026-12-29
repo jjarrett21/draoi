@@ -2,7 +2,7 @@
 
 Draoi runs a coding agent on a task you approved, again and again, until the task's check passes. The agent saying "done" counts for nothing. Draoi commits what the agent left, runs your check on a fresh checkout of that exact commit, and moves the goal branch only if it passes.
 
-This is early work. It handles one task per goal, and the only agent that works today is a scripted one, used by the demo and the tests. Running `claude` as the agent is not built yet.
+This is early work. It handles one task per goal. The agent is [Claude Code](#claude-code), or a scripted one that the demo and the tests use.
 
 ## Demo
 
@@ -53,6 +53,26 @@ If the files you approved change, `run` stops until you approve again. Once setu
 
 If a run is killed, the next `run` stops what was left running and carries on. If it finds that the goal branch is not where the killed run could have left it, it removes the approval too.
 
+## Claude Code
+
+Install Claude Code, log in once with `claude`, and use this as `.draoi/config.json`:
+
+```
+{
+  "agent": "claude",
+  "model": "haiku",
+  "allowed_tools": ["Bash(go test:*)"]
+}
+```
+
+Only `agent` is required. Without `model`, Claude Code picks one. Draoi was tried with Claude Code 2.1.358 on macOS.
+
+- It uses your normal login, and what it does counts as your usage. An API key in your environment is passed on only if you name it in `env`.
+- Your personal settings, hooks, plugins and MCP servers are not loaded. Your personal instructions are: Draoi's worktrees are in a cache folder under your home folder, so Claude Code finds `~/.claude/CLAUDE.md` and `~/.claude/rules/` on the way up. The target repo's own `.claude` settings and hooks and its `CLAUDE.md` are loaded too, and Claude Code does not ask first whether you trust the folder. The repo's MCP servers are not.
+- It runs with `--permission-mode acceptEdits`, so it can edit files without asking. Nobody is there to answer other questions, so what would need one is refused. Claude Code lets some shell commands through by itself, such as ones that only read. List any others it needs in `allowed_tools`, one permission rule per entry. The repo's own settings can allow more.
+- `git push` is refused, whatever `allowed_tools` says. That rule matches the command's text, so it is not a sandbox.
+- With `budget_usd`, each attempt is told what is left of it. Claude Code checks that during the attempt, and Draoi checks the total between attempts.
+
 ## Files
 
 ```
@@ -99,16 +119,17 @@ Make add.sh print the sum of its two arguments.
 | `attempt_minutes` | 30 | Time limit for one agent attempt. |
 | `check_minutes` | 10 | Time limit for setup, and for each check. |
 | `goal_minutes` | 180 | Time spent running since approval. It cuts an agent short, never a check. |
-| `budget_usd` | 0 (no limit) | Money limit, as reported by the agent. |
+| `budget_usd` | 0 (no limit) | Money limit in dollars, over all attempts since approval, as reported by the agent. |
 
 | `config.json` key | Meaning |
 |---|---|
-| `agent` | `fake` runs a script. `claude` is accepted here, but `run` stops because it is not built. |
+| `agent` | `claude` runs Claude Code. `fake` runs a script. |
 | `fake_script` | List of shell commands for `fake`: one per attempt, and the last one repeats. |
 | `setup` | Command run in a new worktree before each check and attempt. It must leave no changed or unignored files. |
 | `env` | Names of extra environment variables to pass in. Otherwise commands get only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG` and `TERM`. |
 | `protected` | Paths that owning a folder around them does not open up. A protected path may change only if an `owns` entry that covers it is itself inside a protected pattern. |
-| `model`, `allowed_tools` | Meant for `claude`. Shown at approval, not used yet. |
+| `model` | For `claude`: the model to use. |
+| `allowed_tools` | For `claude`: list of permission rules for what it may do without asking, such as `Bash(go test:*)`. |
 
 ## Commands
 
@@ -155,7 +176,6 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 
 ## Not built yet
 
-- Running `claude` as the agent.
 - More than one task in a goal, and tasks in parallel.
 - A review step. Every report says the review was not run.
 - `init`. You write the files by hand.
@@ -173,6 +193,7 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 - Draoi detects changes to the repo's settings that can alter what git checks out or commits, to the goal branch and saved approval during a run, and to the proof files. It does not detect every write elsewhere.
 - It does not check remotes, credentials, aliases, or hooks in `.git/hooks`. A hook that an agent leaves there runs the next time you use git yourself.
 - An agent that kills Draoi during its attempt can still forge the local approval, because it runs as you. After any run that did not end by itself or with one Ctrl-C, including `kill -9`, read the approved files on `draoi/<goal>` before running again.
+- An agent that changes your global git config, or puts a program such as `git` in a folder on your `PATH`, can still forge an approval. Draoi looks at neither.
 - An agent can also forge the approval of another goal in the same repo. Draoi warns when another goal's approval or branch changed during a run, but cannot tell whether that was you.
 - Removing the approval can fail, for example if the file was made immutable or given an access control list. Draoi says so. Do not run again until you have deleted it.
 
@@ -201,7 +222,7 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 
 **Cost and logs**
 
-- `budget_usd` works only if the agent reports its cost, and one attempt can go past it. The scripted agent reports none.
+- `budget_usd` works only if the agent reports its cost, and one attempt can go past it. The scripted agent reports none. Claude Code reports it at the end, so an attempt that is stopped before that, by a time limit or by you, adds nothing to the total. Claude Code keeps its own record of each session under `~/.claude`.
 - If Draoi is killed during an attempt, the time in that attempt is not counted.
 - Logs may contain secrets. They stay in `.draoi/`, where Draoi tells git to ignore them.
 
@@ -217,7 +238,7 @@ go vet ./...
 go test -race ./...
 ```
 
-The tests use real git in temporary folders, with no network and no model. There are no dependencies outside the Go standard library.
+The tests use real git in temporary folders, with no network and no model. One more test runs Claude Code on a tiny task, uses your login and costs money, so it is skipped unless you ask for it: `DRAOI_LIVE=1 go test -count=1 -run Live -v ./internal/agent/`. There are no dependencies outside the Go standard library.
 
 ## Credits
 

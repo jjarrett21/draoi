@@ -39,7 +39,7 @@ func Status(root, goalID string, out io.Writer) error {
 		time.Duration(st.ElapsedSec*float64(time.Second)).Round(time.Second), goalLimit(g))
 	cost := "not reported"
 	if st.CostKnown {
-		cost = fmt.Sprintf("$%.2f", st.CostUSD)
+		cost = fmt.Sprintf("$%.4f", st.CostUSD)
 	}
 	if g.BudgetUSD > 0 {
 		cost += fmt.Sprintf(" of $%.2f (budget_usd)", g.BudgetUSD)

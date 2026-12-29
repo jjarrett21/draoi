@@ -42,7 +42,7 @@ func New(cfg contract.Config) (Agent, error) {
 	case "fake":
 		return fake(cfg.FakeScript), nil
 	case "claude":
-		return nil, errors.New("the claude agent is not built yet")
+		return claude{cfg.Model, cfg.AllowedTools}, nil
 	}
 	return nil, fmt.Errorf("unknown agent %q", cfg.Agent)
 }

@@ -288,8 +288,8 @@ func TestLimit_Money(t *testing.T) {
 	if err != nil || outcome != OutOfBudget || a.calls != 1 {
 		t.Fatalf("outcome %q, %d calls, %v", outcome, a.calls, err)
 	}
-	wantAll(t, report(t, root), "raise budget_usd in GOAL.md", "Cost: $1.50")
-	wantAll(t, status(t, root), "$1.50 of $1.00")
+	wantAll(t, report(t, root), "raise budget_usd in GOAL.md", "Cost: $1.5000")
+	wantAll(t, status(t, root), "$1.5000 of $1.00")
 }
 
 func TestLimit_UnknownCost(t *testing.T) {

@@ -12,10 +12,6 @@ import (
 )
 
 func TestNew(t *testing.T) {
-	_, err := New(contract.Config{Agent: "claude"})
-	if err == nil || err.Error() != "the claude agent is not built yet" {
-		t.Errorf("claude: %v", err)
-	}
 	if _, err := New(contract.Config{Agent: "other"}); err == nil {
 		t.Error("an unknown agent was built")
 	}
