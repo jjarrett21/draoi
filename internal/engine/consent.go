@@ -24,7 +24,7 @@ import (
 // may run, and no git call may check out files, which can run a filter. in is nil if no
 // person can answer.
 func consent(ctx context.Context, repo gitx.Repo, cfg contract.Config, agents []contract.Agent, in *bufio.Reader, out io.Writer) error {
-	shown, hash, err := consentTo(cfg, agents)
+	shown, hash, err := consentTo(repo.Root, cfg, agents)
 	if err != nil {
 		return err
 	}
@@ -45,9 +45,9 @@ func consent(ctx context.Context, repo gitx.Repo, cfg contract.Config, agents []
 	return store.Consent(common, hash)
 }
 
-// consentTo is what a consent covers: as the person sees it, and its hash. All that is
-// hashed is shown. The order of agents does not count, nor that roles share one.
-func consentTo(cfg contract.Config, agents []contract.Agent) (shown []byte, hash string, err error) {
+// consentTo is what a consent covers in the repo at root: as the person sees it, and its
+// hash. All that is hashed is shown, and also what else of the repo reaches the agents. The order of agents does not count, nor that roles share one.
+func consentTo(root string, cfg contract.Config, agents []contract.Agent) (shown []byte, hash string, err error) {
 	agents = slices.Clone(agents)
 	slices.SortStableFunc(agents, func(a, b contract.Agent) int { return cmp.Compare(a.Name, b.Name) })
 	agents = slices.CompactFunc(agents, func(a, b contract.Agent) bool { return reflect.DeepEqual(a, b) })
@@ -70,6 +70,12 @@ func consentTo(cfg contract.Config, agents []contract.Agent) (shown []byte, hash
 	}
 	for _, a := range agents {
 		showAgent(&s, "agent", a)
+	}
+	if slices.ContainsFunc(agents, func(a contract.Agent) bool { return a.Use == "claude" }) {
+		fmt.Fprintln(&s, "  Claude Code also loads this repo's own .claude settings, hooks and CLAUDE.md")
+	}
+	if has(root, ".draoi/DOGMA.md") {
+		fmt.Fprintln(&s, "  the text of .draoi/DOGMA.md goes into every prompt")
 	}
 	if len(cfg.Env) > 0 {
 		fmt.Fprintf(&s, "  extra environment variables passed in: %s\n", names(cfg.Env))

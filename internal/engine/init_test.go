@@ -131,12 +131,13 @@ func TestInit(t *testing.T) {
 		file, agents, typed, config string
 		says                        string
 	}{
-		"enter for all":     {"go.mod", "claude codex", "\n\n\n", "{\n  \"agent\": \"claude\",\n  \"check\": \"go test ./...\"\n}\n", ""},
+		"enter for all":     {"go.mod", "claude codex", "\n\n\n", "{\n  \"agent\": \"claude\",\n  \"allowed_tools\": [\n    \"Bash(go test:*)\"\n  ],\n  \"check\": \"go test ./...\"\n}\n", ""},
 		"own commands":      {"go.mod", "claude codex", " a && b > c \nmake deps\ncodex\n", "{\n  \"agent\": \"codex\",\n  \"setup\": \"make deps\",\n  \"check\": \"a && b > c\"\n}\n", ""},
-		"no guess":          {"README", "claude", "\n \nmake\n\n", "{\n  \"agent\": \"claude\",\n  \"check\": \"make\"\n}\n", "claude is the only"},
+		"no guess":          {"README", "claude", "\n \nmake\n\n", "{\n  \"agent\": \"claude\",\n  \"allowed_tools\": [\n    \"Bash(make)\"\n  ],\n  \"check\": \"make\"\n}\n", "claude is the only"},
 		"one agent":         {"go.mod", "codex", "\n\n", "{\n  \"agent\": \"codex\",\n  \"check\": \"go test ./...\"\n}\n", "codex is the only"},
-		"no setup":          {"package.json package-lock.json", "claude", "npm test\nnone\n", "{\n  \"agent\": \"claude\",\n  \"check\": \"npm test\"\n}\n", "(Enter for npm ci, or none)"},
-		"asked again":       {"go.mod", "claude", "a\x1b[Db\n\xff\nmake\nmake\tdeps\nmake deps\n", "{\n  \"agent\": \"claude\",\n  \"setup\": \"make deps\",\n  \"check\": \"make\"\n}\n", "control character"},
+		"no setup":          {"package.json package-lock.json", "claude", "npm test\nnone\n", "{\n  \"agent\": \"claude\",\n  \"allowed_tools\": [\n    \"Bash(npm test:*)\"\n  ],\n  \"check\": \"npm test\"\n}\n", "(Enter for npm ci, or none)"},
+		"asked again":       {"go.mod", "claude", "a\x1b[Db\n\xff\nmake\nmake\tdeps\nmake deps\n", "{\n  \"agent\": \"claude\",\n  \"allowed_tools\": [\n    \"Bash(make)\"\n  ],\n  \"setup\": \"make deps\",\n  \"check\": \"make\"\n}\n", "control character"},
+		"no rule":           {"go.mod", "claude", "a && b\n\n", "{\n  \"agent\": \"claude\",\n  \"check\": \"a && b\"\n}\n", "Claude Code may not run this check itself"},
 		"not an agent name": {"go.mod", "claude codex", "\n\nfake\ncodex\n", "{\n  \"agent\": \"codex\",\n  \"check\": \"go test ./...\"\n}\n", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -155,6 +156,8 @@ func TestInit(t *testing.T) {
 			wantAll(t, out, c.says, "git add .draoi", "draoi doctor")
 			if asked, shown, _ := strings.Cut(out, "you agree"); strings.Contains(c.config, `"setup"`) != strings.Contains(shown, "setup, before") {
 				t.Errorf("setup in the consent text:\n%s", shown)
+			} else if strings.Contains(c.config, "Bash(") != strings.Contains(shown, "allowed tools Bash(") || strings.Contains(out, "may not run this check") != (name == "no rule") {
+				t.Errorf("the rule for Claude Code:\n%s", out)
 			} else if name == "asked again" && (strings.Count(asked, "Check command") != 3 || strings.Count(asked, "Setup command") != 2) {
 				t.Errorf("asked:\n%s", asked)
 			}
@@ -162,6 +165,24 @@ func TestInit(t *testing.T) {
 				t.Errorf("status:\n%s", got)
 			}
 		})
+	}
+}
+
+func TestCheckRule(t *testing.T) {
+	t.Parallel()
+	for check, want := range map[string]string{
+		"go test ./...": "Bash(go test:*)", "npm test": "Bash(npm test:*)", "pnpm test": "Bash(pnpm test:*)", "yarn test": "Bash(yarn test:*)",
+		"bun run test": "Bash(bun run test:*)", "cargo test": "Bash(cargo test:*)", "pytest": "Bash(pytest:*)", "make test": "Bash(make test:*)",
+		"go test ./internal/...": "Bash(go test ./internal/...)", "make check": "Bash(make check)",
+	} {
+		if got := checkRule(check); got != want {
+			t.Errorf("%s: %q, want %q", check, got, want)
+		}
+	}
+	for _, c := range "()'\"\n;&|$`<>*\\" {
+		if got := checkRule("make " + string(c) + " x"); got != "" {
+			t.Errorf("%q", got)
+		}
 	}
 }
 
@@ -255,7 +276,7 @@ func TestInit_ConfigLoads(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	cfg, err := contract.LoadConfig(root)
-	if err != nil || cfg.Agent != "claude" || cfg.Check != `sh -c 'a <b> & "c"'` || cfg.Setup != "make deps" {
+	if err != nil || cfg.Agent != "claude" || cfg.Check != `sh -c 'a <b> & "c"'` || cfg.Setup != "make deps" || len(cfg.AllowedTools) != 0 {
 		t.Errorf("%+v, %v", cfg, err)
 	}
 }
@@ -277,7 +298,7 @@ func TestInit_ConsentDoesNotAskAgain(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%v\n%s", err, said)
 			}
-			wantAll(t, said, "make deps", "go test ./...", "claude (claude")
+			wantAll(t, said, "make deps", "go test ./...", "claude (claude", "allowed tools Bash(go test:*)")
 			if personal != "" {
 				wantAll(t, said, `["tool" "-x"]`, "your personal config")
 			}

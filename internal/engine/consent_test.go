@@ -39,11 +39,18 @@ func TestConsent(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	wantAll(t, out, "touch "+marker, "make test", "TOKEN", "b (claude", "haiku", "Bash(ls)", "KEY", "echo hi", `["tool" "--flag"]`, "\nLet Draoi run these in this repo? [y/N] ")
+	wantAll(t, out, "Claude Code also loads this repo's own .claude settings, hooks and CLAUDE.md\n")
+	lacks(t, out, "DOGMA")
+	write(t, filepath.Join(other, ".draoi/DOGMA.md"), "Be brief.\n")
 	// The order and how often an agent is named do not count: roles share agents.
 	for _, agents := range [][]contract.Agent{{builder, fake, own}, {own, builder, fake, builder}} {
 		if out, err := agreed(root, "", base, agents...); err != nil || out != "" {
 			t.Errorf("asked again: %v\n%s", err, out)
 		}
+	}
+
+	if out, _ := agreed(other, "", base, fake, own); !strings.Contains(out, "the text of .draoi/DOGMA.md goes into every prompt\n") || strings.Contains(out, "Claude Code also") {
+		t.Errorf("%s", out)
 	}
 
 	change := func(a contract.Agent, f func(*contract.Agent)) contract.Agent { f(&a); return a }

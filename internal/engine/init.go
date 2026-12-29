@@ -119,11 +119,14 @@ func Init(ctx context.Context, root string, in io.Reader, out io.Writer) error {
 		}
 	}
 
+	if rule := checkRule(cfg.Check); cfg.Agent == "claude" && rule != "" {
+		cfg.AllowedTools = []string{rule}
+	}
 	agents, err := cfg.Resolve(personal)
 	if err != nil {
 		return needsApproval{err}
 	}
-	shown, hash, err := consentTo(cfg, []contract.Agent{agents.Plan, agents.Build, agents.Review, agents.Takeover})
+	shown, hash, err := consentTo(root, cfg, []contract.Agent{agents.Plan, agents.Build, agents.Review, agents.Takeover})
 	if err != nil {
 		return err
 	}
@@ -132,10 +135,11 @@ func Init(ctx context.Context, root string, in io.Reader, out io.Writer) error {
 	enc.SetEscapeHTML(false) // keep && and > in commands readable
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(struct {
-		Agent string `json:"agent"`
-		Setup string `json:"setup,omitempty"`
-		Check string `json:"check"`
-	}{cfg.Agent, cfg.Setup, cfg.Check}); err != nil {
+		Agent string   `json:"agent"`
+		Tools []string `json:"allowed_tools,omitempty"`
+		Setup string   `json:"setup,omitempty"`
+		Check string   `json:"check"`
+	}{cfg.Agent, cfg.AllowedTools, cfg.Setup, cfg.Check}); err != nil {
 		return err
 	}
 	common, err := r.CommonDir()
@@ -169,6 +173,9 @@ func Init(ctx context.Context, root string, in io.Reader, out io.Writer) error {
 	}
 	if _, err := lstat(root, ".draoi/.gitignore"); err != nil {
 		fmt.Fprintf(out, "\nwarning: %s, so it was left alone, and Draoi's run files could get committed\n", name(err.Error()))
+	}
+	if cfg.Agent == "claude" && len(cfg.AllowedTools) == 0 {
+		fmt.Fprintf(out, "\nClaude Code may not run this check itself. To let it, add a rule for each command in the check to %s, such as \"allowed_tools\": [\"Bash(make test:*)\"]\n", config)
 	}
 	fmt.Fprintf(out, "\nWrote %s. Next, at the top of your repo:\n", config)
 	if unborn {
@@ -206,6 +213,22 @@ func guessCheck(root string) string {
 		return "make test"
 	}
 	return ""
+}
+
+// checkRule returns the rule that lets Claude Code run check without asking: with any
+// arguments for a check that guessCheck knows, and otherwise as it is. It returns "" if the
+// rule could mean another command.
+func checkRule(check string) string {
+	switch check {
+	case "go test ./...":
+		return "Bash(go test:*)"
+	case "npm test", "pnpm test", "yarn test", "bun run test", "cargo test", "pytest", "make test":
+		return "Bash(" + check + ":*)"
+	}
+	if strings.ContainsAny(check, "()'\"\n;&|$`<>*\\") {
+		return ""
+	}
+	return "Bash(" + check + ")"
 }
 
 // guessSetup returns what installs a Node project's packages, which a fresh checkout does
