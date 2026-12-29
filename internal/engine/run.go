@@ -1080,7 +1080,7 @@ func (r *run) fail(v verdict, tree string, timedOut bool) (Outcome, error) {
 		}
 	}
 	same := r.st.Counted > 0 && (tree != "" && tree == r.st.LastTree || sum != "" && sum == r.st.LastFailureHash || common(r.st.LastFindings, v.findings))
-	reason = head(reason)
+	reason = head(reason, reasonBytes)
 	text := reason
 	if output != "" {
 		text += "\n" + output

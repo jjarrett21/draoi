@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -562,7 +563,7 @@ func TestPlan_Accepted(t *testing.T) {
 	if err := Plan(ctx, root, PlanRequest{Issue: "x"}, contract.Personal{}, agent.New, &console{Reader: strings.NewReader("y\n")}, &out); err != nil {
 		t.Fatal(err)
 	}
-	inOrder(t, out.String(), "Goal: login-session\nSize: small\nWhy:\n  | One file changes.\n", "Written:\n", "  "+draftGoal+"\n", "  "+draftTask+"\n", "  "+draftTest+"\n", "assumed is in "+draftGoal, `"draoi approve login-session"`)
+	inOrder(t, out.String(), "Goal: login-session\nSize: small\nWhy:\n  | One file changes.\n", "What the planner assumed:\n  | - None.\n", "Written:\n", "  "+draftGoal+"\n", "  "+draftTask+"\n", "  "+draftTest+"\n", `"draoi approve login-session"`)
 	if info, err := os.Stat(filepath.Join(root, draftTest)); err != nil || info.Mode()&0o100 == 0 {
 		t.Errorf("not executable: %v, %v", info, err)
 	}
@@ -622,6 +623,8 @@ func TestPlan_BadDraft(t *testing.T) {
 		"frontmatter":           {nil, edit(t, draftTask, "covers:", "covers"), drafts(), []string{`cannot read line "covers"`}},
 		"uncovered requirement": {nil, edit(t, draftGoal, "  - R1: a session ends", "  - R1: a session ends\n  - R2: more"), drafts(), []string{`no task covers requirement "R2"`}},
 		"baseline pass":         {nil, edit(t, draftTask, "expect_failure: not yet", "baseline: pass"), drafts(), []string{"baseline: pass"}},
+		"review off":            {nil, edit(t, draftGoal, "requirements:", "review: off\nrequirements:"), drafts(), []string{"review: off", "only a person"}},
+		"task file too large":   {nil, edit(t, draftTask, "End the session.", strings.Repeat("a", 256<<10)), drafts(), []string{"tasks/login/TASK.md is larger than 256 KiB"}},
 		"two tasks": {nil, func(dir string) { write(t, filepath.Join(dir, draftDir, "tasks/b/TASK.md"), aDraftTask) },
 			drafts(remove(draftDir + "/tasks/b")), []string{"2 tasks"}},
 		"goal exists, not committed": {func(root string) { write(t, filepath.Join(root, draftGoal), "mine") }, nil, underOther, []string{"choose another name"}},
@@ -803,6 +806,7 @@ func TestReserved(t *testing.T) {
 	t.Parallel()
 	for path, want := range map[string]bool{
 		".draoi/config.json": true, ".Draoi/DOGMA.md": true, ".draoi/goals/x/GOAL.md": true, ".git/config": true, ".GIT/hooks/x": true, "sub/.Git/config": true, ".draoi": true,
+		".draoi-plan/a.sh": true, ".DRAOI-Plan/a.sh": true, ".draoi-review/a.sh": true, ".Draoi-Review/x/a.sh": true, "sub/.draoi-plan/a": false, ".draoi-plans/a": false,
 		"tests/a.sh": false, ".github/a.sh": false, "sub/.draoi/a": false, ".gitignore": false,
 	} {
 		if reserved(path) != want {
@@ -872,33 +876,45 @@ func TestPlan_UncommittedChanges(t *testing.T) {
 func TestPlan_HalfWritten(t *testing.T) {
 	t.Parallel()
 	skipRoot(t)
-	root := planRepo(t, claudeOnly)
-	commit(t, root, map[string]string{draftTest: "old", "zlast/keep": "x"})
-	if err := os.Chmod(filepath.Join(root, "zlast"), 0o555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(filepath.Join(root, "zlast"), 0o755) })
-	was, err := os.Stat(filepath.Join(root, draftTest))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, _, err = planWith(t, root, "", false, asks(), drafts(func(dir string) {
+	drafting := drafts(func(dir string) {
 		write(t, filepath.Join(dir, "zlast/new_test.sh"), "x")
 		edit(t, draftTask, "proof:\n", "proof:\n  - zlast/new_test.sh\n")(dir)
-	}))
-	if !errors.Is(err, fs.ErrPermission) {
-		t.Fatal(err)
+	})
+	for name, c := range map[string]struct {
+		config string
+		steps  []step
+	}{
+		"no misses":   {claudeOnly, []step{asks(), drafting}},
+		"misses left": {riskyConfig, []step{asks(), drafting, says("one"), drafting, says("two")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := planRepo(t, c.config)
+			commit(t, root, map[string]string{draftTest: "old", "zlast/keep": "x"})
+			if err := os.Chmod(filepath.Join(root, "zlast"), 0o555); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(filepath.Join(root, "zlast"), 0o755) })
+			was, err := os.Stat(filepath.Join(root, draftTest))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, _, err = planWith(t, root, "", false, c.steps...)
+			if !errors.Is(err, fs.ErrPermission) {
+				t.Fatal(err)
+			}
+			if now, err := os.Stat(filepath.Join(root, draftTest)); err != nil || !os.SameFile(was, now) || now.ModTime() != was.ModTime() {
+				t.Errorf("not the file that was there: %v", err)
+			}
+			if left := git(t, root, "status", "--porcelain", "-uall"); left != "?? .draoi/config.json" {
+				t.Errorf("left: %s", left)
+			}
+			if _, err := os.Stat(filepath.Join(root, ".draoi/goals")); err == nil {
+				t.Error("a folder is left")
+			}
+			kept(t, err)
+		})
 	}
-	if now, err := os.Stat(filepath.Join(root, draftTest)); err != nil || !os.SameFile(was, now) || now.ModTime() != was.ModTime() {
-		t.Errorf("not the file that was there: %v", err)
-	}
-	if left := git(t, root, "status", "--porcelain", "-uall"); left != "?? .draoi/config.json" {
-		t.Errorf("left: %s", left)
-	}
-	if _, err := os.Stat(filepath.Join(root, ".draoi/goals")); err == nil {
-		t.Error("a folder is left")
-	}
-	kept(t, err)
 }
 
 const riskyConfig = `{"agent":"claude","risky":["src/"]}`
@@ -963,8 +979,9 @@ func TestPlan_Risky(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantAll(t, out, "would still miss", `  | two\x1b[2J`+"\n")
-		if left := git(t, root, "status", "--porcelain", "-uall"); strings.Contains(left, "misses") {
-			t.Errorf("git sees them:\n%s", left)
+		inOrder(t, out, "Written:\n", "  "+missesFile+"\n")
+		if _, err := os.Lstat(filepath.Join(root, ".draoi/.gitignore")); err == nil {
+			t.Error("plan wrote .draoi/.gitignore")
 		}
 		approving := func() string {
 			var shown strings.Builder
@@ -974,6 +991,9 @@ func TestPlan_Risky(t *testing.T) {
 			return shown.String()
 		}
 		inOrder(t, approving(), "RISKY", "would miss these bugs", `  | two\x1b[2J`+"\n", "[y/N]")
+		if left := git(t, root, "status", "--porcelain", "-uall"); strings.Contains(left, "misses") {
+			t.Errorf("git sees them after approve:\n%s", left)
+		}
 		if files := git(t, root, "ls-tree", "-r", "--name-only", "draoi/login-session"); strings.Contains(files, "misses") {
 			t.Errorf("committed:\n%s", files)
 		}
@@ -1069,5 +1089,141 @@ func TestPlan_RepoCannotHoldAGoal(t *testing.T) {
 		if !errors.Is(err, ErrNeedsApproval) || len(p.prompts) != 0 {
 			t.Errorf("%s: %v after %d starts", name, err, len(p.prompts))
 		}
+	}
+}
+
+// HEAD can move while Draoi looks at the files it is about to write.
+func TestPlan_HeadMovesDuringTheLastLook(t *testing.T) {
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := planRepo(t, claudeOnly)
+	commit(t, root, map[string]string{draftTest: "old"})
+	bin, armed := t.TempDir(), filepath.Join(t.TempDir(), "armed")
+	script := `#!/bin/sh
+case " $* " in *" status "*)
+	if test "$PWD" = ` + shell(root) + ` && rm ` + shell(armed) + ` 2>/dev/null; then
+		` + real + ` -c user.name=T -c user.email=t@example.com commit -q --allow-empty -m moved
+	fi ;;
+esac
+exec ` + real + ` "$@"
+`
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	head := git(t, root, "rev-parse", "HEAD")
+	p := &planAgent{steps: []step{asks(), drafts(func(string) { write(t, armed, "") })}}
+	err = Plan(context.Background(), root, PlanRequest{Issue: "x"}, contract.Personal{}, use(p), &console{Reader: strings.NewReader("y\n")}, io.Discard)
+	if git(t, root, "rev-parse", "HEAD") == head {
+		t.Fatal("HEAD did not move")
+	}
+	if got := read(t, filepath.Join(root, draftTest)); got != "old" {
+		t.Errorf("written: %q", got)
+	}
+	wantError(t, err, "HEAD moved")
+	if !errors.Is(err, ErrNotPlanned) {
+		t.Error(err)
+	}
+}
+
+// What an agent leaves decides the reason, but not how much is printed and passed on.
+func TestPlan_LongReason(t *testing.T) {
+	t.Parallel()
+	const most = 1 << 20
+	long := drafts(edit(t, draftTask, "covers:\n", strings.Repeat("x\n", 100<<10)+"covers:\n"))
+	fails := func(context.Context, agent.Request) (agent.Result, error) {
+		return agent.Result{}, errors.New(strings.Repeat("\x1b", 4<<20))
+	}
+	p, _, out, err := planWith(t, planRepo(t, claudeOnly), "", false, asks(), long, fails, drafts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) > most {
+		t.Errorf("%d bytes are printed", len(out))
+	}
+	for i, prompt := range p.prompts {
+		if len(prompt) > most {
+			t.Errorf("prompt %d has %d bytes", i+1, len(prompt))
+		}
+	}
+	wantAll(t, p.prompts[2], `cannot read line "x"`, "[cut: ")
+	wantAll(t, p.prompts[3], "[cut: ")
+}
+
+func TestPlan_Assumptions(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct{ from, to, want string }{
+		"none":     {"## Assumptions\n- None.\n", "", "What the planner assumed is in " + draftGoal},
+		"between":  {"- None.\n", "- One.\x1b[2J\n### Sub\n- Two.\n\n## Next\nmore\n", "What the planner assumed:\n  | - One.\\x1b[2J\n  | ### Sub\n  | - Two.\n\nWritten"},
+		"too long": {"- None.\n", strings.Repeat("- a\n", 20<<10), "[cut: "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, _, out, err := planWith(t, planRepo(t, claudeOnly), "", false, asks(), drafts(edit(t, draftGoal, c.from, c.to)))
+			if err != nil || len(out) > 100<<10 {
+				t.Errorf("%v, %d bytes", err, len(out))
+			}
+			wantAll(t, out, c.want)
+		})
+	}
+}
+
+// On a disk that ignores case the file would land in Tests/, where approve does not find it.
+func TestPlan_FolderInAnotherCase(t *testing.T) {
+	t.Parallel()
+	if !caseBlind(t) {
+		t.Skip("the disk tells cases apart")
+	}
+	root := planRepo(t, claudeOnly)
+	commit(t, root, map[string]string{"Tests/keep": "x"})
+	_, _, _, err := planWith(t, root, "", false, asks(), func(ctx context.Context, r agent.Request) (agent.Result, error) {
+		if err := os.Rename(filepath.Join(r.Dir, "Tests"), filepath.Join(r.Dir, "tests")); err != nil {
+			t.Error(err)
+		}
+		return drafts()(ctx, r)
+	})
+	wantError(t, err, "tests is there under a name in another letter case")
+	if !errors.Is(err, ErrNotPlanned) {
+		t.Error(err)
+	}
+}
+
+func TestPlan_KeepsPermissions(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		was, drafted, want fs.FileMode
+	}{{0o600, 0o644, 0o600}, {0o640, 0o755, 0o750}, {0o750, 0o644, 0o640}, {0o664, 0o644, 0o664}} {
+		root := planRepo(t, claudeOnly)
+		path := filepath.Join(root, draftTest)
+		commit(t, root, map[string]string{draftTest: "old"})
+		if c.was&0o100 != 0 {
+			git(t, root, "update-index", "--chmod=+x", draftTest)
+			git(t, root, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "x")
+		}
+		if err := os.Chmod(path, c.was); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, err := planWith(t, root, "", false, asks(), drafts(func(dir string) { os.Chmod(filepath.Join(dir, draftTest), c.drafted) }))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != c.want || read(t, path) != proof {
+			t.Errorf("%o drafted as %o: %v, %v", c.was, c.drafted, info.Mode(), err)
+		}
+	}
+}
+
+// The person paid for the files, even if draft.json is no good.
+func TestPlan_InvalidDraftFileKeepsTheRest(t *testing.T) {
+	t.Parallel()
+	bad := func(ctx context.Context, r agent.Request) (agent.Result, error) {
+		drafts()(ctx, r)
+		return leaves(plan.DraftFile, "{}")(ctx, r)
+	}
+	_, _, _, err := planWith(t, planRepo(t, claudeOnly), "", false, asks(), bad, bad)
+	if !errors.Is(err, gate.ErrEnvironment) || read(t, filepath.Join(kept(t, err), draftTest)) != proof {
+		t.Error(err)
 	}
 }

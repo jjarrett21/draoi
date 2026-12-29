@@ -287,13 +287,14 @@ The part between the --- lines is not YAML. It has only ` + "`key: value`" + ` l
 GOAL.md:
 - ` + "`check`" + `: a shell command that passes only if the whole repo still works. It runs after the task's check.
 - ` + "`requirements`" + `: each thing that must be true at the end, as R1, R2 and so on. The task must cover every one.
-- Below the second ---: the spec.
+- Never write ` + "`review: off`" + `. Only a person may turn the review off, by hand.
+- Below the second ---: the spec, with the part ` + "`## Assumptions`" + `, which is also shown to the person by itself.
 
 TASK.md, exactly one:
 - ` + "`check`" + `: a shell command, run from the top of a fresh checkout, that runs your tests. It exits 0 only when the task is done.
 - ` + "`expect_failure`" + `: text that the check prints when it fails now. Choose text that only the missing work can cause.
 - ` + "`covers`" + `: the ids of the requirements that the check tests.
-- ` + "`proof`" + `: the test files, new or changed, that the check relies on. The other agent may not change them. None can be under .draoi/.
+- ` + "`proof`" + `: the test files, new or changed, that the check relies on. The other agent may not change them. None can be under .draoi/, .draoi-plan/ or .draoi-review/.
 - ` + "`owns`" + `: the files the other agent may change, or folders ending in /. Never a proof file. Keep the list short.
 - ` + "`reads`" + `: files it should read first. Leave the key out if there are none.
 - ` + "`artifacts`" + `: files that the check leaves for a person to look at, such as a screenshot. They prove nothing. Leave the key out if there are none.
@@ -451,13 +452,13 @@ func tail(f *os.File) (string, error) {
 	return s, nil
 }
 
-// head returns the start of a failure's reason, which an agent can make as long
+// head returns the first most bytes of a reason, which an agent can make as long
 // as it likes, and says so if it cut.
-func head(reason string) string {
-	if len(reason) <= reasonBytes {
+func head(reason string, most int) string {
+	if len(reason) <= most {
 		return reason
 	}
-	at := reasonBytes
+	at := most
 	for !utf8.RuneStart(reason[at]) {
 		at--
 	}

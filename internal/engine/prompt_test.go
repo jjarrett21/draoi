@@ -177,7 +177,7 @@ func TestDraftPrompt(t *testing.T) {
 	inOrder(t, got, "the dogma", "\n## The issue\n", "never change", "  | the issue\n",
 		"  | question one\n", "  | answer one\n", "  | question two\n", "no answer: decide, and say what you assumed in GOAL.md",
 		"\n## Rules\n", "\n## The files\n", skills.Text("to-spec"), skills.Text("tdd"))
-	wantAll(t, got, plan.DraftFile, "must fail now", "  | the setup\n", "  | the check\n", "- src/pay/\n", "- ci/\n", "no install step", "## Assumptions", "Do not commit",
+	wantAll(t, got, plan.DraftFile, "must fail now", "  | the setup\n", "  | the check\n", "- src/pay/\n", "- ci/\n", "no install step", "## Assumptions", "Do not commit", "review: off", ".draoi-review/",
 		"requirements:", "covers:", "expect_failure:", "proof:", "owns:", "artifacts:")
 	lacks(t, got, "asked for one task")
 
