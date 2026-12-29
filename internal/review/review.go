@@ -33,9 +33,10 @@ const (
 	maxScript    = 16 << 10
 )
 
-// Read returns the findings in the file under root, numbered for attempt. The
-// reviewer wrote it, so anything that is not exactly the format is an error.
-func Read(root string, attempt int) ([]store.Finding, error) {
+// Read returns the findings in the file under root, numbered for attempt after
+// the used ones it already has. The reviewer wrote the file, so anything that is
+// not exactly the format is an error.
+func Read(root string, attempt, used int) ([]store.Finding, error) {
 	b, err := readFile(root)
 	if err != nil {
 		return nil, err
@@ -50,7 +51,7 @@ func Read(root string, attempt int) ([]store.Finding, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: finding %d: %w", File, i+1, err)
 		}
-		f.ID = fmt.Sprintf("%d-%d", attempt, i+1)
+		f.ID = fmt.Sprintf("%d-%d", attempt, used+i+1)
 		findings[i] = f
 	}
 	return findings, nil
@@ -79,47 +80,69 @@ func readFile(root string) ([]byte, error) {
 
 // parse reads {"findings": [...]} token by token: a struct or map would take a
 // key in another case or repeated.
-func parse(b []byte) ([]map[string]*string, error) {
+func parse(b []byte) ([]map[string]string, error) {
 	if !utf8.Valid(b) {
 		return nil, errors.New("not valid UTF-8")
 	}
-	wrong := errors.New(`want one JSON object with only the key "findings", holding a list`)
+	wrong := errors.New(`want one JSON object with only the key "findings", holding a list of objects of strings`)
 	dec := json.NewDecoder(bytes.NewReader(b))
-	for _, want := range []json.Token{json.Delim('{'), "findings"} {
-		if t, err := dec.Token(); err != nil || t != want {
+	next := func(want json.Token) bool {
+		t, err := dec.Token()
+		return err == nil && t == want
+	}
+	if !next(json.Delim('{')) || !next("findings") || !next(json.Delim('[')) {
+		return nil, wrong
+	}
+	var list []map[string]string
+	for dec.More() {
+		if len(list) == maxFindings {
+			return nil, fmt.Errorf("more than %d findings", maxFindings)
+		}
+		if !next(json.Delim('{')) {
 			return nil, wrong
 		}
+		m := map[string]string{}
+		for dec.More() {
+			t, err := dec.Token()
+			key, ok := t.(string)
+			if err != nil || !ok {
+				return nil, wrong
+			}
+			if _, ok := m[key]; ok {
+				return nil, fmt.Errorf("finding %d: %.40q is repeated", len(list)+1, key)
+			}
+			t, err = dec.Token()
+			value, ok := t.(string)
+			if err != nil || !ok {
+				return nil, wrong
+			}
+			m[key] = value
+		}
+		if !next(json.Delim('}')) {
+			return nil, wrong
+		}
+		list = append(list, m)
 	}
-	var list []map[string]*string
-	if err := dec.Decode(&list); err != nil {
-		return nil, fmt.Errorf("%w: %w", wrong, err)
-	}
-	if t, err := dec.Token(); list == nil || err != nil || t != json.Delim('}') {
+	if !next(json.Delim(']')) || !next(json.Delim('}')) {
 		return nil, wrong
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, wrong
 	}
-	if len(list) > maxFindings {
-		return nil, fmt.Errorf("more than %d findings", maxFindings)
-	}
 	return list, nil
 }
 
-func toFinding(m map[string]*string) (store.Finding, error) {
+func toFinding(m map[string]string) (store.Finding, error) {
 	var f store.Finding
 	fields := map[string]*string{"severity": &f.Severity, "kind": &f.Kind, "file": &f.File, "situation": &f.Situation, "script": &f.Script}
 	for key, value := range m {
 		if fields[key] == nil {
 			return f, fmt.Errorf("unknown key %.40q", key)
 		}
-		if value == nil {
-			return f, fmt.Errorf("%q is null", key)
-		}
-		*fields[key] = *value
+		*fields[key] = value
 	}
 	for _, key := range []string{"severity", "kind", "file", "situation"} {
-		if m[key] == nil {
+		if _, ok := m[key]; !ok {
 			return f, fmt.Errorf("no %q", key)
 		}
 	}

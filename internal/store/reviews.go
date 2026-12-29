@@ -18,7 +18,8 @@ type Finding struct {
 	Shown     bool   `json:"shown"` // Draoi saw the script fail on the reviewed commit
 }
 
-func (f Finding) Blocking() bool { return f.Severity == "blocking" }
+// Blocking is true unless a note, so that a damaged saved finding blocks.
+func (f Finding) Blocking() bool { return f.Severity != "note" }
 
 type Review struct {
 	Attempt      int       `json:"attempt"`

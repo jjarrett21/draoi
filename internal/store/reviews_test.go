@@ -60,3 +60,12 @@ func TestReviews_RoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// A damaged saved finding must still block.
+func TestFinding_Blocking(t *testing.T) {
+	for severity, want := range map[string]bool{"blocking": true, "": true, "Note": true, "note": false} {
+		if got := (Finding{Severity: severity}).Blocking(); got != want {
+			t.Errorf("%q: Blocking = %v", severity, got)
+		}
+	}
+}

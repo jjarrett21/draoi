@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -409,12 +410,42 @@ func load[T any](path string, loose ...string) (T, error) {
 	return v, nil
 }
 
+// ignore writes .draoi/.gitignore, or adds to it the lines it lacks: one written
+// by an older version would let newer files into a commit.
 func (s *Store) ignore() error {
 	path := filepath.Join(s.root, ".draoi", ".gitignore")
-	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return writeAtomic(path, []byte(gitignore), 0o644)
+	}
+	if err != nil || !info.Mode().IsRegular() {
 		return err
 	}
-	return writeAtomic(path, []byte(gitignore), 0o644)
+	old, err := safefile.ReadFile(path, syscall.O_NOFOLLOW)
+	if err != nil {
+		return err
+	}
+	has := map[string]bool{}
+	for _, line := range strings.Split(string(old), "\n") {
+		has[strings.TrimSuffix(line, "\r")] = true
+	}
+	eol := "\n"
+	if bytes.Contains(old, []byte("\r\n")) {
+		eol = "\r\n"
+	}
+	var missing []byte
+	for _, line := range strings.Split(strings.TrimSuffix(gitignore, "\n"), "\n") {
+		if !has[line] {
+			missing = append(missing, line+eol...)
+		}
+	}
+	if missing == nil {
+		return nil
+	}
+	if len(old) > 0 && old[len(old)-1] != '\n' {
+		old = append(old, eol...)
+	}
+	return writeAtomic(path, append(old, missing...), info.Mode().Perm())
 }
 
 func (s *Store) save(path string, v any) error {

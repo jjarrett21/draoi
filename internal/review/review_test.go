@@ -48,7 +48,7 @@ func TestRead_Valid(t *testing.T) {
 	note := finding("severity", "note")
 	delete(note, "script")
 	note["situation"], note["file"] = "<b>\x1b[2J</b>", "not/there.go"
-	got, err := Read(written(t, doc(finding("", nil), note)+"\n"), 3)
+	got, err := Read(written(t, doc(finding("", nil), note)+"\n"), 3, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,13 +63,22 @@ func TestRead_Valid(t *testing.T) {
 		t.Errorf("Blocking = %v, %v", got[0].Blocking(), got[1].Blocking())
 	}
 
-	if got, err := Read(written(t, `{"findings": []}`), 1); err != nil || len(got) != 0 {
+	if got, err := Read(written(t, `{"findings": []}`), 1, 0); err != nil || len(got) != 0 {
 		t.Errorf("empty list: %+v, %v", got, err)
 	}
-	for _, kind := range Kinds {
-		if _, err := Read(written(t, doc(finding("kind", kind))), 1); err != nil {
+	// Listed here, so that a kind dropped from Kinds fails.
+	for _, kind := range []string{"wrong-result", "crash", "data-loss", "security", "missing-requirement", "broken-caller", "test-gap", "standards"} {
+		if _, err := Read(written(t, doc(finding("kind", kind))), 1, 0); err != nil {
 			t.Errorf("%s: %v", kind, err)
 		}
+	}
+}
+
+// An attempt reviewed again must not use an id twice.
+func TestRead_IDsGoOnFromUsed(t *testing.T) {
+	got, err := Read(written(t, doc(finding("", nil), finding("", nil))), 3, 2)
+	if err != nil || len(got) != 2 || got[0].ID != "3-3" || got[1].ID != "3-4" {
+		t.Errorf("got %+v, %v", got, err)
 	}
 }
 
@@ -85,7 +94,7 @@ func TestRead_AtTheLimits(t *testing.T) {
 		"situation": doc(finding("situation", strings.Repeat("a", maxSituation))),
 		"script":    doc(finding("script", strings.Repeat("a", maxScript))),
 	} {
-		if _, err := Read(written(t, body), 1); err != nil {
+		if _, err := Read(written(t, body), 1, 0); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -109,6 +118,8 @@ func TestRead_Refused(t *testing.T) {
 		"other top key":          `{"findings": [], "summary": "ok"}`,
 		"top key case":           `{"Findings": []}`,
 		"findings twice":         `{"findings": [], "findings": []}`,
+		"key twice":              strings.Replace(doc(finding("", nil)), `"file":`, `"severity":"note","file":`, 1),
+		"finding cut off":        `{"findings": [{"severity": "note"`,
 		"cut off":                `{"findings": []`,
 		"trailing data":          `{"findings": []} x`,
 		"second object":          `{"findings": []}{"findings": []}`,
@@ -169,7 +180,7 @@ func TestRead_Refused(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
-				_, err := Read(root, 1)
+				_, err := Read(root, 1, 0)
 				done <- err
 			}()
 			select {
@@ -185,7 +196,7 @@ func TestRead_Refused(t *testing.T) {
 }
 
 func TestRead_BlankSituationIsANote(t *testing.T) {
-	got, err := Read(written(t, doc(finding("situation", " \n\t"))), 2)
+	got, err := Read(written(t, doc(finding("situation", " \n\t"))), 2, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

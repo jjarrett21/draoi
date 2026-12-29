@@ -507,21 +507,101 @@ func TestGitignore_KilledSave(t *testing.T) {
 	}
 }
 
-func TestGitignore_NeverOverwritten(t *testing.T) {
-	root := t.TempDir()
-	path := filepath.Join(root, ".draoi/.gitignore")
-	write(t, path, "mine\n")
-	s := open(root)
-	unlock, err := s.Lock()
-	if err != nil {
-		t.Fatal(err)
+// The list that the version before reviews wrote.
+const oldGitignore = `.draoi-tmp-*
+/goals/*/approval.json
+/goals/*/evidence.json
+/goals/*/lock
+/goals/*/REPORT.md
+/goals/*/goal.log
+/goals/*/tasks/*/state.json
+/goals/*/tasks/*/baseline.log
+/goals/*/tasks/*/attempts/*/prompt.md
+/goals/*/tasks/*/attempts/*/agent.log
+/goals/*/tasks/*/attempts/*/evidence.json
+/goals/*/tasks/*/attempts/*/check.log
+`
+
+const newLines = `/goals/*/tasks/*/review.json
+/goals/*/tasks/*/attempts/*/review.md
+/goals/*/tasks/*/attempts/*/review.log
+/goals/*/tasks/*/attempts/*/goal.log
+/goals/*/tasks/*/attempts/*/finding-*.log
+`
+
+func TestGitignore_AddsMissingLines(t *testing.T) {
+	crlf := func(s string) string { return strings.ReplaceAll(s, "\n", "\r\n") }
+	for name, tc := range map[string]struct{ old, want string }{
+		"previous version":   {oldGitignore, oldGitignore + newLines},
+		"own lines":          {"# mine\n*.swp\n\n" + oldGitignore + "!keep", "# mine\n*.swp\n\n" + oldGitignore + "!keep\n" + newLines},
+		"CRLF":               {crlf(oldGitignore), crlf(oldGitignore + newLines)},
+		"CRLF, no newline":   {crlf(oldGitignore) + "mine", crlf(oldGitignore + "mine\n" + newLines)},
+		"nothing of Draoi's": {"mine\n", "mine\n" + gitignore},
+		"empty":              {"", gitignore},
+		"nothing missing":    {gitignore + "mine", gitignore + "mine"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, ".draoi/.gitignore")
+			write(t, path, tc.old)
+			if err := os.Chmod(path, 0o640); err != nil {
+				t.Fatal(err)
+			}
+			s := open(root)
+			unlock, err := s.Lock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock()
+			if got := read(t, path); got != tc.want {
+				t.Errorf("gitignore = %q\nwant        %q", got, tc.want)
+			}
+			if got := perm(t, path); got != 0o640 {
+				t.Errorf("permissions = %o", got)
+			}
+			past := time.Unix(1000, 0)
+			if err := os.Chtimes(path, past, past); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SaveTask("t", TaskState{Status: Running}); err != nil {
+				t.Fatal(err)
+			}
+			if info, err := os.Stat(path); err != nil || !info.ModTime().Equal(past) {
+				t.Errorf("written again: %v", err)
+			}
+		})
 	}
-	unlock()
-	if err := s.SaveTask("t", TaskState{Status: Running}); err != nil {
-		t.Fatal(err)
-	}
-	if got := read(t, path); got != "mine\n" {
-		t.Errorf("gitignore = %q", got)
+}
+
+func TestGitignore_LeavesWhatIsNotAFile(t *testing.T) {
+	for name, put := range map[string]func(path, target string) error{
+		"symlink":    func(path, target string) error { return os.Symlink(target, path) },
+		"named pipe": func(path, _ string) error { return syscall.Mkfifo(path, 0o644) },
+		"folder":     func(path, _ string) error { return os.Mkdir(path, 0o755) },
+	} {
+		root := t.TempDir()
+		target := filepath.Join(root, "target")
+		write(t, target, "mine\n")
+		path := filepath.Join(root, ".draoi/.gitignore")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := put(path, target); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := open(root).SaveTask("t", TaskState{Status: Running}); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if after, err := os.Lstat(path); err != nil || !os.SameFile(before, after) || after.Mode() != before.Mode() {
+			t.Errorf("%s: replaced: %v", name, err)
+		}
+		if got := read(t, target); got != "mine\n" {
+			t.Errorf("%s: target = %q", name, got)
+		}
 	}
 }
 
