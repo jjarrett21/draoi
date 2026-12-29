@@ -1263,3 +1263,45 @@ func TestRun_InterruptReachesGit(t *testing.T) {
 		t.Errorf("after %s: %v", time.Since(began), err)
 	}
 }
+
+// A file the fingerprint reads may be a link, but never a pipe or a device.
+func TestSettingsFingerprint_NotARegularFile(t *testing.T) {
+	r := newRepo(t)
+	dir := t.TempDir()
+	finger := func() error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := r.SettingsFingerprint()
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("blocked")
+			return nil
+		}
+	}
+	pipe, link, plain := filepath.Join(dir, "pipe"), filepath.Join(dir, "link"), filepath.Join(dir, "plain")
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	write(t, plain, "x\n")
+	for _, key := range []string{"core.excludesFile", "core.attributesFile"} {
+		for target, ok := range map[string]bool{plain: true, pipe: false, dir: false} {
+			os.Remove(link)
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			git(t, r.Root, "config", key, link)
+			if err := finger(); ok != (err == nil) || err != nil && !strings.Contains(err.Error(), link) {
+				t.Errorf("%s to %s: %v", key, target, err)
+			}
+		}
+		git(t, r.Root, "config", key, os.DevNull) // how one is turned off
+		if err := finger(); err != nil {
+			t.Errorf("%s: %v", key, err)
+		}
+		git(t, r.Root, "config", "--unset", key)
+	}
+}

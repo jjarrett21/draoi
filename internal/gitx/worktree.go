@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/jjarrett21/draoi/internal/safefile"
 )
 
 // Worktrees live in <cache>/<repo>/<name>, and their locks apart from them in
@@ -112,7 +114,7 @@ func (r Repo) AddWorktree(commit string) (dir string, remove func() error, err e
 func lockFile(path string, how int) (*os.File, error) {
 	for {
 		// os.OpenFile sets close-on-exec, so an agent does not inherit the lock.
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		f, err := safefile.Open(path, os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
 			return nil, err
 		}
@@ -135,7 +137,7 @@ func registered(admin string) string {
 	if info, err := os.Lstat(file); err != nil || !info.Mode().IsRegular() {
 		return ""
 	}
-	b, err := os.ReadFile(file)
+	b, err := safefile.ReadFile(file, syscall.O_NOFOLLOW)
 	if err != nil {
 		return ""
 	}
@@ -152,7 +154,7 @@ func registered(admin string) string {
 // registrations maps each real folder in .git/worktrees to the worktree it names.
 func registrations(common string) (map[string]string, error) {
 	parent := filepath.Join(common, "worktrees")
-	entries, err := os.ReadDir(parent)
+	entries, err := safefile.ReadDir(parent)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
@@ -223,7 +225,7 @@ func (r Repo) PruneWorktrees() error {
 	}
 	names := map[string]bool{}
 	for dir, suffix := range map[string]string{cache: "", cache + ".locks": ".lock"} {
-		entries, err := os.ReadDir(dir)
+		entries, err := safefile.ReadDir(dir)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}

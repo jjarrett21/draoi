@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -403,5 +404,29 @@ func TestHash_RefusesMissingOrSymlinkedInput(t *testing.T) {
 	}
 	if _, err := Hash(root, g); err == nil {
 		t.Error("symlinked proof file hashed")
+	}
+}
+
+func TestLoad_PipeForTheTasksFolder(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, ".draoi", "goals", "g")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "tasks"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := Load(root, "g")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("loaded")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Load is blocked")
 	}
 }

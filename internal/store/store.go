@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -14,6 +13,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"github.com/jjarrett21/draoi/internal/safefile"
 )
 
 type Status string
@@ -110,7 +111,7 @@ func (s *Store) Lock() (unlock func(), err error) {
 		return nil, err
 	}
 	// os.OpenFile sets close-on-exec, so an agent cannot keep the lock after Draoi dies.
-	f, err := os.OpenFile(filepath.Join(s.dir, "lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := safefile.Open(filepath.Join(s.dir, "lock"), os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, err
 	}
@@ -206,25 +207,12 @@ func (s *Store) SaveApproval(a Approval) error {
 // ApprovalBytes returns the saved approval as it is on disk. It never follows a
 // link there, and never waits on a pipe.
 func (s *Store) ApprovalBytes() ([]byte, error) {
-	f, err := os.OpenFile(s.approvalFile(), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", s.approvalFile())
-	}
-	return io.ReadAll(f)
+	return safefile.ReadFile(s.approvalFile(), syscall.O_NOFOLLOW)
 }
 
 // RemoveApproval leaves the goal unapproved.
 func (s *Store) RemoveApproval() error {
-	// Never waits, even if a pipe is where the folder was.
-	d, err := os.OpenFile(s.dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
+	d, err := safefile.OpenDir(s.dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -260,7 +248,7 @@ func (s *Store) saveEvidence(path string, e Evidence) error {
 // load reads a JSON file that holds exactly the keys of T.
 func load[T any](path string) (T, error) {
 	var v, zero T
-	b, err := os.ReadFile(path)
+	b, err := safefile.ReadFile(path, 0)
 	if err != nil {
 		return zero, err
 	}
@@ -318,7 +306,7 @@ func writeAtomic(path string, b []byte) (err error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	d, err := os.Open(dir)
+	d, err := safefile.OpenDir(dir)
 	if err != nil {
 		return err
 	}

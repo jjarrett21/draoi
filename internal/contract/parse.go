@@ -13,7 +13,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/jjarrett21/draoi/internal/safefile"
 )
 
 type Task struct {
@@ -66,7 +69,7 @@ func Load(root, goalID string) (Goal, Config, error) {
 	errs = append(errs, err)
 
 	dir := path.Join(".draoi/goals", goalID, "tasks")
-	entries, err := os.ReadDir(filepath.Join(root, dir))
+	entries, err := safefile.ReadDir(filepath.Join(root, dir))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		errs = append(errs, err)
 	}
@@ -328,5 +331,5 @@ func readRegular(root, rel string) ([]byte, error) {
 	if realFull != filepath.Join(realRoot, rel) {
 		return nil, fmt.Errorf("%s is reached through a symlink", rel)
 	}
-	return os.ReadFile(full)
+	return safefile.ReadFile(full, syscall.O_NOFOLLOW)
 }

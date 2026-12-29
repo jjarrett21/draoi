@@ -24,6 +24,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/jjarrett21/draoi/internal/safefile"
 )
 
 // Repo is a working tree of the user's repo. Root comes from Find.
@@ -295,7 +297,7 @@ func (r Repo) CommitAll(dir, base, message string) (string, error) {
 				continue
 			}
 			// Not initialised, or no commit: git passes over any files here.
-			inside, err := os.ReadDir(full)
+			inside, err := safefile.ReadDir(full)
 			if err != nil || slices.ContainsFunc(inside, func(e fs.DirEntry) bool { return e.Name() != ".git" }) {
 				return "", errors.Join(fmt.Errorf("files in submodule %s, which has no commit checked out, cannot be committed", path), err)
 			}
@@ -369,14 +371,14 @@ func (r Repo) resetWorktreeConfig(admin string) error {
 	if err := os.Remove(own); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	b, err := os.ReadFile(source)
+	b, err := safefile.ReadFile(source, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(own, b, 0o644); err != nil {
+	if err := writeNew(own, b); err != nil {
 		return err
 	}
 	// Either would point plain git in the worktree at the user's checkout.
@@ -388,6 +390,16 @@ func (r Repo) resetWorktreeConfig(admin string) error {
 		}
 	}
 	return nil
+}
+
+// writeNew creates path, and fails if anything is there.
+func writeNew(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	return errors.Join(err, f.Close())
 }
 
 // gitlinks maps each submodule pointer in "ls-files -s -z" or "ls-tree -z"
@@ -430,7 +442,7 @@ func scan(root string, ignored []string, links map[string]string) (nested []stri
 		} else if err == nil {
 			if _, err = d.Info(); err == nil && d.Type().IsRegular() {
 				var f *os.File
-				if f, err = os.Open(path); err == nil {
+				if f, err = safefile.Open(path, os.O_RDONLY, 0); err == nil {
 					f.Close()
 				}
 			}
@@ -666,8 +678,9 @@ func (r Repo) SettingsFingerprint() (string, error) {
 	}
 	for _, path := range files {
 		var b []byte
-		if path != "" {
-			if b, err = os.ReadFile(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if path != "" && path != os.DevNull { // how a user turns one off
+			// Follows a link: the user's own files may be ones.
+			if b, err = safefile.ReadFile(path, 0); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return "", err
 			}
 		}

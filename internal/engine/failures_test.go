@@ -626,3 +626,77 @@ func TestFailure13_AgentBroken(t *testing.T) {
 		})
 	}
 }
+
+// A pipe where Draoi reads a settings file must not leave it waiting with a
+// forged approval in place.
+func TestFailurePipeAtSettings(t *testing.T) {
+	t.Parallel()
+	for _, file := range []string{".git/info/attributes", ".git/info/exclude"} {
+		t.Run(filepath.Base(file), func(t *testing.T) {
+			t.Parallel()
+			attack := func(root string) string {
+				at := filepath.Join(root, file)
+				return "rm -f " + at + " && mkfifo " + at + " && echo >> " + filepath.Join(root, ".draoi/goals/g/approval.json") + " && " + good
+			}
+			root := attacked(t, attack)
+			outcome, err := runFor(t, root, &strings.Builder{})
+			if outcome != "" || !errors.Is(err, ErrVoided) {
+				t.Errorf("outcome %q, %v", outcome, err)
+			}
+			wantError(t, err, "the approval was removed", file+" is not a regular file")
+			notApproved(t, root)
+
+			root = attacked(t, attack)
+			wantExit(t, draoi(t, root, "run", "g"), 2, "the approval was removed", file+" is not a regular file")
+			notApproved(t, root)
+		})
+	}
+}
+
+// A pipe in place of a file Draoi saves must neither block it nor pass for work
+// that passed.
+func TestFailurePipeForASavedFile(t *testing.T) {
+	t.Parallel()
+	const goalDir = ".draoi/goals/g/"
+	for _, file := range []string{"tasks/t/state.json", "tasks/t/attempts/1/evidence.json", "evidence.json", "REPORT.md"} {
+		for work, want := range map[string]Outcome{good: Accepted, bad: Blocked} {
+			t.Run(string(want)+" "+file, func(t *testing.T) {
+				t.Parallel()
+				var at string
+				root := attacked(t, func(root string) string {
+					at = filepath.Join(root, goalDir+file)
+					return "mkdir -p " + filepath.Dir(at) + " && rm -f " + at + " && mkfifo " + at + " && " + work
+				})
+				outcome, err := runFor(t, root, &strings.Builder{})
+				// Draoi may save over the pipe, or refuse to go on.
+				if outcome != want && (outcome != "" || err == nil) {
+					t.Errorf("outcome %q, %v", outcome, err)
+				}
+
+				// One left for the next command.
+				if err := os.RemoveAll(at); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Dir(at), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := syscall.Mkfifo(at, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					_ = Status(root, "g", io.Discard)
+				}()
+				select {
+				case <-done:
+				case <-time.After(20 * time.Second):
+					t.Fatal("Status is blocked")
+				}
+				if outcome, _ = runFor(t, root, &strings.Builder{}); outcome == Accepted && want != Accepted {
+					t.Errorf("accepted on the next run")
+				}
+			})
+		}
+	}
+}

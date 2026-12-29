@@ -14,6 +14,7 @@ import (
 	"github.com/jjarrett21/draoi/internal/gate"
 	"github.com/jjarrett21/draoi/internal/gitx"
 	"github.com/jjarrett21/draoi/internal/proc"
+	"github.com/jjarrett21/draoi/internal/safefile"
 	"github.com/jjarrett21/draoi/internal/store"
 )
 
@@ -79,7 +80,7 @@ func stopRecorded(root, goalID string, out io.Writer) error {
 	if err := os.Remove(s.ReportPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	tasks, err := os.ReadDir(filepath.Join(dir, "tasks"))
+	tasks, err := safefile.ReadDir(filepath.Join(dir, "tasks"))
 	if err != nil {
 		return nil
 	}

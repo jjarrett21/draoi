@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -22,6 +24,7 @@ import (
 	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gate"
 	"github.com/jjarrett21/draoi/internal/gitx"
+	"github.com/jjarrett21/draoi/internal/safefile"
 	"github.com/jjarrett21/draoi/internal/store"
 )
 
@@ -143,7 +146,8 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 		kind = "task"
 	}
 	ev, checkErr := gate.Check(ctx, r, g, cfg, gate.CheckSpec{Kind: kind, Command: task.Check, Commit: commit, Timeout: g.CheckTimeout, Log: log})
-	output, err := os.ReadFile(log.Name())
+	// Through the handle: the check could have put something else at its path.
+	output, err := io.ReadAll(io.NewSectionReader(log, 0, math.MaxInt64))
 	if err != nil {
 		return errors.Join(checkErr, err)
 	}
@@ -187,7 +191,7 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 		// A process that could not be stopped stays recorded.
 		err = s.SaveTask(task.ID, store.TaskState{Status: store.Pending, Attempt: state.Attempt, LeftPID: state.LeftPID, LeftPIDStart: state.LeftPIDStart})
 		if err == nil {
-			err = os.WriteFile(s.BaselineLog(task.ID), output, 0o644)
+			err = replace(s.BaselineLog(task.ID), string(output))
 		}
 	}
 	if err != nil {
@@ -259,7 +263,7 @@ func readFile(root, rel string) (file, error) {
 	if err != nil {
 		return file{}, err
 	}
-	data, err := os.ReadFile(filepath.Join(root, rel))
+	data, err := safefile.ReadFile(filepath.Join(root, rel), syscall.O_NOFOLLOW)
 	return file{path: rel, data: data, exec: info.Mode()&0o100 != 0}, err
 }
 
@@ -318,6 +322,16 @@ func parse(files []file, goalID string) (g contract.Goal, cfg contract.Config, h
 	return
 }
 
+// writeNew creates path, and fails if anything is there.
+func writeNew(path string, b []byte, mode fs.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	return errors.Join(err, f.Close())
+}
+
 // writeFiles writes files under root, never through a symlink.
 func writeFiles(root string, files []file) error {
 	for _, f := range files {
@@ -336,7 +350,7 @@ func writeFiles(root string, files []file) error {
 		if f.exec {
 			mode = 0o755
 		}
-		if err := os.WriteFile(full, f.data, mode); err != nil {
+		if err := writeNew(full, f.data, mode); err != nil {
 			return err
 		}
 	}

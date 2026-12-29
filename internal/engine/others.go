@@ -5,9 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"syscall"
 
 	"github.com/jjarrett21/draoi/internal/contract"
+	"github.com/jjarrett21/draoi/internal/safefile"
 	"github.com/jjarrett21/draoi/internal/store"
 )
 
@@ -33,12 +33,9 @@ func (r *run) others(known map[string]other) map[string]other {
 	goals := filepath.Join(r.repo.Root, ".draoi", "goals")
 	// Never waits, even if a pipe is where the folder was. A failure loses
 	// nothing: those in known are read anyway.
-	if f, err := os.OpenFile(goals, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0); err == nil {
-		entries, _ := f.ReadDir(-1)
-		f.Close()
-		for _, e := range entries {
-			names = append(names, e.Name())
-		}
+	entries, _ := safefile.ReadDir(goals)
+	for _, e := range entries {
+		names = append(names, e.Name())
 	}
 	found := map[string]other{}
 	for _, goal := range names {

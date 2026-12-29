@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+
+	"github.com/jjarrett21/draoi/internal/safefile"
 )
 
 var (
@@ -202,7 +204,7 @@ func validateOnDisk(root string, c Config, g Goal) error {
 func lookup(root, rel string) (exact, otherCase bool, err error) {
 	dir := root
 	for _, name := range strings.Split(strings.TrimSuffix(rel, "/"), "/") {
-		entries, err := os.ReadDir(dir)
+		entries, err := safefile.ReadDir(dir)
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			return false, false, nil
 		}
