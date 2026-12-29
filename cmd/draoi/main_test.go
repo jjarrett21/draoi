@@ -9,11 +9,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/engine"
@@ -613,5 +615,106 @@ func waitFor(t *testing.T, path string) {
 		if time.Since(start) > 20*time.Second {
 			t.Fatal("the agent did not start")
 		}
+	}
+}
+
+// terminal opens a pseudo-terminal.
+func terminal(t *testing.T) (master, tty *os.File) {
+	t.Helper()
+	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { master.Close() })
+	ioctl := func(request uintptr, arg unsafe.Pointer) {
+		if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), request, uintptr(arg)); errno != 0 {
+			t.Fatalf("ioctl %x: %v", request, errno)
+		}
+	}
+	var path string
+	if runtime.GOOS == "darwin" {
+		var name [128]byte
+		ioctl(0x20007454, nil)                      // TIOCPTYGRANT
+		ioctl(0x20007452, nil)                      // TIOCPTYUNLK
+		ioctl(0x40807453, unsafe.Pointer(&name[0])) // TIOCPTYGNAME
+		path, _, _ = strings.Cut(string(name[:]), "\x00")
+	} else {
+		var locked, n int32
+		ioctl(0x40045431, unsafe.Pointer(&locked)) // TIOCSPTLCK
+		ioctl(0x80045430, unsafe.Pointer(&n))      // TIOCGPTN
+		path = fmt.Sprintf("/dev/pts/%d", n)
+	}
+	if tty, err = os.OpenFile(path, os.O_RDWR|syscall.O_NOCTTY, 0); err != nil {
+		t.Fatal(err)
+	}
+	return master, tty
+}
+
+// filtered runs "draoi run g" in a terminal, where git checks out through the
+// smudge filter smudge, and returns the exit code. Ctrl-C is typed once marker
+// is there, if it is not "".
+func filtered(t *testing.T, smudge, marker string) (int, string) {
+	t.Helper()
+	root := approvedRepo(t, good)
+	file := filepath.Join(t.TempDir(), "smudge.sh")
+	write(t, file, smudge)
+	write(t, filepath.Join(root, ".git/info/attributes"), "base.txt filter=test\n")
+	git(t, root, "config", "filter.test.smudge", "sh "+file)
+	git(t, root, "config", "filter.test.clean", "cat")
+	git(t, root, "config", "filter.test.required", "true")
+
+	master, tty := terminal(t)
+	cmd := exec.Command(bin, run1...)
+	cmd.Dir = root
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	tty.Close()
+	out := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(master) // ends with an error on Linux
+		out <- string(b)
+	}()
+	if marker != "" {
+		waitFor(t, marker)
+		if _, err := master.Write([]byte{3}); err != nil {
+			t.Error(err)
+		}
+	}
+	late := time.AfterFunc(20*time.Second, func() {
+		t.Error("draoi hangs")
+		cmd.Process.Kill()
+	})
+	defer late.Stop()
+	cmd.Wait()
+	said := ""
+	select {
+	case said = <-out:
+	case <-time.After(5 * time.Second): // something else still has the terminal
+	}
+	t.Logf("%s\n%s", cmd.ProcessState, said)
+	return cmd.ProcessState.ExitCode(), said
+}
+
+// git has no terminal to ask on, so what would ask fails.
+func TestRun_FilterThatPrompts(t *testing.T) {
+	t.Parallel()
+	if code, _ := filtered(t, "read answer < /dev/tty && cat", ""); code != 3 {
+		t.Errorf("exit %d, want 3", code)
+	}
+}
+
+func TestRun_CtrlCDuringAFilter(t *testing.T) {
+	t.Parallel()
+	for name, first := range map[string]string{"slow": "", "ignores it": "trap '' INT; "} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			marker := filepath.Join(t.TempDir(), "started")
+			if code, _ := filtered(t, first+"touch "+marker+"; sleep 30; cat", marker); code != 130 {
+				t.Errorf("exit %d, want 130", code)
+			}
+		})
 	}
 }

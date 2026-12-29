@@ -66,6 +66,8 @@ type run struct {
 	tip      string // where the goal branch is, as far as this run has moved it
 	st       store.TaskState
 	settings string // git's settings before anything untrusted ran
+	looked   bool   // lookErr is what unchanged found since the last process
+	lookErr  error
 	start    time.Time
 	before   float64 // seconds spent before this run
 
@@ -151,7 +153,7 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 		if !errors.Is(err, ErrVoided) && !r.intact() {
 			outcome, err = "", r.void(err)
 		}
-		r.warnOthers() // after the approval is safe: looking at other goals can be slow
+		r.warnOthers(ctx) // after the approval is safe: looking at other goals can be slow
 	}
 	return outcome, err
 }
@@ -162,17 +164,25 @@ func (r *run) intact() bool {
 	if at, err := r.repo.Resolve(r.ref); err != nil || at != r.tip {
 		return false
 	}
+	return r.sameApproval()
+}
+
+// sameApproval reports whether the approval file is what this run loaded. It
+// never waits.
+func (r *run) sameApproval() bool {
 	now, err := r.s.ApprovalBytes()
 	return err == nil && bytes.Equal(now, r.saved)
 }
 
 // void removes the approval, which can no longer be trusted, and returns cause
 // with the reason added.
-func (r *run) void(cause error) error {
-	what := fmt.Sprintf("something changed the approval or branch draoi/%s during the run", r.g.ID)
-	again := fmt.Sprintf("read the files again before you run \"draoi approve %s\"", r.g.ID)
+func (r *run) void(cause error) error { return void(r.s, r.g.ID, cause) }
+
+func void(s *store.Store, goalID string, cause error) error {
+	what := fmt.Sprintf("something changed the approval or branch draoi/%s during the run", goalID)
+	again := fmt.Sprintf("read the files again before you run \"draoi approve %s\"", goalID)
 	said := fmt.Errorf("%s, so the approval was removed: %s", what, again)
-	if err := r.s.RemoveApproval(); err != nil {
+	if err := s.VoidApproval(); err != nil {
 		said = fmt.Errorf("%s, and the approval could not be removed (%w): delete it, then %s", what, err, again)
 	}
 	return voided{errors.Join(said, cause)}
@@ -196,7 +206,9 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	if err := r.repo.PruneWorktrees(); err != nil {
 		return "", fmt.Errorf("%w: remove stale worktrees: %w", gate.ErrEnvironment, err)
 	}
-	r.atStart = r.others(nil)
+	if r.atStart = r.others(ctx, nil); r.atStart == nil {
+		return "", ctx.Err()
+	}
 	if r.approval, err = r.s.LoadApproval(); err != nil {
 		return "", err
 	}
@@ -452,7 +464,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 
-	watched, onStart, done := r.watch(ctx, store.Running)
+	watched, onStart, onEnd, done := r.watch(ctx, store.Running)
 	limit := attemptLimit(r.g)
 	left := goalLimit(r.g) - time.Duration(r.elapsed()*float64(time.Second))
 	goalCut := left < limit
@@ -463,7 +475,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	defer cancel()
 	res, agentErr := r.agent.Run(timed, agent.Request{
 		Dir: dir, Prompt: text, Attempt: n, Env: proc.Env(r.cfg.Env),
-		BudgetUSD: budget, Log: log, OnStart: onStart,
+		BudgetUSD: budget, Log: log, OnStart: onStart, OnEnd: onEnd,
 	})
 	timedOut := errors.Is(agentErr, context.DeadlineExceeded)
 	if res.CostKnown {
@@ -712,13 +724,15 @@ func (r *run) save() error {
 }
 
 // watch records, as status, each process that starts under the returned context.
-// If that cannot be saved the context ends, which stops the process. done takes
-// what running it returned, and reports a failure to save.
-func (r *run) watch(ctx context.Context, status store.Status) (context.Context, func(int), func(error) error) {
-	r.ran = true
+// If that cannot be saved the context ends, which stops the process. onEnd voids
+// an approval that the process changed, before anything that could wait on what
+// it left, and ends the context. done takes what running it returned, and reports
+// a failure to save or a voided approval.
+func (r *run) watch(ctx context.Context, status store.Status) (_ context.Context, onStart func(int), onEnd func(), done func(error) error) {
+	r.ran, r.looked = true, false
 	ctx, cancel := context.WithCancel(ctx)
 	var failed error
-	onStart := func(pid int) {
+	onStart = func(pid int) {
 		started, err := proc.StartTime(pid)
 		if err == nil {
 			r.st.Status, r.st.PID, r.st.PIDStart = status, pid, started
@@ -729,7 +743,13 @@ func (r *run) watch(ctx context.Context, status store.Status) (context.Context, 
 			cancel()
 		}
 	}
-	done := func(ran error) error {
+	onEnd = func() {
+		if !r.sameApproval() {
+			failed = r.void(failed)
+			cancel()
+		}
+	}
+	done = func(ran error) error {
 		cancel()
 		survivors := errors.Is(ran, proc.ErrSurvivors)
 		if !survivors {
@@ -743,14 +763,14 @@ func (r *run) watch(ctx context.Context, status store.Status) (context.Context, 
 		}
 		return failed
 	}
-	return ctx, onStart, done
+	return ctx, onStart, onEnd, done
 }
 
 func (r *run) setup(ctx context.Context, dir string, log *os.File) error {
-	watched, onStart, done := r.watch(ctx, store.Verifying)
+	watched, onStart, onEnd, done := r.watch(ctx, store.Verifying)
 	timed, cancel := context.WithTimeout(watched, checkLimit(r.g))
 	defer cancel()
-	err := gate.Setup(timed, r.repo, r.cfg, dir, log, onStart)
+	err := gate.Setup(timed, r.repo, r.cfg, dir, log, onStart, onEnd)
 	if serr := done(err); serr != nil {
 		return serr
 	}
@@ -768,9 +788,9 @@ func (r *run) check(ctx context.Context, kind, command, commit string, log *os.F
 	if r.st.Status == store.Accepted {
 		status = store.Accepted
 	}
-	watched, onStart, done := r.watch(ctx, status)
+	watched, onStart, onEnd, done := r.watch(ctx, status)
 	ev, err := gate.Check(watched, r.repo, r.g, r.cfg, gate.CheckSpec{
-		Kind: kind, Command: command, Commit: commit, Timeout: checkLimit(r.g), Log: log, OnStart: onStart,
+		Kind: kind, Command: command, Commit: commit, Timeout: checkLimit(r.g), Log: log, OnStart: onStart, OnEnd: onEnd,
 	})
 	if serr := done(err); serr != nil {
 		return store.Evidence{}, serr
@@ -782,11 +802,16 @@ func (r *run) check(ctx context.Context, kind, command, commit string, log *os.F
 const settingsFiles = ".git/config, .git/config.worktree, .git/info/attributes, .git/info/exclude and the files that core.attributesFile and core.excludesFile name"
 
 // unchanged fails if git's settings are not what they were when the run began.
+// They are read once after each process: git can take long to say.
 func (r *run) unchanged() error {
+	if r.looked {
+		return r.lookErr
+	}
 	now, err := r.repo.SettingsFingerprint()
 	if err == nil && now != r.settings {
 		err = fmt.Errorf("%w: git settings changed during the run: look at %s", gate.ErrEnvironment, settingsFiles)
 	}
+	r.looked, r.lookErr = true, err
 	return err
 }
 

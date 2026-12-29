@@ -320,7 +320,7 @@ func TestSetup_CancelDuringStatus(t *testing.T) {
 			r, head := newRepo(t)
 			dir := worktree(t, r, head)
 			ctx := cancelDuring(t, "status", 1, fail)
-			err := Setup(ctx, r, contract.Config{Setup: "echo > junk.txt"}, dir, nil, nil)
+			err := Setup(ctx, r, contract.Config{Setup: "echo > junk.txt"}, dir, nil, nil, nil)
 			if !errors.Is(err, context.Canceled) || errors.Is(err, ErrEnvironment) {
 				t.Errorf("err = %v", err)
 			}
@@ -521,7 +521,7 @@ func TestCheck_EmptySetupNeedsNoTempFile(t *testing.T) {
 func setup(t *testing.T, ctx context.Context, command string) error {
 	t.Helper()
 	r, head := newRepo(t)
-	return Setup(ctx, r, contract.Config{Setup: command}, worktree(t, r, head), logFile(t), nil)
+	return Setup(ctx, r, contract.Config{Setup: command}, worktree(t, r, head), logFile(t), nil, nil)
 }
 
 func TestSetup_FailureIsEnvironment(t *testing.T) {
@@ -532,20 +532,20 @@ func TestSetup_Clean(t *testing.T) {
 	r, head := newRepo(t)
 	dir, log, pid := worktree(t, r, head), logFile(t), 0
 	cfg := contract.Config{Setup: "echo hello; : > x.ignored"}
-	if err := Setup(context.Background(), r, cfg, dir, log, func(p int) { pid = p }); err != nil {
+	if err := Setup(context.Background(), r, cfg, dir, log, func(p int) { pid = p }, nil); err != nil {
 		t.Fatal(err)
 	}
 	if pid == 0 || read(t, log) != "hello\n" {
 		t.Errorf("pid = %d, log = %q", pid, read(t, log))
 	}
-	if err := Setup(context.Background(), r, contract.Config{}, "/nonexistent", nil, nil); err != nil {
+	if err := Setup(context.Background(), r, contract.Config{}, "/nonexistent", nil, nil, nil); err != nil {
 		t.Errorf("empty setup: %v", err)
 	}
 }
 
 func TestSetup_CannotStart(t *testing.T) {
 	r, _ := newRepo(t)
-	err := Setup(context.Background(), r, contract.Config{Setup: "true"}, filepath.Join(t.TempDir(), "gone"), nil, nil)
+	err := Setup(context.Background(), r, contract.Config{Setup: "true"}, filepath.Join(t.TempDir(), "gone"), nil, nil, nil)
 	wantEnv(t, err)
 }
 
@@ -591,7 +591,7 @@ func TestSetup_SurvivorsAreEnvironment(t *testing.T) {
 	r, head := newRepo(t)
 	dir := worktree(t, r, head)
 	breakPS(t)
-	wantEnv(t, Setup(context.Background(), r, contract.Config{Setup: "true"}, dir, nil, nil), "still alive")
+	wantEnv(t, Setup(context.Background(), r, contract.Config{Setup: "true"}, dir, nil, nil, nil), "still alive")
 }
 
 func TestCheck_Pass(t *testing.T) {

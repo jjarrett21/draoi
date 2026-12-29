@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -204,10 +205,29 @@ func (s *Store) SaveApproval(a Approval) error {
 	return s.save(s.approvalFile(), a)
 }
 
+// maxApproval is far more than an approval needs.
+const maxApproval = 64 << 10
+
 // ApprovalBytes returns the saved approval as it is on disk. It never follows a
-// link there, and never waits on a pipe.
+// link there, never waits on a pipe, and refuses a file too large to be one.
 func (s *Store) ApprovalBytes() ([]byte, error) {
-	return safefile.ReadFile(s.approvalFile(), syscall.O_NOFOLLOW)
+	f, err := safefile.Open(s.approvalFile(), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > maxApproval {
+		return nil, fmt.Errorf("%s is too large", f.Name())
+	}
+	// Under a second name it could be a log that Draoi has yet to write to.
+	if info.Sys().(*syscall.Stat_t).Nlink != 1 {
+		return nil, fmt.Errorf("%s has another hard link", f.Name())
+	}
+	return io.ReadAll(f)
 }
 
 // RemoveApproval leaves the goal unapproved.
@@ -224,6 +244,18 @@ func (s *Store) RemoveApproval() error {
 		return err
 	}
 	return d.Sync() // without this a power cut can bring the approval back
+}
+
+// VoidApproval is RemoveApproval where an agent may have taken away the
+// permissions of the folders. One that is a link is left as it is.
+func (s *Store) VoidApproval() error {
+	goals := filepath.Dir(s.dir)
+	for _, dir := range []string{filepath.Dir(goals), goals, s.dir} {
+		if info, err := os.Lstat(dir); err == nil && info.IsDir() {
+			os.Chmod(dir, info.Mode().Perm()|0o700) // a failure shows in RemoveApproval
+		}
+	}
+	return s.RemoveApproval()
 }
 
 func (s *Store) LoadEvidence(task string, n int) (Evidence, error) {

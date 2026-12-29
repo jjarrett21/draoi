@@ -94,11 +94,12 @@ func limit(args []string) time.Duration {
 	return WorkLimit
 }
 
-// wait runs cmd for at most limit, in a process group of its own so that what it
-// starts can be stopped with it.
+// wait runs cmd for at most limit, in a session of its own: what it starts can be
+// stopped with it, and has no terminal to wait for an answer on.
 func wait(cmd *exec.Cmd, limit time.Duration) error {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// The group no longer gets the terminal's signals, so they are passed on.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.WaitDelay = time.Second // something that is left can hold the output
+	// The session does not get the terminal's signals, so they are passed on.
 	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
 	if !signal.Ignored(syscall.SIGHUP) {
 		signals = append(signals, syscall.SIGHUP)
@@ -111,19 +112,17 @@ func wait(cmd *exec.Cmd, limit time.Duration) error {
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	late := time.After(limit)
+	late := time.NewTimer(limit)
+	defer late.Stop()
 	for {
 		select {
 		case err := <-done:
 			return err
 		case s := <-got:
 			syscall.Kill(-cmd.Process.Pid, s.(syscall.Signal))
-		case <-late:
+		case <-late.C:
 			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			select {
-			case <-done:
-			case <-time.After(time.Second): // something left the group and holds the output
-			}
+			<-done
 			return fmt.Errorf("did not finish within %s", limit)
 		}
 	}

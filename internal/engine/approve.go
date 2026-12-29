@@ -145,7 +145,18 @@ func Approve(ctx context.Context, root, goalID string, in io.Reader, out io.Writ
 	if recheck {
 		kind = "task"
 	}
-	ev, checkErr := gate.Check(ctx, r, g, cfg, gate.CheckSpec{Kind: kind, Command: task.Check, Commit: commit, Timeout: g.CheckTimeout, Log: log})
+	// The old approval is still in force, and the check can run an agent's code.
+	before, _ := s.ApprovalBytes() // nil if there is none
+	var forged error
+	onEnd := func() {
+		if now, _ := s.ApprovalBytes(); !bytes.Equal(now, before) {
+			forged = void(s, goalID, nil)
+		}
+	}
+	ev, checkErr := gate.Check(ctx, r, g, cfg, gate.CheckSpec{Kind: kind, Command: task.Check, Commit: commit, Timeout: g.CheckTimeout, Log: log, OnEnd: onEnd})
+	if forged != nil {
+		return errors.Join(forged, checkErr)
+	}
 	// Through the handle: the check could have put something else at its path.
 	output, err := io.ReadAll(io.NewSectionReader(log, 0, math.MaxInt64))
 	if err != nil {

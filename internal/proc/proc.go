@@ -37,6 +37,7 @@ type Cmd struct {
 	Stdin   string
 	Out     *os.File // stdout and stderr; nil discards
 	OnStart func(pid int)
+	OnEnd   func() // once started, called when the group has been stopped, before Run returns
 }
 
 // Run returns the exit code, or -1 and ctx.Err() if ctx ended before the command
@@ -64,6 +65,9 @@ func Run(ctx context.Context, c Cmd) (int, error) {
 	cmd.WaitDelay = pipeWait // an escaped child may hold the stdin pipe open
 	if err := cmd.Start(); err != nil {
 		return -1, err
+	}
+	if c.OnEnd != nil {
+		defer c.OnEnd()
 	}
 	pid := cmd.Process.Pid
 	if c.OnStart != nil {

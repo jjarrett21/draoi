@@ -760,6 +760,30 @@ func TestApprove_RemovingTheOldApprovalFails(t *testing.T) {
 	intact(t, root, approval, head)
 }
 
+// The check of an approval can run an agent's code too.
+func TestApprove_ForgedApprovalIsRemoved(t *testing.T) {
+	t.Parallel()
+	for name, sabotage := range map[string]string{
+		"check fails to run": "echo >> .draoi/goals/g/approval.json; chmod 000 .git/worktrees",
+		"check runs":         "echo >> .draoi/goals/g/approval.json",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, _, _, head := reapproval(t, sabotage)
+			t.Cleanup(func() { os.Chmod(filepath.Join(root, ".git/worktrees"), 0o755) })
+			_, err := approve(root, "y\n")
+			if !errors.Is(err, ErrVoided) {
+				t.Errorf("err = %v", err)
+			}
+			notApproved(t, root)
+			os.Chmod(filepath.Join(root, ".git/worktrees"), 0o755)
+			if got := git(t, root, "rev-parse", branch); got != head {
+				t.Errorf("the branch moved to %s", got)
+			}
+		})
+	}
+}
+
 func TestApprove_MovingTheBranchFails(t *testing.T) {
 	t.Parallel()
 	root, _, approval, head := reapproval(t, "touch .git/refs/heads/draoi/g.lock")

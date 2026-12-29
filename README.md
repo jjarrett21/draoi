@@ -49,7 +49,7 @@ That output goes into the second attempt's prompt. The second scripted attempt f
 
 Draoi never merges or pushes. Your checkout is left as it was, apart from Draoi's files under `.draoi/`. Look over the branch and merge it yourself.
 
-If the files you approved change, `run` stops until you approve again. Once setup, an agent or a check has run, Draoi looks again before the run ends. If something else has moved the goal branch or changed the saved approval, it removes the approval and exits with code 2. Read the files before you approve again.
+If the files you approved change, `run` stops until you approve again. Once setup, an agent or a check has run, Draoi looks again before the run ends. If something else has moved the goal branch or changed the saved approval, it removes the approval and exits with code 2. It also compares the saved approval as soon as each of those processes ends. Read the files before you approve again.
 
 If a run is killed, the next `run` stops what was left running and carries on. If it finds that the goal branch is not where the killed run could have left it, it removes the approval too.
 
@@ -174,7 +174,7 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 - It does not check remotes, credentials, aliases, or hooks in `.git/hooks`. A hook that an agent leaves there runs the next time you use git yourself.
 - An agent that kills Draoi during its attempt can still forge the local approval, because it runs as you. After any run that did not end by itself or with one Ctrl-C, including `kill -9`, read the approved files on `draoi/<goal>` before running again.
 - An agent can also forge the approval of another goal in the same repo. Draoi warns when another goal's approval or branch changed during a run, but cannot tell whether that was you.
-- Removing the approval can fail, for example if the file was made immutable. Draoi says so. Do not run again until you have deleted it.
+- Removing the approval can fail, for example if the file was made immutable or given an access control list. Draoi says so. Do not run again until you have deleted it.
 
 **What a pass can hide**
 
@@ -190,6 +190,7 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 
 **Git**
 
+- Git filters, ssh and signing that prompt on the terminal do not work during Draoi commands. Use an ssh agent or a keychain.
 - The settings check covers the repo's `core`, `filter`, `diff`, `merge`, `include`, `submodule` and `extensions` settings, `.git/info/attributes` and `.git/info/exclude`. It does not cover your global git config, or the default global ignore and attributes files. A file named by `core.excludesFile` or `core.attributesFile` is covered.
 - A `setup` command that changes those settings can stop a run.
 - When the goal check fails, the goal is blocked, but `draoi/<goal>` already holds the work that passed the task check.

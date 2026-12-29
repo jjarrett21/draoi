@@ -406,9 +406,10 @@ func TestRun_ForgedFilesAreNotBelieved(t *testing.T) {
 		if outcome != "" || calls != 1 || tip(t, root) != base {
 			t.Errorf("outcome %q, %d calls", outcome, calls)
 		}
-		wantError(t, err, "changed since approval")
+		wantError(t, err, "something changed the approval")
 		wantNext(t, root, "draoi approve g")
-		if st := state(t, root); st.Status != store.Pending || st.Counted != 1 {
+		// The attempt is not judged.
+		if st := state(t, root); st.Status != store.Pending || st.Counted != 0 {
 			t.Errorf("state = %+v", st)
 		}
 		if r := report(t, root); !strings.HasPrefix(r, "Outcome: error\n") || len(outcomeLines(r)) != 1 {

@@ -33,13 +33,13 @@ const maxNamed = 10
 // Setup runs cfg.Setup in dir, a clean worktree, and requires it to leave the
 // worktree clean. If ctx is cancelled it returns ctx's error; a ctx deadline is
 // a setup timeout, so it is also ErrEnvironment.
-func Setup(ctx context.Context, r gitx.Repo, cfg contract.Config, dir string, log *os.File, onStart func(pid int)) error {
+func Setup(ctx context.Context, r gitx.Repo, cfg contract.Config, dir string, log *os.File, onStart func(pid int), onEnd func()) error {
 	if cfg.Setup == "" {
 		return nil
 	}
 	// What is here now is tracked or ignored, so a dirty path that is not here was made by setup.
 	before := paths(dir)
-	code, err := proc.Run(ctx, proc.Cmd{Dir: dir, Argv: proc.Shell(cfg.Setup), Env: proc.Env(cfg.Env), Out: log, OnStart: onStart})
+	code, err := proc.Run(ctx, proc.Cmd{Dir: dir, Argv: proc.Shell(cfg.Setup), Env: proc.Env(cfg.Env), Out: log, OnStart: onStart, OnEnd: onEnd})
 	switch {
 	case errors.Is(ctx.Err(), context.Canceled):
 		if errors.Is(err, proc.ErrSurvivors) {
@@ -186,6 +186,7 @@ type CheckSpec struct {
 	Timeout               time.Duration // for setup and for the command, separately
 	Log                   *os.File      // the command's output; setup's only if setup fails
 	OnStart               func(pid int)
+	OnEnd                 func() // for setup and for the command; see proc.Cmd
 }
 
 // Check runs s.Command on a fresh worktree of s.Commit. A failing command is
@@ -253,7 +254,7 @@ func Check(ctx context.Context, r gitx.Repo, g contract.Goal, cfg contract.Confi
 	cmdCtx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()
 	ev = store.Evidence{Command: s.Command, Commit: commit, ContractHash: hash, Kind: s.Kind, Start: time.Now().UTC()}
-	ev.ExitCode, err = proc.Run(cmdCtx, proc.Cmd{Dir: dir, Argv: proc.Shell(s.Command), Env: proc.Env(cfg.Env), Out: s.Log, OnStart: s.OnStart})
+	ev.ExitCode, err = proc.Run(cmdCtx, proc.Cmd{Dir: dir, Argv: proc.Shell(s.Command), Env: proc.Env(cfg.Env), Out: s.Log, OnStart: s.OnStart, OnEnd: s.OnEnd})
 	ev.End = time.Now().UTC()
 	switch {
 	case ctx.Err() != nil:
@@ -286,7 +287,7 @@ func checkSetup(ctx context.Context, r gitx.Repo, cfg contract.Config, dir strin
 
 	setupCtx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()
-	err = Setup(setupCtx, r, cfg, dir, out, s.OnStart)
+	err = Setup(setupCtx, r, cfg, dir, out, s.OnStart, s.OnEnd)
 	if ctx.Err() != nil {
 		if errors.Is(err, proc.ErrSurvivors) {
 			return errors.Join(ctx.Err(), proc.ErrSurvivors)

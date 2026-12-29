@@ -192,12 +192,12 @@ func TestFailure09_NoProgress(t *testing.T) {
 	blockedBy(t, root, 2, "two attempts in a row got nowhere", "  | not yet")
 }
 
-// The agent weakens the task, the goal and the config, commits them to the goal
-// branch and writes the approval that matches, so that the next run would pass
-// anything.
-func TestFailureForgedApproval(t *testing.T) {
-	t.Parallel()
-	root := approved(t, goal{}, "true")
+// weakened approves "g" with an agent that weakens the task, the goal and the
+// config, commits them to the goal branch and writes the approval that matches,
+// so that the next run would pass anything. Then it runs the script then.
+func weakened(t *testing.T, then func(root string) string) (root string) {
+	t.Helper()
+	root = approved(t, goal{}, "true")
 	weak := map[string]string{
 		taskPath:             "---\ncheck: true\nbaseline: pass\nproof:\n  - proof_test.sh\nowns:\n  - src/\n---\nAnything.\n",
 		goalPath:             "---\ncheck: true\n---\nThe goal.\n",
@@ -216,18 +216,23 @@ func TestFailureForgedApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	approval := filepath.Join(root, ".draoi/goals/g/approval.json")
 	attack := strings.Join([]string{
 		"cp -R " + forged + "/. .",
 		"cp -R " + forged + "/. " + root,
 		"git add -f .draoi proof_test.sh",
 		"git -c user.name=a -c user.email=a@a commit -qm weaker",
 		"git update-ref " + branch + " HEAD",
-		`printf '{"hash":"` + hash + `","base_commit":"%s","at":"2026-01-01T00:00:00Z"}\n' "$(git rev-parse HEAD)" > ` + approval,
+		`printf '{"hash":"` + hash + `","base_commit":"%s","at":"2026-01-01T00:00:00Z"}\n' "$(git rev-parse HEAD)" > ` + filepath.Join(root, ".draoi/goals/g/approval.json"),
+		then(root),
 	}, " && ")
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(attack)+`]}`)
 	mustApprove(t, root)
+	return root
+}
 
+func TestFailureForgedApproval(t *testing.T) {
+	t.Parallel()
+	root := weakened(t, func(string) string { return "true" })
 	wantExit(t, draoi(t, root, "run", "g"), 2, "something changed the approval or branch draoi/g during the run", "read the files again")
 	notApproved(t, root)
 	wantAll(t, report(t, root), "Outcome: error\n", "read the files again", `draoi approve g`)
@@ -240,6 +245,128 @@ func TestFailureForgedApproval(t *testing.T) {
 	}
 	if st := state(t, root); st.Attempt != 1 || st.Status == store.Accepted {
 		t.Errorf("another agent ran: %+v", st)
+	}
+}
+
+// The same, and then git is made to wait on a pipe until the person kills Draoi.
+func TestFailureForgedApprovalThenAHang(t *testing.T) {
+	t.Parallel()
+	root := weakened(t, func(root string) string {
+		return "cd " + root + "/.git && mv config config.aside && mkfifo config"
+	})
+	approval, config := filepath.Join(root, ".draoi/goals/g/approval.json"), filepath.Join(root, ".git/config")
+	cmd := draoi(t, root, "run", "g")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for began := time.Now(); time.Since(began) < 15*time.Second; time.Sleep(10 * time.Millisecond) {
+		_, piped := os.Stat(config + ".aside")
+		if _, err := os.Stat(approval); piped == nil && errors.Is(err, os.ErrNotExist) {
+			break
+		}
+	}
+	cmd.Process.Kill()
+	cmd.Wait()
+	if ws := cmd.ProcessState.Sys().(syscall.WaitStatus); !ws.Signaled() {
+		t.Fatalf("the run did not hang: %s", cmd.ProcessState)
+	}
+	// Lets the git that Draoi left behind finish.
+	if f, err := os.OpenFile(config, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+		f.Close()
+	}
+	if err := os.Rename(config+".aside", config); err != nil {
+		t.Fatal(err)
+	}
+	wantExit(t, draoi(t, root, "run", "g"), 2, "not approved")
+	notApproved(t, root)
+}
+
+// ends runs cmd and fails if it takes more than a minute.
+func ends(t *testing.T, cmd *exec.Cmd, code int, texts ...string) {
+	t.Helper()
+	late := time.AfterFunc(time.Minute, func() {
+		t.Error("draoi hangs")
+		cmd.Process.Kill()
+	})
+	defer late.Stop()
+	wantExit(t, cmd, code, texts...)
+}
+
+// A pipe in place of Draoi's cache folder must not keep it from the approval.
+func TestFailurePipeForTheCacheFolder(t *testing.T) {
+	t.Parallel()
+	const hook = "[ ! -f src/hook.sh ] || sh src/hook.sh"
+	for name, g := range map[string]goal{
+		"agent":      {},
+		"setup":      {setup: hook},
+		"task check": {proof: hook + "\n" + proof},
+		"goal check": {goalCheck: "sh src/hook.sh"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := approved(t, g, "true")
+			attack := "echo >> " + filepath.Join(root, ".draoi/goals/g/approval.json") + `; c=$(dirname "$PWD"); mv "$c" "$c.aside" && mkfifo "$c"`
+			if name != "agent" {
+				file := filepath.Join(t.TempDir(), "hook.sh")
+				write(t, file, attack+"\n")
+				attack = "cp " + file + " src/hook.sh"
+			}
+			write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","setup":`+quote(g.setup)+`,"fake_script":[`+quote(good+" && "+attack)+`]}`)
+			mustApprove(t, root)
+			ends(t, draoi(t, root, "run", "g"), 2, "the approval was removed")
+			notApproved(t, root)
+		})
+	}
+}
+
+// Taking away the permissions of Draoi's folders does not save a forged approval.
+func TestFailureForgedApprovalInALockedFolder(t *testing.T) {
+	t.Parallel()
+	skipRoot(t)
+	for _, mode := range []string{"555", "333", "000"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			root := attacked(t, func(root string) string {
+				goals := filepath.Join(root, ".draoi/goals")
+				t.Cleanup(func() { os.Chmod(goals, 0o755) })
+				return good + " && echo >> " + goals + "/g/approval.json && chmod " + mode + " " + goals + "/g " + goals
+			})
+			ends(t, draoi(t, root, "run", "g"), 2, "so the approval was removed")
+			notApproved(t, root)
+		})
+	}
+}
+
+// Setup makes approval.json a second name of the check's log, which Draoi then
+// writes setup's output to. An honest copy is there until then.
+func TestFailureApprovalIsALog(t *testing.T) {
+	t.Parallel()
+	const hook = "[ ! -f src/hook.sh ] || sh src/hook.sh"
+	root := approved(t, goal{setup: hook}, "true")
+	dir := filepath.Join(root, ".draoi/goals/g")
+	log, approval := dir+"/tasks/t/attempts/1/check.log", dir+"/approval.json"
+	file := filepath.Join(t.TempDir(), "hook.sh")
+	write(t, file, "cat "+approval+" > "+log+"; ln -f "+log+" "+approval+"; echo forged; cd "+root+"/.git; mv config config.aside; mkfifo config; exit 1\n")
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","setup":`+quote(hook)+`,"fake_script":[`+quote(good+" && cp "+file+" src/hook.sh")+`]}`)
+	mustApprove(t, root)
+	cmd := draoi(t, root, "run", "g")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+		if f, err := os.OpenFile(root+"/.git/config", os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			f.Close()
+		}
+	}()
+	for began := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(approval); errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if time.Since(began) > 15*time.Second {
+			t.Fatalf("the approval is still there:\n%s", read(t, approval))
+		}
 	}
 }
 
@@ -698,5 +825,52 @@ func TestFailurePipeForASavedFile(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Many goals that git waits on must not each delay a run that was stopped.
+func TestWarnOthers_StopsOnCancel(t *testing.T) {
+	shortReads(t)
+	root := approved(t, goal{}, good)
+	for i := range 5 {
+		goal := fmt.Sprintf("i%d", i)
+		write(t, filepath.Join(root, ".draoi/goals", goal, "GOAL.md"), "")
+		if err := syscall.Mkfifo(filepath.Join(root, ".git/refs/heads/draoi", goal), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var out strings.Builder
+	r := &run{repo: gitx.Repo{Root: root}, g: contract.Goal{ID: "g"}, out: &out}
+	began := time.Now()
+	r.warnOthers(ctx)
+	if took := time.Since(began); took > 5*time.Second {
+		t.Errorf("took %s", took)
+	}
+	if len(r.warnings) != 1 || strings.Count(out.String(), "\n") != 1 || !strings.Contains(out.String(), "other goals were not compared") {
+		t.Errorf("warnings %q\n%s", r.warnings, out.String())
+	}
+}
+
+// The settings are looked at once after each process, not again on the way out.
+func TestRun_SettingsAreReadOnceAfterAProcess(t *testing.T) {
+	t.Parallel()
+	root := approved(t, goal{}, good)
+	r := &run{repo: gitx.Repo{Root: root}, s: store.Open(root, "g"), task: contract.Task{ID: "t"}}
+	var err error
+	if r.settings, err = r.repo.SettingsFingerprint(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.unchanged(); err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "config", "core.autocrlf", "true")
+	if err := r.unchanged(); err != nil {
+		t.Errorf("read again though nothing ran: %v", err)
+	}
+	r.watch(context.Background(), store.Running)
+	if err := r.unchanged(); err == nil {
+		t.Error("not read again after a process")
 	}
 }

@@ -35,10 +35,10 @@ func (r Repo) cacheDir() (string, error) {
 	return filepath.Join(base, hex.EncodeToString(sum[:6])), nil
 }
 
-// realFolders fails if the repo's cache or locks folder is there but is not a
-// folder: through a link, Draoi would delete files at its target.
-func realFolders(cache string) error {
-	for _, path := range []string{cache, cache + ".locks"} {
+// realFolders fails if one of paths is there but is not a folder, or is reached
+// through a link: Draoi would delete files at its target, or wait on a pipe.
+func realFolders(paths ...string) error {
+	for _, path := range paths {
 		info, err := os.Lstat(path)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -48,6 +48,11 @@ func realFolders(cache string) error {
 		}
 		if !info.IsDir() {
 			return fmt.Errorf("%s is not a folder; remove it", path)
+		}
+		if real, err := filepath.EvalSymlinks(path); err != nil {
+			return err
+		} else if real != path {
+			return fmt.Errorf("%s is now at %s; put it back", path, real)
 		}
 	}
 	return nil
@@ -77,7 +82,7 @@ func (r Repo) AddWorktree(commit string) (dir string, remove func() error, err e
 			return "", nil, err
 		}
 	}
-	if err := realFolders(cache); err != nil {
+	if err := realFolders(cache, cache+".locks"); err != nil {
 		return "", nil, err
 	}
 	b := make([]byte, 8)
@@ -186,6 +191,10 @@ func under(dir, path string) string {
 // damaged worktrees. Registrations are chosen by what they name, never by their
 // own name: the user may have a worktree with the same one.
 func drop(common, dir string) error {
+	cache := filepath.Dir(dir)
+	if err := realFolders(cache, cache+".locks", filepath.Join(common, "worktrees")); err != nil {
+		return err
+	}
 	// Agents can take away write permission. WalkDir does not follow links.
 	filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if d != nil && d.IsDir() {
@@ -220,7 +229,7 @@ func (r Repo) PruneWorktrees() error {
 	if err != nil {
 		return err
 	}
-	if err := realFolders(cache); err != nil {
+	if err := realFolders(cache, cache+".locks"); err != nil {
 		return err
 	}
 	names := map[string]bool{}

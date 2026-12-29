@@ -548,3 +548,24 @@ esac`)
 		})
 	}
 }
+
+// OnEnd is called once, after the group is gone, however the command ended.
+func TestRun_OnEnd(t *testing.T) {
+	for name, script := range map[string]string{"exits": "sleep 30 & exit 3", "timeout": "sleep 30 & wait"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			var pgid, ended int
+			Run(ctx, Cmd{Argv: Shell(script), OnStart: func(pid int) { pgid = pid }, OnEnd: func() {
+				ended++
+				if pids, err := live(pgid); err != nil || len(pids) > 0 {
+					t.Errorf("still alive: %v, %v", pids, err)
+				}
+			}})
+			if ended != 1 {
+				t.Errorf("called %d times", ended)
+			}
+		})
+	}
+	Run(context.Background(), Cmd{Argv: []string{"/nonexistent"}, OnEnd: func() { t.Error("called for a command that did not start") }})
+}

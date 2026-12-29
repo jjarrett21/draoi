@@ -18,6 +18,7 @@ type Request struct {
 	BudgetUSD   float64 // remaining; 0 = no limit
 	Log         *os.File
 	OnStart     func(pid int)
+	OnEnd       func() // see proc.Cmd
 }
 
 // Result is what a run cost. It is read even when Run returns an error.

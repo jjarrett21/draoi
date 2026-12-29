@@ -1115,6 +1115,7 @@ func TestCacheFolderReplacedByLink(t *testing.T) {
 			if err := os.Symlink(target, folder); err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { os.Remove(folder) }) // the worktree's cleanup refuses it
 			if err := r.PruneWorktrees(); err == nil {
 				t.Error("PruneWorktrees accepted a link")
 			}
@@ -1303,5 +1304,85 @@ func TestSettingsFingerprint_NotARegularFile(t *testing.T) {
 			t.Errorf("%s: %v", key, err)
 		}
 		git(t, r.Root, "config", "--unset", key)
+	}
+}
+
+// Cleanup neither waits on what was put in place of Draoi's folders nor deletes
+// anything through it.
+func TestRemove_ReplacedFolders(t *testing.T) {
+	for _, folder := range []string{"cache", "locks", "registrations", "parent of the cache"} {
+		for _, with := range []string{"pipe", "link"} {
+			t.Run(folder+" "+with, func(t *testing.T) {
+				r := newRepo(t)
+				head, err := r.Head()
+				if err != nil {
+					t.Fatal(err)
+				}
+				dir, remove, err := r.AddWorktree(head)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cache, name := filepath.Dir(dir), filepath.Base(dir)
+				at := map[string]string{
+					"cache": cache, "locks": cache + ".locks",
+					"registrations":       filepath.Join(r.Root, ".git/worktrees"),
+					"parent of the cache": filepath.Dir(cache),
+				}[folder]
+				aside := at + ".aside"
+				if err := os.Rename(at, aside); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					os.Remove(at)
+					os.Rename(aside, at)
+				})
+				if with == "pipe" {
+					err = syscall.Mkfifo(at, 0o600)
+				} else {
+					err = os.Symlink(aside, at)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				before, err := os.ReadDir(aside)
+				if err != nil {
+					t.Fatal(err)
+				}
+				done := make(chan error, 1)
+				go func() { done <- remove() }()
+				select {
+				case err := <-done:
+					if err == nil {
+						t.Error("no error")
+					}
+				case <-time.After(10 * time.Second):
+					unblock(at)
+					t.Fatal("blocked")
+				}
+				after, err := os.ReadDir(aside)
+				if err != nil || len(after) != len(before) {
+					t.Errorf("%s went from %v to %v, %v", aside, before, after, err)
+				}
+				if folder == "parent of the cache" {
+					if _, err := os.Stat(filepath.Join(aside, filepath.Base(cache), name)); err != nil {
+						t.Errorf("deleted through the link: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A process that left git's group and holds its output does not keep the call.
+func TestRun_OutputHeldByAnotherProcess(t *testing.T) {
+	r := newRepo(t)
+	work := WorkLimit
+	WorkLimit = 2 * time.Second
+	t.Cleanup(func() { WorkLimit = work })
+	began := time.Now()
+	// set -m gives the background job a group of its own.
+	_, err := r.git("-c", "alias.hang=!set -m; { for i in 1 2 3 4 5 6 7 8; do echo x >&2; sleep 1; done; } & sleep 30", "hang")
+	if err == nil || time.Since(began) > 6*time.Second {
+		t.Errorf("after %s: %v", time.Since(began), err)
 	}
 }

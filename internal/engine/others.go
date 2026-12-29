@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,8 +25,9 @@ func replaced(path string) bool {
 	return err == nil && !info.IsDir()
 }
 
-// others reads every other goal under .draoi/goals, and those in known.
-func (r *run) others(known map[string]other) map[string]other {
+// others reads every other goal under .draoi/goals, and those in known. It
+// returns nil if ctx ended first.
+func (r *run) others(ctx context.Context, known map[string]other) map[string]other {
 	var names []string
 	for goal := range known {
 		names = append(names, goal)
@@ -42,6 +44,9 @@ func (r *run) others(known map[string]other) map[string]other {
 		if goal == r.g.ID || !contract.ValidName(goal) {
 			continue
 		}
+		if ctx.Err() != nil {
+			return nil
+		}
 		approval, err := store.Open(r.repo.Root, goal).ApprovalBytes()
 		if err != nil {
 			approval = nil
@@ -50,6 +55,9 @@ func (r *run) others(known map[string]other) map[string]other {
 		if err != nil {
 			tip = ""
 		}
+		if ctx.Err() != nil {
+			return nil // an interrupt also reaches git
+		}
 		found[goal] = other{string(approval), tip, replaced(goals) || replaced(filepath.Join(goals, goal))}
 	}
 	return found
@@ -57,8 +65,16 @@ func (r *run) others(known map[string]other) map[string]other {
 
 // warnOthers says which other goals changed since the run started. Nothing is
 // removed: the person may have been working on them.
-func (r *run) warnOthers() {
-	now := r.others(r.atStart)
+func (r *run) warnOthers(ctx context.Context) {
+	warn := func(warning string) {
+		r.warnings = append(r.warnings, warning)
+		fmt.Fprintf(r.out, "warning: %s\n", warning)
+	}
+	now := r.others(ctx, r.atStart)
+	if now == nil {
+		warn("the run was stopped, so other goals were not compared with what they were when it started.")
+		return
+	}
 	goals := make([]string, 0, len(now))
 	for goal := range now {
 		goals = append(goals, goal)
@@ -68,8 +84,6 @@ func (r *run) warnOthers() {
 		if now[goal] == r.atStart[goal] {
 			continue
 		}
-		warning := fmt.Sprintf("goal %s: its approval or branch draoi/%s changed while this run was going. Unless you did that yourself, read its files and approve it again before you run it.", goal, goal)
-		r.warnings = append(r.warnings, warning)
-		fmt.Fprintf(r.out, "warning: %s\n", warning)
+		warn(fmt.Sprintf("goal %s: its approval or branch draoi/%s changed while this run was going. Unless you did that yourself, read its files and approve it again before you run it.", goal, goal))
 	}
 }

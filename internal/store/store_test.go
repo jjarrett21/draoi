@@ -597,3 +597,30 @@ func TestLock_SecondFails(t *testing.T) {
 	}
 	unlock()
 }
+
+// Only a small file with one name is read as an approval.
+func TestApprovalBytes_Refuses(t *testing.T) {
+	s := Open(t.TempDir(), "g")
+	if err := s.SaveApproval(Approval{Hash: "h"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApprovalBytes(); err != nil {
+		t.Fatal(err)
+	}
+	other := s.approvalFile() + ".other"
+	if err := os.Link(s.approvalFile(), other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApprovalBytes(); err == nil {
+		t.Error("read a file with two names")
+	}
+	if err := os.Remove(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(s.approvalFile(), 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApprovalBytes(); err == nil {
+		t.Error("read a huge file")
+	}
+}

@@ -15,7 +15,7 @@ func (f fake) Run(ctx context.Context, r Request) (Result, error) {
 	if i < 0 {
 		return Result{}, fmt.Errorf("%w: no script for attempt %d", ErrUnavailable, r.Attempt)
 	}
-	code, err := proc.Run(ctx, proc.Cmd{Dir: r.Dir, Argv: proc.Shell(f[i]), Env: r.Env, Out: r.Log, OnStart: r.OnStart})
+	code, err := proc.Run(ctx, proc.Cmd{Dir: r.Dir, Argv: proc.Shell(f[i]), Env: r.Env, Out: r.Log, OnStart: r.OnStart, OnEnd: r.OnEnd})
 	switch {
 	case ctx.Err() != nil && err != nil:
 		return Result{}, err
