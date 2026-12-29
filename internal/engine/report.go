@@ -24,7 +24,7 @@ type checked struct {
 // tried is one attempt of this run.
 type tried struct {
 	n           int
-	agent       contract.Agent
+	agent       string
 	result, why string
 }
 
@@ -48,8 +48,8 @@ func (r *run) report(outcome Outcome, failed error) error {
 		case r.held:
 			next = fmt.Sprintf("branch draoi/%s already holds work that passed the task check; %s", r.g.ID, next)
 		}
-		// Over a limit, approving would keep it.
-		if limit, _ := r.spent(); limit == "" && r.judging && !r.moved && errors.Is(failed, gate.ErrEnvironment) {
+		// Else approving would keep it.
+		if limit, _ := r.spent(); limit == "" && !r.st.OverLimit && r.judging && !r.moved && errors.Is(failed, gate.ErrEnvironment) {
 			next += fmt.Sprintf(", or run \"draoi approve %s\", which drops that attempt and starts again", r.g.ID)
 		}
 	case outcome == Accepted:
@@ -127,8 +127,12 @@ func (r *run) report(outcome Outcome, failed error) error {
 		fmt.Fprintln(&b, r.note)
 	}
 	for _, t := range r.tries {
-		agentLog := filepath.Join(r.s.AttemptDir(r.task.ID, t.n), "agent.log")
-		fmt.Fprintf(&b, "- attempt %d: %s\n  agent: %s\n  agent log: %s\n", t.n, t.result, brief(t.agent), name(agentLog))
+		fmt.Fprintf(&b, "- attempt %d: %s\n  agent: %s", t.n, t.result, name(t.agent))
+		if t.n == r.st.KeptAs { // so no agent ran under its number
+			b.WriteString(", before the approval\n")
+		} else {
+			fmt.Fprintf(&b, "\n  agent log: %s\n", name(filepath.Join(r.s.AttemptDir(r.task.ID, t.n), "agent.log")))
+		}
 		if t.why != "" {
 			b.WriteString(block([]byte(t.why)))
 		}

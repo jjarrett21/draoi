@@ -150,7 +150,10 @@ func (r *run) standing() (status, next string, err error) {
 		if r.st.Status == store.Verifying && !r.g.ReviewOff && limit != "" && r.waits() {
 			return fmt.Sprintf("attempt %d waits for its review, out of budget: %s is reached", r.st.Attempt, limit), r.raise(limit, true), nil
 		}
-		if r.st.PID == 0 && r.st.OverLimit && r.st.Kept != "" && !r.waits() {
+		if r.st.PID == 0 && r.st.Kept != "" && !r.waits() {
+			if at, err := r.repo.Resolve(r.attemptRef(r.st.Attempt)); err != nil || at != r.st.Kept {
+				return fmt.Sprintf("attempt %d does not hold the work that the approval kept", r.st.Attempt), run, nil
+			}
 			return fmt.Sprintf("attempt %d holds work kept from before the approval, and is to be judged again", r.st.Attempt), run, nil
 		}
 		if r.st.PID == 0 && !r.st.Baseline && cleared(r.reviews, r.st.Attempt) != "" {

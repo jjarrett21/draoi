@@ -66,11 +66,15 @@ type TaskState struct {
 	Waived string `json:"waived"`
 	// The last attempt number used, if a waiver made Attempt an earlier one again.
 	Used int `json:"used"`
-	// A limit ended the run after Attempt passed its check, or Kept has not run yet: the
-	// next approval can keep the work.
+	// A limit ended a run after Attempt passed its check, or an approval kept it, and no
+	// run has failed on it since: the next approval can keep the work.
 	OverLimit bool `json:"over_limit"`
 	// The commit that an approval made of earlier finished work, which is to be judged.
 	Kept string `json:"kept"`
+	// Its number, and who made it. These two stay until the next approval.
+	KeptAs int    `json:"kept_as"`
+	KeptBy string `json:"kept_by"`
+	MadeBy string `json:"made_by"` // the agent of the last attempt that was started
 }
 
 // LastNumber is the last attempt number used, which no later attempt may have.
@@ -242,7 +246,7 @@ func (s *Store) LoadTask(task string) (TaskState, error) {
 	path := s.stateFile(task)
 	// The first three were kept here before there was a Record, and an older
 	// version saved none of the others.
-	st, err := load[TaskState](path, "tip", "head", "head_branch", "takeover", "last_findings", "waived", "used", "over_limit", "kept")
+	st, err := load[TaskState](path, "tip", "head", "head_branch", "takeover", "last_findings", "waived", "used", "over_limit", "kept", "kept_as", "kept_by", "made_by")
 	if errors.Is(err, fs.ErrNotExist) {
 		return TaskState{Status: Pending}, nil
 	}

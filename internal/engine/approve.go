@@ -169,10 +169,14 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		fmt.Fprintln(&shown, "\nwarning: the accepted work has no review on record. If its check still passes, a yes accepts it without one.")
 	}
 	// The state, approval and evidence as they are before anything runs.
-	was := &run{repo: r, s: s, g: g, cfg: cfg, task: task, st: state, before: state.ElapsedSec, began: time.Now()}
+	was := &run{repo: r, s: s, g: g, cfg: cfg, task: task, st: state, reviews: reviews, before: state.ElapsedSec, began: time.Now()}
 	work, why := was.finished(files, removed, old, modes)
 	if work != "" || why != "" {
-		fmt.Fprintf(&shown, "\nAttempt %d passed its check before a limit ended the run. ", state.Attempt)
+		history := "passed its check before a limit ended the run"
+		if state.Kept != "" {
+			history = "holds work kept from an earlier approval"
+		}
+		fmt.Fprintf(&shown, "\nAttempt %d %s. ", state.Attempt, history)
 		if work != "" {
 			fmt.Fprintf(&shown, "A yes keeps its work, commit %s. The next run puts it through everything again, before any builder starts.\n", work)
 		} else {
@@ -332,7 +336,14 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		// A process that could not be stopped stays recorded.
 		state = store.TaskState{Status: store.Pending, Attempt: state.LastNumber(), LeftPID: state.LeftPID, LeftPIDStart: state.LeftPIDStart}
 		if number > 0 {
-			state.Status, state.Attempt, state.Kept, state.OverLimit = store.Verifying, number, work, true
+			state.Status, state.Attempt, state.OverLimit = store.Verifying, number, true
+			state.Kept, state.KeptAs, state.KeptBy = work, number, was.st.MadeBy
+			if was.st.KeptAs == was.st.Attempt {
+				state.KeptBy = was.st.KeptBy
+			}
+			if state.KeptBy == "" { // the state is from an older version
+				state.KeptBy = "not on record"
+			}
 		}
 		reviews = store.Reviews{}
 		err = errors.Join(s.SaveTask(task.ID, state), s.SaveReviews(task.ID, reviews))
@@ -371,14 +382,15 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 // finished is the commit of an attempt that passed its check under the old approval, on
 // top of base, before a limit ended the run, if files change nothing that it was built
 // or checked with. why says what keeps such work from being used. Both are "" if there is
-// none. What it reads only suggests that the work is finished: the next run judges it.
+// none, or if a run failed on it since and no approval had kept it. What it reads only
+// suggests that the work is finished: the next run judges it.
 func (r *run) finished(files []file, removed []string, base string, modes bool) (commit, why string) {
 	if r.st.Status != store.Verifying || r.st.Baseline {
 		return "", ""
 	}
 	var err error
 	if r.approval, err = r.s.LoadApproval(); err != nil || r.approval.BaseCommit != base {
-		if !r.st.OverLimit {
+		if !r.st.OverLimit && r.st.Kept == "" {
 			return "", ""
 		}
 		return "", fmt.Sprintf("branch draoi/%s is not at a commit that is still approved", r.g.ID)
@@ -389,8 +401,12 @@ func (r *run) finished(files []file, removed []string, base string, modes bool) 
 		limit, _ = before.spent()
 	}
 	switch {
-	case !r.st.OverLimit && limit == "":
+	case !r.st.OverLimit && limit == "" && r.st.Kept == "":
 		return "", ""
+	case !r.st.OverLimit && limit == "":
+		return "", "the last run could not finish judging it"
+	case len(against(r.reviews, r.st.Attempt)) > 0:
+		return "", "these findings speak against it: " + names(against(r.reviews, r.st.Attempt))
 	case err != nil:
 		return "", "the files approved before cannot be read: " + name(err.Error())
 	case len(changed) > 0:
@@ -456,9 +472,14 @@ func lasting(g contract.Goal) contract.Goal {
 	return g
 }
 
-// shared is cfg without the agents.
+// shared is cfg without the agents. A list that is empty is as good as none.
 func shared(cfg contract.Config) contract.Config {
 	cfg.Agent, cfg.Model, cfg.AllowedTools, cfg.FakeScript, cfg.Agents, cfg.Roles = "", "", nil, nil, nil, nil
+	for _, list := range []*[]string{&cfg.Env, &cfg.Protected, &cfg.Risky} {
+		if len(*list) == 0 {
+			*list = nil
+		}
+	}
 	return cfg
 }
 

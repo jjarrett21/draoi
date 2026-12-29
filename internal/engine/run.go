@@ -161,6 +161,9 @@ func Run(ctx context.Context, root, goalID string, personal func() (contract.Per
 
 func (r *run) do(ctx context.Context) (Outcome, error) {
 	outcome, err := r.proceed(ctx)
+	if err != nil && r.judging && ctx.Err() == nil && !gitx.Interrupted(err) {
+		r.st.OverLimit = false // so that an approval drops work that no run gets through
+	}
 	written := true // back from memory, all that a later run believes
 	// Here, so that every way out of the run goes through it.
 	if r.ran {
@@ -429,7 +432,6 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	// Saved before any process starts, so that a kill cannot lose them. What an
 	// earlier run left stands until an approval.
 	r.st.Settings = r.settings
-	r.st.OverLimit = false // so that an approval drops work on which this run fails
 	if noted(r.rec, r.repo.Root) == (headAt{}) {
 		at, err := seeHead(r.repo)
 		if err != nil {
@@ -655,10 +657,11 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	r.st.Attempt, r.st.Status, r.st.Kept = n, store.Running, ""
+	r.st.OverLimit, r.st.MadeBy = false, brief(r.worker())
 	if err := r.save(); err != nil {
 		return "", err
 	}
-	r.tries = append(r.tries, tried{n: n, agent: r.worker(), result: "stopped"})
+	r.tries = append(r.tries, tried{n: n, agent: r.maker(), result: "stopped"})
 	fmt.Fprintf(r.out, "Attempt %d\n", n)
 
 	start := r.tip
@@ -1060,6 +1063,14 @@ func (r *run) worker() contract.Agent {
 	return r.agents.Build
 }
 
+// maker says which agent made the last attempt, also if that was before the approval.
+func (r *run) maker() string {
+	if r.st.KeptAs == r.st.Attempt {
+		return r.st.KeptBy
+	}
+	return brief(r.worker())
+}
+
 // common reports whether two TaskState.LastFindings share an entry.
 func common(a, b string) bool {
 	entries := strings.Split(a, "\n")
@@ -1101,6 +1112,7 @@ func (r *run) fail(v verdict, tree string, timedOut bool) (Outcome, error) {
 	last.result, last.why = "failed", reason
 	r.st.Counted++
 	r.st.Status, r.st.Reason = store.Pending, reason
+	r.st.OverLimit, r.st.Kept = false, "" // a waiver can have it judged again
 	r.st.LastFailure, r.st.LastFailureHash, r.st.LastTree, r.st.LastFindings = text, sum, tree, v.findings
 	r.st.RestartClean, r.st.LastCounted = v.clean, r.st.Attempt
 	if v.clean {

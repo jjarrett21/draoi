@@ -865,7 +865,7 @@ func TestLoad_FreeTextForAHashOrIDRefused(t *testing.T) {
 	}
 }
 
-// An older version saved neither, and Draoi prints the commit in its own words.
+// An older version saved none of them, and Draoi prints the commit in its own words.
 func TestLoadTask_Kept(t *testing.T) {
 	s := open(t.TempDir())
 	if err := s.SaveTask("t", TaskState{Status: Pending, Attempt: 3}); err != nil {
@@ -876,7 +876,7 @@ func TestLoadTask_Kept(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const keys = ",\n  \"over_limit\": false,\n  \"kept\": \"\""
+	const keys = ",\n  \"over_limit\": false,\n  \"kept\": \"\",\n  \"kept_as\": 0,\n  \"kept_by\": \"\",\n  \"made_by\": \"\""
 	if !strings.Contains(string(b), keys) {
 		t.Fatalf("no %q in %s", keys, b)
 	}

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1311,11 +1312,11 @@ func TestApprove_AfterLimit(t *testing.T) {
 		starts = "Attempt 1 passed its check before a limit ended the run. A yes does not use its work"
 		more   = "---\ncheck: true\ngoal_minutes: 90\nattempts: 4\n"
 	)
-	// limited leaves attempt 1 waiting for its review.
-	limited := func(t *testing.T, rev ...string) (root, base, work string) {
+	// limitedAt leaves attempt n waiting for its review.
+	limitedAt := func(t *testing.T, n int, g goal, first, second, rev []string) (root, base, work string) {
 		t.Helper()
 		shortGoal(t, time.Hour)
-		root = reviewed(t, goal{}, list(good, "mkdir -p src && echo x > src/done"), nil, rev)
+		root = reviewed(t, g, first, second, rev)
 		write(t, filepath.Join(root, ".draoi/DOGMA.md"), "Be brief.\n")
 		mustApprove(t, root)
 		// Its builder and the check are over by then, so only the review can meet the limit.
@@ -1323,7 +1324,9 @@ func TestApprove_AfterLimit(t *testing.T) {
 			real, err := agent.New(a)
 			return &spy{fn: func(ctx context.Context, r agent.Request) (agent.Result, error) {
 				res, err := real.Run(ctx, r)
-				goalLimit = func(contract.Goal) time.Duration { return 0 }
+				if r.Attempt == n {
+					goalLimit = func(contract.Goal) time.Duration { return 0 }
+				}
 				return res, err
 			}}, err
 		}
@@ -1332,9 +1335,13 @@ func TestApprove_AfterLimit(t *testing.T) {
 		if err != nil || outcome != OutOfBudget {
 			t.Fatalf("outcome %q, %v", outcome, err)
 		}
-		wantAll(t, report(t, root), "Attempt 1 passed its check and waits for its review", "keeps its work")
+		wantAll(t, report(t, root), fmt.Sprintf("Attempt %d passed its check and waits for its review", n), "keeps its work")
 		goalLimit = func(contract.Goal) time.Duration { return time.Hour }
-		return root, base, git(t, root, "rev-parse", theRef)
+		return root, base, git(t, root, "rev-parse", fmt.Sprintf("refs/draoi/g/t/%d", n))
+	}
+	limited := func(t *testing.T, rev ...string) (root, base, work string) {
+		t.Helper()
+		return limitedAt(t, 1, goal{}, list(good, "mkdir -p src && echo x > src/done"), nil, rev)
 	}
 	raise := func(t *testing.T, root string) { edit(t, goalPath, "---\ncheck: true\n", more)(root) }
 
@@ -1373,6 +1380,7 @@ func TestApprove_AfterLimit(t *testing.T) {
 		mustApprove(t, root)
 		edit(t, goalPath, "attempts: 4\n", "attempts: 5\nreview: off\n")(root)
 		edit(t, ".draoi/config.json", `"takeover":"second"`, `"takeover":"first"`)(root)
+		edit(t, ".draoi/config.json", `"agents":{`, `"protected":[],"agents":{`)(root)
 		wantAll(t, mustApprove(t, root), "The work of attempt 2 is kept as attempt 3")
 		kept := git(t, root, "rev-parse", "refs/draoi/g/t/3")
 		git(t, root, "update-ref", "-d", "refs/draoi/g/t/3")
@@ -1391,6 +1399,30 @@ func TestApprove_AfterLimit(t *testing.T) {
 			t.Errorf("state = %+v", st)
 		}
 	})
+	// Neither says anything against the work.
+	for name, c := range map[string]struct {
+		second string // the reviewer of attempt 2
+		stop   func(t *testing.T, root string)
+	}{
+		"interrupted": {"sleep 30", func(t *testing.T, root string) { stopAt(t, root, "Review of attempt 2") }},
+		"killed": {"kill -9 $PPID", func(t *testing.T, root string) {
+			cmd := draoi(t, root, "run", "g")
+			cmd.Run()
+			if ws := cmd.ProcessState.Sys().(syscall.WaitStatus); !ws.Signaled() {
+				t.Fatalf("not killed: %v", cmd.ProcessState)
+			}
+		}},
+	} {
+		t.Run(name+" on the kept work", func(t *testing.T) {
+			root, _, _ := limited(t, "true", c.second, finds(t))
+			raise(t, root)
+			mustApprove(t, root)
+			c.stop(t, root)
+			edit(t, goalPath, "goal_minutes: 90", "goal_minutes: 95")(root)
+			wantAll(t, mustApprove(t, root), "Attempt 2 holds work kept from an earlier approval. A yes keeps its work", "The work of attempt 2 is kept as attempt 3")
+			wantRun(t, root, Accepted, 0, 0, 1)
+		})
+	}
 	// What fails for another reason than the work is not kept for ever.
 	t.Run("dropped after a run that failed on it", func(t *testing.T) {
 		root, _, _ := limited(t, "true")
@@ -1399,14 +1431,41 @@ func TestApprove_AfterLimit(t *testing.T) {
 		if _, _, _, err := runCrew(t, context.Background(), root); !errors.Is(err, gate.ErrEnvironment) {
 			t.Fatal(err)
 		}
-		wantNext(t, root, "draoi run g")
+		wantNext(t, root, "draoi run g", "drops that attempt")
+		wantAll(t, mustApprove(t, root), "Attempt 2 holds work kept from an earlier approval. A yes does not use its work, and starts again from the approved work, because the last run could not finish judging it")
+		wantState(t, root, store.Pending, 0, 2)
+	})
+	t.Run("the ref of the kept work moved", func(t *testing.T) {
+		root, base, _ := limited(t, finds(t))
+		raise(t, root)
 		mustApprove(t, root)
-		if st := state(t, root); st.Status != store.Pending {
-			t.Errorf("state = %+v", st)
+		git(t, root, "update-ref", "refs/draoi/g/t/2", base)
+		wantAll(t, status(t, root), "attempt 2 does not hold the work that the approval kept")
+		out, err := approve(root, "n\n")
+		if !errors.Is(err, ErrDeclined) {
+			t.Fatal(err)
 		}
+		wantAll(t, out, "Attempt 2 holds work kept from an earlier approval. A yes does not use its work")
+		out = wantRun(t, root, Accepted, 1, 0, 1)
+		wantAll(t, out, "Attempt 2 does not hold the work that the approval kept")
+		if strings.Contains(out, "interrupted") {
+			t.Errorf("said of an attempt that never ran: %s", out)
+		}
+	})
+	// The takeover agent made it, and has no role any more once it is kept.
+	t.Run("who made it", func(t *testing.T) {
+		root, _, _ := limitedAt(t, 2, goal{front: "attempts: 1\n"}, list(bad), list(good), list("true", "true", "sleep 30", finds(t)))
+		edit(t, goalPath, "attempts: 1", "attempts: 2")(root)
+		edit(t, ".draoi/config.json", `"takeover":"second"`, `"takeover":"first"`)(root)
+		mustApprove(t, root)
+		stopAt(t, root, "Review of attempt 3")
+		mustApprove(t, root)
+		wantRun(t, root, Accepted, 0, 0, 1)
+		wantAll(t, report(t, root), "- attempt 4: passed\n  agent: second (fake), before the approval\n")
 	})
 	root, base, work := limited(t, finds(t))
 	raise(t, root)
+	reviewsFile := filepath.Join(root, ".draoi/goals/g/tasks/t/review.json")
 	files := []string{"proof_test.sh", taskPath, goalPath, ".draoi/config.json", ".draoi/DOGMA.md", ".draoi/goals/g/tasks/t/attempts/1/evidence.json"}
 	saved := map[string]string{}
 	for _, path := range files {
@@ -1460,6 +1519,12 @@ func TestApprove_AfterLimit(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, "stray"},
+		// As a kill leaves it before the failure is counted.
+		"refused by a review": {func(t *testing.T, root, _, work string) {
+			f := aBug("empty", "")
+			f.ID = "1-1"
+			saveReviews(t, root, store.Reviews{List: []store.Review{{Attempt: 1, Commit: work, Done: true, Findings: []store.Finding{f}}}})
+		}, "1-1"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {
@@ -1467,6 +1532,7 @@ func TestApprove_AfterLimit(t *testing.T) {
 					write(t, filepath.Join(root, path), was)
 				}
 				os.Chmod(filepath.Join(root, "proof_test.sh"), 0o644)
+				os.Remove(reviewsFile)
 				git(t, root, "update-ref", branch, base)
 				git(t, root, "update-ref", theRef, work)
 			}()

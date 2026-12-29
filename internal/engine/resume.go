@@ -110,9 +110,9 @@ func stopRecorded(repo gitx.Repo, goalID string, out io.Writer) error {
 }
 
 // resume deals with a task whose run was killed during an attempt, or whose last
-// attempt a person's waivers have cleared of what kept it out, or an approval kept. Saved files
-// only suggest that the attempt may be finished: its commit goes through every
-// gate again, and if one refuses it, it is a failed attempt. Neither an outcome
+// attempt a person's waivers have cleared of what kept it out, or an approval kept.
+// Saved files only suggest that the attempt may be finished: its commit goes through
+// every gate again, and if one refuses it, it is a failed attempt. Neither an outcome
 // nor an error means that another attempt is due.
 func (r *run) resume(ctx context.Context) (Outcome, error) {
 	n, base := r.st.Attempt, r.approval.BaseCommit
@@ -151,7 +151,7 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 		defer v.log.Close()
 		r.judging = false
 		if !moved || v.why == "" { // accept and fail fill in how it went
-			r.tries = append(r.tries, tried{n: n, agent: r.worker()})
+			r.tries = append(r.tries, tried{n: n, agent: r.maker()})
 		}
 		if v.why == "" {
 			return r.accept(commit)
@@ -172,9 +172,14 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 		}
 		return "", r.void(held)
 	}
-	fmt.Fprintf(r.out, "Attempt %d was interrupted\n", n)
-	r.tries = append(r.tries, tried{n: n, agent: r.worker(), result: "interrupted"})
-	r.st.Status = store.Pending
+	if r.st.Kept != "" {
+		r.note = fmt.Sprintf("Attempt %d does not hold the work that the approval kept, so it is not used.", n)
+		fmt.Fprintln(r.out, r.note)
+	} else {
+		fmt.Fprintf(r.out, "Attempt %d was interrupted\n", n)
+		r.tries = append(r.tries, tried{n: n, agent: r.maker(), result: "interrupted"})
+	}
+	r.st.Status, r.st.Kept, r.st.OverLimit = store.Pending, "", false
 	return "", r.save()
 }
 
