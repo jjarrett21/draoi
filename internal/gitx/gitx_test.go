@@ -668,6 +668,12 @@ func TestPutBack(t *testing.T) {
 		"deleted":  func(r Repo, _ string) { git(t, r.Root, "update-ref", "-d", ref) },
 		"symbolic": func(r Repo, _ string) { git(t, r.Root, "symbolic-ref", ref, "refs/heads/other") },
 		"locked":   func(_ Repo, path string) { write(t, path+".lock", "") },
+		"bytes":    func(_ Repo, path string) { write(t, path, "junk\x00\xff") },
+		"no object below": func(r Repo, path string) {
+			os.Remove(path)
+			write(t, path+"/x", strings.Repeat("deadbeef", 5)+"\n")
+			git(t, r.Root, "pack-refs", "--all")
+		},
 		"folder": func(r Repo, _ string) {
 			git(t, r.Root, "update-ref", "-d", ref)
 			git(t, r.Root, "update-ref", ref+"/x", "HEAD")

@@ -188,6 +188,23 @@ func (r Repo) Resolve(ref string) (string, error) {
 	return r.verify(ref + "^{commit}")
 }
 
+// CommitAt is Resolve for a ref that Draoi wrote: one that holds anything but the hash
+// of a commit, a tag of one included, gives ErrNoRef.
+func (r Repo) CommitAt(ref string) (string, error) {
+	at, err := r.verify(ref)
+	if err != nil {
+		return "", err
+	}
+	commit, err := r.Resolve(at)
+	if err == nil && commit != at {
+		err = fmt.Errorf("%w: %s is a tag", ErrNoRef, ref)
+	}
+	if err != nil {
+		return "", err
+	}
+	return commit, nil
+}
+
 func (r Repo) Tree(commit string) (string, error) { return r.verify(commit + "^{tree}") }
 
 func (r Repo) verify(rev string) (string, error) {
@@ -592,23 +609,23 @@ func (r Repo) MoveRef(ref, new, old string) error {
 	return err
 }
 
-// Refs maps each ref under prefix that names a commit to that commit.
+// Refs maps each ref under prefix to the hash in it, whether or not that is an object.
 func (r Repo) Refs(prefix string) (map[string]string, error) {
-	out, err := r.git("for-each-ref", "--format=%(objecttype) %(objectname) %(refname)", prefix)
+	out, err := r.git("for-each-ref", "--format=%(objectname) %(refname)", prefix)
 	if err != nil {
 		return nil, err
 	}
 	refs := map[string]string{}
 	for _, line := range strings.Split(out, "\n") {
-		if f := strings.SplitN(line, " ", 3); len(f) == 3 && f[0] == "commit" {
-			refs[f[2]] = f[1]
+		if hash, ref, ok := strings.Cut(line, " "); ok {
+			refs[ref] = hash
 		}
 	}
 	return refs, nil
 }
 
 // PutBack points ref at commit, whatever an agent left there: another commit, a link,
-// a lock, a pipe that git would wait on, or refs below it.
+// bytes that git cannot read, a lock, a pipe that git would wait on, or refs below it.
 func (r Repo) PutBack(ref, commit string) error {
 	common, err := r.CommonDir()
 	if err != nil {
@@ -618,10 +635,8 @@ func (r Repo) PutBack(ref, commit string) error {
 	if err := realFolders(filepath.Dir(path)); err != nil {
 		return err
 	}
-	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
-		if err := RemoveAll(path); err != nil {
-			return err
-		}
+	if err := RemoveAll(path); err != nil {
+		return err
 	}
 	if err := os.Remove(path + ".lock"); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err

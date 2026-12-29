@@ -233,7 +233,7 @@ func (r *run) keepRefs() {
 		ref, commit := r.attemptRef(n), r.commits[n]
 		at := now[ref]
 		if listed != nil {
-			at, _ = r.repo.Resolve(ref)
+			at, _ = r.repo.CommitAt(ref)
 		}
 		if at == commit {
 			continue
@@ -250,14 +250,16 @@ func (r *run) keepRefs() {
 // remember reads, before anything runs, the commit of each attempt and the tree of
 // each commit that a review refused.
 func (r *run) remember() error {
-	refs, err := r.repo.Refs(r.attemptRefs())
-	if err != nil {
-		return err
-	}
 	r.commits, r.trees = map[int]string{}, map[string]string{}
-	for ref, commit := range refs {
-		if n, err := strconv.Atoi(strings.TrimPrefix(ref, r.attemptRefs()+"/")); err == nil && n > 0 && r.attemptRef(n) == ref {
+	for n := 1; n <= r.st.Attempt; n++ { // a ref with another number is not Draoi's
+		commit, err := r.repo.CommitAt(r.attemptRef(n))
+		switch {
+		case err == nil:
 			r.commits[n] = commit
+		case gitx.Interrupted(err):
+			return err
+		case !errors.Is(err, gitx.ErrNoRef): // stopping would stop every later run too
+			fmt.Fprintf(r.out, "warning: the work of attempt %d cannot be read: %s\n", n, name(err.Error()))
 		}
 	}
 	if r.st.Status == store.Accepted {
@@ -265,9 +267,11 @@ func (r *run) remember() error {
 	}
 	for _, rv := range r.reviews.List {
 		if rv.Done && len(standing(r.reviews, rv)) > 0 {
-			if r.trees[rv.Commit], err = r.repo.Tree(rv.Commit); err != nil {
+			tree, err := r.repo.Tree(rv.Commit)
+			if err != nil {
 				return needsApproval{fmt.Errorf("the reviewed commit of attempt %d cannot be read: %w: run \"draoi approve %s\"", rv.Attempt, err, r.g.ID)}
 			}
+			r.trees[rv.Commit] = tree
 		}
 	}
 	return nil
@@ -571,15 +575,14 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if limit, why := r.spent(); limit != "" {
 		return r.outOf(limit, why)
 	}
-	// A number with a ref is used, even if the saved state has forgotten it.
+	// A number with a commit is used, even if the saved state has forgotten it. Anything
+	// else there was planted, and PutBack replaces it.
 	n := r.st.Attempt + 1
 	for ; ; n++ {
-		_, err := r.repo.Resolve(r.attemptRef(n))
-		if errors.Is(err, gitx.ErrNoRef) {
-			break
-		}
-		if err != nil {
+		if _, err := r.repo.CommitAt(r.attemptRef(n)); gitx.Interrupted(err) {
 			return "", err
+		} else if err != nil {
+			break
 		}
 	}
 	r.st.Attempt, r.st.Status = n, store.Running
@@ -653,7 +656,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		return r.fail(verdict{why: "the work could not be committed: " + err.Error(), clean: true}, "", false)
 	}
 	r.commits[n] = commit
-	if err := r.repo.MoveRef(r.attemptRef(n), commit, ""); err != nil {
+	if err := r.repo.PutBack(r.attemptRef(n), commit); err != nil {
 		return "", err
 	}
 	tree, err := r.repo.Tree(commit)

@@ -6,10 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -190,6 +194,28 @@ func TestReview_StillGoesIntoThePrompt(t *testing.T) {
 	wantAll(t, read(t, attemptFile(root, 2, "prompt.md")), "- 1-1, ", "- 1-2, ")
 	prompt := read(t, attemptFile(root, 3, "prompt.md"))
 	wantAll(t, prompt, "- 1-1, ", "- 1-2, ")
+}
+
+// Of the findings in prompt 4, 1-1 is there only because its script failed on attempt 3.
+func TestReview_StillJoinsTheLastReview(t *testing.T) {
+	t.Parallel()
+	root := approvedReview(t, goal{front: "attempts: 5\n"}, list(good, "echo x > src/done", ": > src/done", "echo x > src/done; touch src/other"), nil,
+		list(finds(t, aBug("empty", "test -s src/done")), finds(t, aBug("no other", "test -e src/other")), "", finds(t)))
+	// Only the prompt matters: no two failures in a row may read alike.
+	for n := 1; n <= 3; n++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		_, err := Run(ctx, root, "g", noPersonal, agent.New, &onWrite{text: fmt.Sprintf("Attempt %d failed", n), fn: cancel})
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		setState(t, root, func(st *store.TaskState) { st.LastFindings = "" })
+	}
+	if rs := reviews(t, root).List; len(rs) != 3 || !slices.Equal(rs[2].Still, list("1-1")) {
+		t.Fatalf("reviews = %+v", rs)
+	}
+	wantRun(t, root, Accepted, 1, 0, 1)
+	wantAll(t, read(t, attemptFile(root, 4, "prompt.md")), "- 1-1, ", "- 2-1, ")
 }
 
 func TestReview_ScriptProvesNothing(t *testing.T) {
@@ -830,6 +856,88 @@ func TestReview_RefsOfAnEarlierRun(t *testing.T) {
 	if at := git(t, root, "rev-parse", theRef); at != want {
 		t.Errorf("%s is at %s, not %s", theRef, at, want)
 	}
+}
+
+// What an earlier run's agent wrote in place of a ref never stops the goal for good,
+// is never a start point and is never judged as work.
+func TestRun_JunkRefs(t *testing.T) {
+	shortReads(t)
+	object := func(args ...string) func(*testing.T, string, string) {
+		return func(t *testing.T, root, path string) { write(t, path, git(t, root, args...)+"\n") }
+	}
+	kinds := map[string]func(t *testing.T, root, path string){
+		"no object": func(t *testing.T, _, path string) { write(t, path, strings.Repeat("deadbeef", 5)+"\n") },
+		"bytes":     func(t *testing.T, _, path string) { write(t, path, "junk\x00\xff") },
+		"broken object": func(t *testing.T, root, path string) {
+			write(t, filepath.Join(root, ".git/objects/11", strings.Repeat("1", 38)), "junk")
+			write(t, path, strings.Repeat("1", 40)+"\n")
+		},
+		"tag": func(t *testing.T, root, path string) {
+			evil := git(t, root, "-c", "user.name=a", "-c", "user.email=a@x", "commit-tree", "-p", branch, "-m", "evil", evilTree(t, root))
+			git(t, root, "-c", "user.name=a", "-c", "user.email=a@x", "tag", "-a", "-m", "x", "planted", evil)
+			write(t, path, git(t, root, "rev-parse", "refs/tags/planted")+"\n")
+		},
+		"tree": object("rev-parse", "HEAD^{tree}"),
+		"blob": object("hash-object", "-w", goalPath),
+		"pipe": func(t *testing.T, _, path string) {
+			if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), syscall.Mkfifo(path, 0o600)); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for kind, plant := range kinds {
+		for place, c := range map[string]struct {
+			n     int
+			start string // whether attempt 2 starts from attempt 1's work
+		}{"unused": {99, "test -e src/x"}, "next": {2, "test -e src/x"}, "last counted": {1, "test ! -e src/x"}, "verifying": {1, "test ! -e src/x"}} {
+			t.Run(kind+"/"+place, func(t *testing.T) {
+				t.Parallel()
+				root := approved(t, goal{}, bad, c.start+" && test ! -e src/evil && "+good, good, good)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if _, err := Run(ctx, root, "g", noPersonal, use(scripted(t, root)), &onWrite{text: "Attempt 1 failed", fn: cancel}); !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+				path := filepath.Join(root, ".git/refs/draoi/g/t", strconv.Itoa(c.n))
+				if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					t.Fatal(err)
+				}
+				plant(t, root, path)
+				if place == "verifying" { // with evidence for what a tag leads to
+					ev, err := opened(root).LoadEvidence("t", 1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if ev.ExitCode = 0; kind == "tag" {
+						ev.Commit = git(t, root, "rev-parse", "refs/tags/planted^{commit}")
+					}
+					if err := opened(root).SaveEvidence("t", 1, ev); err != nil {
+						t.Fatal(err)
+					}
+					setState(t, root, func(st *store.TaskState) { st.Status, st.Counted, st.LastCounted = store.Verifying, 0, 0 })
+				}
+				mustRun(t, root, Accepted, 1)
+				mustRun(t, root, Accepted, 0)
+				if at, want := git(t, root, "rev-parse", "refs/draoi/g/t/2"), tip(t, root); at != want {
+					t.Errorf("attempt 2's ref is at %s, not %s", at, want)
+				}
+				mustApprove(t, root)
+				mustRun(t, root, Accepted, 0)
+			})
+		}
+	}
+}
+
+// evilTree is the goal branch's tree with src/evil and src/done.
+func evilTree(t *testing.T, root string) string {
+	t.Helper()
+	blob := git(t, root, "hash-object", "-w", goalPath)
+	index := filepath.Join(t.TempDir(), "index")
+	out, err := exec.Command("sh", "-c", `cd "$1" && export GIT_INDEX_FILE="$2" && git read-tree "$4" && git update-index --add --cacheinfo "100644,$3,src/evil" --cacheinfo "100644,$3,src/done" && git write-tree`, "sh", root, index, blob, branch).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // A reviewer that fails cannot take the finished work with it.
