@@ -35,7 +35,7 @@ const (
 type TaskState struct {
 	Status       Status  `json:"status"`
 	Reason       string  `json:"reason"`  // why blocked, or the last failure
-	Attempt      int     `json:"attempt"` // last attempt number used; never reused
+	Attempt      int     `json:"attempt"` // the last attempt, or the one that a waiver brought back
 	Counted      int     `json:"counted"` // failed attempts since approval, or since Takeover was set
 	PID          int     `json:"pid"`     // process Draoi is waiting on
 	PIDStart     string  `json:"pid_start"`
@@ -64,7 +64,12 @@ type TaskState struct {
 	LastFindings string `json:"last_findings"`
 	// The ids of the waived findings that this state takes into account.
 	Waived string `json:"waived"`
+	// The last attempt number used, if a waiver made Attempt an earlier one again.
+	Used int `json:"used"`
 }
+
+// LastNumber is the last attempt number used, which no later attempt may have.
+func (st TaskState) LastNumber() int { return max(st.Attempt, st.Used) }
 
 type Approval struct {
 	Hash       string    `json:"hash"`
@@ -230,7 +235,7 @@ func (s *Store) LoadTask(task string) (TaskState, error) {
 	path := s.stateFile(task)
 	// The first three were kept here before there was a Record, and an older
 	// version saved none of the others.
-	st, err := load[TaskState](path, "tip", "head", "head_branch", "takeover", "last_findings", "waived")
+	st, err := load[TaskState](path, "tip", "head", "head_branch", "takeover", "last_findings", "waived", "used")
 	if errors.Is(err, fs.ErrNotExist) {
 		return TaskState{Status: Pending}, nil
 	}
@@ -255,6 +260,9 @@ func (s *Store) SaveTask(task string, st TaskState) error {
 const maxAttempt = 1_000_000
 
 func checkNumbers(path string, st TaskState) error {
+	if st.Used < 0 || st.Used > maxAttempt {
+		return fmt.Errorf("%s: used %d is not possible: delete this file and approve the goal again, which starts it over", path, st.Used)
+	}
 	if st.Attempt < 0 || st.Attempt > maxAttempt || st.LastCounted < 0 || st.LastCounted > st.Attempt {
 		return fmt.Errorf("%s: attempt %d with last_counted %d is not possible: delete this file and approve the goal again, which starts it over", path, st.Attempt, st.LastCounted)
 	}

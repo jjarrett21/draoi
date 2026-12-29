@@ -225,6 +225,27 @@ func TestResolve(t *testing.T) {
 	}
 }
 
+// An agent can write another commit's object in the place of one that was reviewed.
+func TestTree_ForgedObject(t *testing.T) {
+	r := newRepo(t)
+	object := func(hash string) string { return filepath.Join(r.Root, ".git/objects", hash[:2], hash[2:]) }
+	was := head(t, r)
+	write(t, filepath.Join(r.Root, "evil.txt"), "x")
+	git(t, r.Root, "add", "evil.txt")
+	git(t, r.Root, "commit", "-qm", "evil")
+	forged, err := os.ReadFile(object(head(t, r)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(object(was)); err != nil {
+		t.Fatal(err)
+	}
+	write(t, object(was), string(forged))
+	if tree, err := r.Tree(was); err == nil {
+		t.Errorf("believed the tree %s", tree)
+	}
+}
+
 func TestWorktree_IsCleanAndOutsideRepo(t *testing.T) {
 	r := newRepo(t)
 	write(t, filepath.Join(r.Root, "uncommitted.txt"), "x")

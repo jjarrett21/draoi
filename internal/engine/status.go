@@ -46,7 +46,7 @@ func Status(root, goalID string, personal contract.Personal, out io.Writer) erro
 
 	st := r.st
 	fmt.Fprintf(out, "Goal %s, task %s\nStatus: %s\n", g.ID, r.task.ID, status)
-	fmt.Fprintf(out, "Attempts: %d of %d failed since %s (last attempt number %d)\n", st.Counted, g.Attempts, since(st), st.Attempt)
+	fmt.Fprintf(out, "Attempts: %d of %d failed since %s (last attempt number %d)\n", st.Counted, g.Attempts, since(st), st.LastNumber())
 	fmt.Fprintf(out, "Time: %s of %s (goal_minutes) spent running since approval\n",
 		time.Duration(st.ElapsedSec*float64(time.Second)).Round(time.Second), goalLimit(g))
 	cost, partly := cost(st)
@@ -68,9 +68,11 @@ func Status(root, goalID string, personal contract.Personal, out io.Writer) erro
 		header = ""
 	}
 	header = "Waived findings:\n"
+	listed := map[string]bool{} // work with the same files has a copy of the review
 	for _, rv := range r.reviews.List {
 		for _, f := range rv.Findings {
-			if w, waived := r.reviews.Waived[f.ID]; waived && f.Blocking() {
+			if w, waived := r.reviews.Waived[f.ID]; waived && f.Blocking() && !listed[f.ID] {
+				listed[f.ID] = true
 				fmt.Fprintf(out, "%s  %s: %s in %s\n    the reason a person gave: %s\n", header, name(f.ID), name(f.Kind), name(f.File), strconv.Quote(w.Reason))
 				header = ""
 			}

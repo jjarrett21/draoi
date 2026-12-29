@@ -190,6 +190,7 @@ func settle(st *store.TaskState, rs store.Reviews) {
 		return
 	}
 	seen, fewer := map[int]bool{}, false
+	back := 0 // an attempt before the last that is to be judged again
 	for _, rv := range rs.List {
 		n := rv.Attempt
 		if seen[n] || len(against(before, n)) == 0 || len(against(rs, n)) > 0 {
@@ -209,7 +210,14 @@ func settle(st *store.TaskState, rs store.Reviews) {
 		}
 		if last {
 			st.Status, st.Baseline = store.Verifying, false
+		} else if n == st.LastCounted && !st.RestartClean {
+			back = n
 		}
+	}
+	// The attempts after it were stopped before they counted. Their numbers stay used.
+	if back > 0 && st.Status == store.Pending {
+		st.Used = st.LastNumber()
+		st.Attempt, st.Status, st.Baseline = back, store.Verifying, false
 	}
 	// With one fewer it is under its limit: fail blocks as soon as the limit is reached.
 	if st.Status == store.Blocked && fewer {

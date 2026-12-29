@@ -625,7 +625,8 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	}
 	// Only a number without a ref is free: whatever is there, the saved state can have
 	// forgotten finished work.
-	n := r.st.Attempt + 1
+	last := r.st.LastNumber()
+	n := last + 1
 	for {
 		_, err := r.repo.CommitAt(r.attemptRef(n))
 		if errors.Is(err, gitx.ErrNoRef) {
@@ -637,8 +638,8 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		if errors.Is(err, gitx.ErrRefAbove) { // the same for every number
 			return "", fmt.Errorf("%w: no attempt can be saved: %w; then run \"draoi run %s\" again", gate.ErrEnvironment, err, r.g.ID)
 		}
-		if n++; n > r.st.Attempt+maxSkipped {
-			return "", errors.Join(fmt.Errorf("%w: none of the %d attempt numbers from %d on is free: look at the refs in %s", gate.ErrEnvironment, maxSkipped, r.st.Attempt+1, r.attemptRefs()), err)
+		if n++; n > last+maxSkipped {
+			return "", errors.Join(fmt.Errorf("%w: none of the %d attempt numbers from %d on is free: look at the refs in %s", gate.ErrEnvironment, maxSkipped, last+1, r.attemptRefs()), err)
 		}
 	}
 	r.st.Attempt, r.st.Status = n, store.Running
@@ -882,9 +883,14 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 		return v, err
 	}
 	v.log.Close()
-	if r.counts(commit) {
-		// Again, as a check can have written over it, and before the branch moves.
-		return verdict{}, r.s.SaveReviews(r.task.ID, r.reviews)
+	// Saved in either case before the branch moves, as a check can have written over it.
+	if i := r.spares(commit); i >= 0 {
+		rv := r.reviews.List[i]
+		if rv.Commit == commit {
+			return verdict{}, r.s.SaveReviews(r.task.ID, r.reviews)
+		}
+		rv.Attempt, rv.Commit, rv.Takeover = n, commit, r.st.Takeover
+		return verdict{}, r.record(rv)
 	}
 	rv, err := r.review(ctx, n, commit)
 	if err != nil {

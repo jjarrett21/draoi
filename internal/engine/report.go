@@ -113,7 +113,7 @@ func (r *run) report(outcome Outcome, failed error) error {
 		b.WriteString("None were run.\n")
 	}
 
-	fmt.Fprintf(&b, "\n## Attempts\nLast attempt number: %d. Failed since %s: %d.\n", r.st.Attempt, since(r.st), r.st.Counted)
+	fmt.Fprintf(&b, "\n## Attempts\nLast attempt number: %d. Failed since %s: %d.\n", r.st.LastNumber(), since(r.st), r.st.Counted)
 	if r.note != "" {
 		fmt.Fprintln(&b, r.note)
 	}

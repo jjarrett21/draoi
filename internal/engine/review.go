@@ -127,11 +127,34 @@ func (r *run) lets(commit string) bool {
 	return i >= 0 && r.reviews.List[i].ContractHash == r.approval.Hash
 }
 
-// counts reports whether a person's waivers have made a saved review of commit one that
-// lets it be accepted.
-func (r *run) counts(commit string) bool {
-	return r.lets(commit) && slices.ContainsFunc(r.reviews.List[settled(r.reviews, commit)].Findings, store.Finding.Blocking)
+// spares is the index of the finished review that spares commit one of its own, because a
+// person waived all that blocked in it, or -1. It is of commit, or of another with the
+// same files. That one's tree can be read this late: git checks what it reads of a commit
+// against its hash. If git cannot read one, it spares nothing.
+func (r *run) spares(commit string) int {
+	waived := func(commit string) int {
+		i := settled(r.reviews, commit)
+		if i >= 0 && r.reviews.List[i].ContractHash == r.approval.Hash && slices.ContainsFunc(r.reviews.List[i].Findings, store.Finding.Blocking) {
+			return i
+		}
+		return -1
+	}
+	if i := waived(commit); i >= 0 || commit == "" {
+		return i
+	}
+	for _, rv := range r.reviews.List {
+		if i := waived(rv.Commit); i >= 0 {
+			tree, err := r.repo.Tree(commit)
+			if other, oerr := r.repo.Tree(rv.Commit); err == nil && oerr == nil && other == tree {
+				return i
+			}
+		}
+	}
+	return -1
 }
+
+// counts reports whether commit needs no review any more, as spares says.
+func (r *run) counts(commit string) bool { return r.spares(commit) >= 0 }
 
 // disbelieve takes the contract off every saved review but those of work that the goal
 // branch holds, so that none lets work be accepted: a killed run did not write them back
@@ -408,6 +431,13 @@ func (r *run) reportReviews(b *strings.Builder) {
 		fmt.Fprintf(b, "\nAttempt %d, commit %s: ", rv.Attempt, name(rv.Commit))
 		if !rv.Done {
 			fmt.Fprintf(b, "not reviewed, because these findings still stand: %s\n", names(rv.Still))
+			continue
+		}
+		// An id is used once, so this is the copy that gates made of an earlier review.
+		if of := slices.IndexFunc(r.reviews.List[:i], func(o store.Review) bool {
+			return len(rv.Findings) > 0 && slices.Contains(o.Findings, rv.Findings[0])
+		}); of >= 0 {
+			fmt.Fprintf(b, "has the same files as attempt %d, which was reviewed\n", r.reviews.List[of].Attempt)
 			continue
 		}
 		fmt.Fprintf(b, "reviewed by %s, findings: %d\n", name(rv.By), len(rv.Findings))

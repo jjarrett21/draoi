@@ -160,15 +160,20 @@ func TestWaive_UncountsAttempt(t *testing.T) {
 	wantState(t, root, store.Accepted, 1, 5)
 }
 
-// The takeover's one counted failure is waived after a later attempt was cut short: the
-// next one still starts from its work, so it is no fresh start.
+// The takeover's one counted failure is waived after a later attempt was killed: the next
+// one still starts from its work, so it is no fresh start.
 func TestWaive_NoSecondFreshStart(t *testing.T) {
 	t.Parallel()
-	root := approvedReview(t, goal{front: "attempts: 3\n"}, list(bad), list("", "", good, "echo 4 > src/done", "test -e src/done"), list("", "", finds(t, aBug("empty", ""))))
+	root := approvedReview(t, goal{front: "attempts: 3\n"}, list(bad), list("", "", good, "echo 4 > src/done", "test -e src/done"), list("", "", finds(t, aBug("empty", "")), "", finds(t)))
 	stopAt(t, root, "Attempt 4\n")
+	killed := state(t, root)
+	killed.Status = store.Running
+	killedInReview(t, root, 4)
+	killed.Settings = state(t, root).Settings
+	setState(t, root, func(st *store.TaskState) { *st = killed })
 	mustWaive(t, root, "3-1")
-	wantState(t, root, store.Pending, 0, 4)
-	wantRun(t, root, Accepted, 0, 1, 0)
+	wantState(t, root, store.Running, 0, 4)
+	wantRun(t, root, Accepted, 0, 1, 1)
 	if freshStart(t, root, 5) {
 		t.Error("the prompt says that it is a fresh start")
 	}
@@ -607,7 +612,7 @@ func TestWaive_AttemptRefusedByAnOldScript(t *testing.T) {
 	}{
 		"script":              {"test -s src/done", "echo x > src/other; mv src/other src/new", 1},
 		"same commit":         {"", "true", 0},
-		"same tree":           {"", "git -c user.name=a -c user.email=a@x commit -q --allow-empty -m again", 1},
+		"same tree":           {"", "git -c user.name=a -c user.email=a@x commit -q --allow-empty -m again", 0},
 		"script, same commit": {"test -s src/done", "true", 0},
 	} {
 		// Work refused for its tree has no evidence of its own, and evidence can be lost.
@@ -652,17 +657,141 @@ func TestWaive_AttemptRefusedByAnOldScript(t *testing.T) {
 	})
 }
 
-// A later attempt was cut short, so a builder comes next. Work that it leaves as it was
-// is no longer refused.
-func TestWaive_UnchangedWorkCanPass(t *testing.T) {
+// The next attempt was cut short when a person waives what kept the last finished one out:
+// that one is judged again, and no builder starts.
+func TestWaive_NextAttemptWasCutShort(t *testing.T) {
 	t.Parallel()
-	root := approvedReview(t, goal{}, list(good, "echo never", "true"), nil, list(finds(t, aBug("empty", "test -s src/done")), finds(t)))
-	stopAt(t, root, "Attempt 2\n")
-	wantState(t, root, store.Pending, 1, 2)
-	mustWaive(t, root, "1-1")
-	wantState(t, root, store.Pending, 0, 2)
-	wantRun(t, root, Accepted, 1, 0, 0)
-	lacks(t, read(t, attemptFile(root, 3, "prompt.md")), "1-1", "Last failure", "waive")
+	cut := func(t *testing.T, g goal, work ...string) (root string) {
+		t.Helper()
+		root = approvedReview(t, g, append(list(good), work...), nil, list(finds(t, aBug("empty", "test -s src/done")), finds(t)))
+		stopAt(t, root, "Attempt 2\n")
+		wantState(t, root, store.Pending, 1, 2)
+		return root
+	}
+	t.Run("passes", func(t *testing.T) {
+		t.Parallel()
+		root := cut(t, goal{}, "echo never")
+		wantAll(t, mustWaive(t, root, "1-1"), `Next: run "draoi run g"`)
+		wantState(t, root, store.Verifying, 0, 1)
+		wantAll(t, status(t, root), "attempt 1 has no open finding any more", "(last attempt number 2)")
+		wantRun(t, root, Accepted, 0, 0, 0)
+		wantAll(t, report(t, root), "Last attempt number: 2.", "- attempt 1: passed\n")
+		if at := git(t, root, "rev-parse", theRef); at != tip(t, root) {
+			t.Errorf("accepted %s, not %s", tip(t, root), at)
+		}
+	})
+	// Number 2 is taken, whatever is left of that attempt.
+	for _, left := range []string{"logs", "ref", "nothing"} {
+		for _, approved := range []bool{false, true} {
+			t.Run(fmt.Sprintf("fails, %s left, approved again %v", left, approved), func(t *testing.T) {
+				t.Parallel()
+				flag := filepath.Join(t.TempDir(), "flag")
+				root := cut(t, goal{goalCheck: "test ! -e " + flag + " || test -e src/other"}, "echo never", "mkdir -p src; echo x | tee src/done src/other")
+				log := attemptFile(root, 2, "agent.log")
+				switch left {
+				case "logs":
+					write(t, log, "mine")
+				case "ref":
+					git(t, root, "update-ref", "refs/draoi/g/t/2", git(t, root, "commit-tree", "-p", theRef, "-m", "cut", theRef+"^{tree}"))
+				case "nothing":
+					if err := os.RemoveAll(filepath.Dir(log)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before := git(t, root, "for-each-ref", "refs/draoi/g/t/2")
+				mustWaive(t, root, "1-1")
+				write(t, flag, "")
+				if approved {
+					mustApprove(t, root)
+				}
+				wantRun(t, root, Accepted, 1, 0, 1)
+				wantState(t, root, store.Accepted, map[bool]int{false: 1}[approved], 3)
+				if left == "logs" && read(t, log) != "mine" {
+					t.Error("the log of attempt 2 was written over")
+				}
+				if now := git(t, root, "for-each-ref", "refs/draoi/g/t/2"); now != before {
+					t.Errorf("the ref of attempt 2 was %q and is %q", before, now)
+				}
+			})
+		}
+	}
+}
+
+// Later attempts left the files of a reviewed one. One waiver, or as many as it has
+// findings, is enough for all of them.
+func TestWaive_SameWorkNeedsNoNewReview(t *testing.T) {
+	t.Parallel()
+	again := "git -c user.name=a -c user.email=a@x commit -q --allow-empty -m again"
+	blocked := func(t *testing.T, g goal, found ...store.Finding) (root string) {
+		t.Helper()
+		root = approvedReview(t, g, list(good, again), list("", "", good, again), list(finds(t, found...), "", "", finds(t, aBug("again", ""))))
+		wantRun(t, root, Blocked, 2, 2, 1)
+		if git(t, root, "rev-parse", "refs/draoi/g/t/4") == git(t, root, "rev-parse", theRef) {
+			t.Fatal("the same commit, so this shows nothing")
+		}
+		return root
+	}
+	t.Run("one finding", func(t *testing.T) {
+		t.Parallel()
+		root := blocked(t, goal{}, aBug("empty", "test -s src/done"))
+		mustWaive(t, root, "1-1")
+		wantRun(t, root, Accepted, 0, 0, 0)
+		r := report(t, root)
+		wantAll(t, r, "has the same files as attempt 1, which was reviewed\n")
+		if strings.Count(r, "- finding 1-1:") != 1 {
+			t.Errorf("finding 1-1 is not there once:\n%s", r)
+		}
+		if s := status(t, root); !strings.Contains(s, "Status: accepted") || strings.Count(s, "  1-1: ") != 1 {
+			t.Errorf("status:\n%s", s)
+		}
+		wantRun(t, root, Accepted, 0, 0, 0)
+		lacks(t, mustApprove(t, root), "no review on record")
+		wantRun(t, root, Accepted, 0, 0, 0)
+	})
+	t.Run("two findings", func(t *testing.T) {
+		t.Parallel()
+		root := blocked(t, goal{}, bugOf("crash", ""), bugOf("security", ""))
+		base := tip(t, root)
+		wantAll(t, mustWaive(t, root, "1-1"), "still refused", "1-2")
+		wantRun(t, root, Blocked, 0, 0, 0)
+		notTaken(t, root, base)
+		mustWaive(t, root, "1-2")
+		wantRun(t, root, Accepted, 0, 0, 0)
+	})
+	t.Run("check fails", func(t *testing.T) {
+		t.Parallel()
+		flag := filepath.Join(t.TempDir(), "flag")
+		root := blocked(t, goal{goalCheck: "test ! -e " + flag}, aBug("empty", ""))
+		base := tip(t, root)
+		mustWaive(t, root, "1-1")
+		write(t, flag, "")
+		runCrew(t, context.Background(), root)
+		notTaken(t, root, base)
+		wantAll(t, report(t, root), "the goal check failed with exit code 1")
+	})
+	t.Run("after a kill", func(t *testing.T) {
+		t.Parallel()
+		root := blocked(t, goal{}, aBug("empty", ""))
+		killedInReview(t, root, 4)
+		mustWaive(t, root, "1-1")
+		base := tip(t, root)
+		_, calls, _, _ := runCrew(t, context.Background(), root)
+		if calls["rev"] == 0 {
+			t.Error("a review that a killed run left was believed")
+		}
+		notTaken(t, root, base)
+		if got := ids(reviews(t, root)); !strings.HasPrefix(got, "1-1 4-1") {
+			t.Errorf("ids %q", got)
+		}
+	})
+	// No agent is needed, so neither is a limit in the way.
+	t.Run("after the limit", func(t *testing.T) {
+		t.Parallel()
+		root := blocked(t, goal{}, aBug("empty", ""))
+		setState(t, root, func(st *store.TaskState) { st.ElapsedSec = 1e9 })
+		wantAll(t, mustWaive(t, root, "1-1"), `Next: run "draoi run g"`)
+		wantRun(t, root, Accepted, 0, 0, 0)
+	})
 }
 
 // The reason comes from a file that an agent can write.

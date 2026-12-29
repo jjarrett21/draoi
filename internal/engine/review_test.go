@@ -1237,9 +1237,9 @@ func TestReview_PackedRefAboveTheAttempts(t *testing.T) {
 
 func TestRun_OddNumbersInState(t *testing.T) {
 	t.Parallel()
-	for name, c := range map[string]struct{ attempt, last int }{
-		"huge": {1 << 62, 0}, "over the limit": {1_000_001, 0}, "at the limit": {1_000_000, 0}, "negative": {-1, 0},
-		"negative last": {1, -1}, "last over attempt": {1, 2},
+	for name, c := range map[string]struct{ attempt, last, used int }{
+		"huge": {1 << 62, 0, 0}, "over the limit": {1_000_001, 0, 0}, "at the limit": {1_000_000, 0, 0}, "negative": {-1, 0, 0},
+		"negative last": {1, -1, 0}, "last over attempt": {1, 2, 0}, "used huge": {1, 0, 1 << 62}, "used negative": {1, 0, -1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1248,7 +1248,7 @@ func TestRun_OddNumbersInState(t *testing.T) {
 			if err := json.Unmarshal([]byte(read(t, stateFile(root))), &st); err != nil {
 				t.Fatal(err)
 			}
-			st["attempt"], st["last_counted"] = c.attempt, c.last
+			st["attempt"], st["last_counted"], st["used"] = c.attempt, c.last, c.used
 			b, err := json.Marshal(st)
 			if err != nil {
 				t.Fatal(err)

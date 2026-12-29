@@ -480,7 +480,7 @@ func TestLoadTask_OlderState(t *testing.T) {
 	if err := json.Unmarshal([]byte(read(t, path)), &keys); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"takeover", "last_findings"} {
+	for _, key := range []string{"takeover", "last_findings", "waived", "used"} {
 		if _, ok := keys[key]; !ok {
 			t.Errorf("no %q in %v", key, keys)
 		}

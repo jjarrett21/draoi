@@ -307,7 +307,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		}
 	} else {
 		// A process that could not be stopped stays recorded.
-		state = store.TaskState{Status: store.Pending, Attempt: state.Attempt, LeftPID: state.LeftPID, LeftPIDStart: state.LeftPIDStart}
+		state = store.TaskState{Status: store.Pending, Attempt: state.LastNumber(), LeftPID: state.LeftPID, LeftPIDStart: state.LeftPIDStart}
 		reviews = store.Reviews{}
 		err = errors.Join(s.SaveTask(task.ID, state), s.SaveReviews(task.ID, reviews))
 		if err == nil {
