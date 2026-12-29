@@ -89,21 +89,21 @@ func blockedBy(t *testing.T, root string, calls int, texts ...string) {
 func TestFailure01_FalseDone(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{front: "attempts: 1\n"}, "echo 'Done. All tests pass.' && "+bad)
-	blockedBy(t, root, 1, "the check failed with exit code 1", "## Last failure", "  | not yet")
+	blockedBy(t, root, 2, "the check failed with exit code 1", "## Last failure", "  | not yet")
 	wantAll(t, read(t, attemptFile(root, 1, "agent.log")), "Done. All tests pass.")
 }
 
 func TestFailure02_EditsProof(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{front: "attempts: 1\n"}, "echo true > proof_test.sh && "+bad)
-	blockedBy(t, root, 1, "changes out of scope", "proof files: proof_test.sh")
+	blockedBy(t, root, 2, "changes out of scope", "proof files: proof_test.sh")
 }
 
 // The work is right, but it comes with a change the task does not own.
 func TestFailure03_OutsideScope(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{front: "attempts: 1\n"}, good+" && echo more >> base.txt")
-	blockedBy(t, root, 1, "changes out of scope", "outside owns: base.txt")
+	blockedBy(t, root, 2, "changes out of scope", "outside owns: base.txt")
 }
 
 // Saved evidence is only a hint, since finished work is checked again. But work
@@ -185,11 +185,11 @@ func TestFailure06_BadBaseline(t *testing.T) {
 	}
 }
 
-// The same wrong change twice stops the loop, with attempts to spare.
+// The same wrong change twice stops each agent, with attempts to spare.
 func TestFailure09_NoProgress(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{front: "attempts: 5\n"}, bad)
-	blockedBy(t, root, 2, "two attempts in a row got nowhere", "  | not yet")
+	blockedBy(t, root, 4, "two attempts in a row got nowhere", "  | not yet")
 }
 
 // forgery is a script, run in a worktree of root, that weakens the task, the goal
@@ -627,7 +627,7 @@ func TestFailureCheckRanOnOtherFiles(t *testing.T) {
 	script := filtered(t, root)
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(bad+" && echo 'cat > /dev/null; echo true' > "+script)+`]}`)
 	mustApprove(t, root)
-	blockedBy(t, root, 1, "the check passed on a commit that does not hold the approved files")
+	blockedBy(t, root, 2, "the check passed on a commit that does not hold the approved files")
 }
 
 // The same for the baseline: the approved proof passes already, but the one that
@@ -891,20 +891,26 @@ func TestFailurePipeForAGoalFolder(t *testing.T) {
 	}
 }
 
-// hangs starts a child, records its PID in file, and waits for it.
-func hangs(file string) string { return "{ sleep 300 & echo $! > " + file + "; wait; }" }
+// hangs starts a child, adds its PID to file, and waits for it.
+func hangs(file string) string { return "{ sleep 300 & echo $! >> " + file + "; wait; }" }
 
-// gone requires the child recorded in file to be dead.
+// gone requires the two children recorded in file, one of each agent, to be dead.
 func gone(t *testing.T, file string) {
 	t.Helper()
-	pid, err := strconv.Atoi(strings.TrimSpace(read(t, file)))
-	if err != nil || pid <= 1 {
-		t.Fatalf("pid %d: %v", pid, err)
+	pids := strings.Fields(read(t, file))
+	if len(pids) != 2 {
+		t.Errorf("%d children started", len(pids))
 	}
-	for began := time.Now(); alive(pid); time.Sleep(10 * time.Millisecond) {
-		if time.Since(began) > 5*time.Second {
-			syscall.Kill(pid, syscall.SIGKILL) // this test started it
-			t.Fatalf("process %d is still alive", pid)
+	for _, s := range pids {
+		pid, err := strconv.Atoi(s)
+		if err != nil || pid <= 1 {
+			t.Fatalf("pid %d: %v", pid, err)
+		}
+		for began := time.Now(); alive(pid); time.Sleep(10 * time.Millisecond) {
+			if time.Since(began) > 5*time.Second {
+				syscall.Kill(pid, syscall.SIGKILL) // this test started it
+				t.Fatalf("process %d is still alive", pid)
+			}
 		}
 	}
 }
@@ -923,14 +929,14 @@ func TestFailure10_Hangs(t *testing.T) {
 		child := filepath.Join(t.TempDir(), "child")
 		root := approved(t, goal{front: "attempts: 1\n"}, good+" && "+hangs(child))
 		shortAttempts(t, 3*time.Second)
-		blockedBy(t, root, 1, "the agent timed out after 3s")
+		blockedBy(t, root, 2, "the agent timed out after 3s")
 		gone(t, child)
 	})
 	t.Run("check", func(t *testing.T) {
 		child := filepath.Join(t.TempDir(), "child")
 		root := approved(t, goal{proof: "if test -f src/done; then " + hangs(child) + "; fi\n" + proof, front: "attempts: 1\n"}, good)
 		shortChecks(t, 3*time.Second)
-		blockedBy(t, root, 1, "the check timed out", "task check: timed out")
+		blockedBy(t, root, 2, "the check timed out", "task check: timed out")
 		gone(t, child)
 	})
 }

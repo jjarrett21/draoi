@@ -39,7 +39,7 @@ func Status(root, goalID string, personal contract.Personal, out io.Writer) erro
 
 	st := r.st
 	fmt.Fprintf(out, "Goal %s, task %s\nStatus: %s\n", g.ID, r.task.ID, status)
-	fmt.Fprintf(out, "Attempts: %d of %d failed since approval (last attempt number %d)\n", st.Counted, g.Attempts, st.Attempt)
+	fmt.Fprintf(out, "Attempts: %d of %d failed since %s (last attempt number %d)\n", st.Counted, g.Attempts, since(st), st.Attempt)
 	fmt.Fprintf(out, "Time: %s of %s (goal_minutes) spent running since approval\n",
 		time.Duration(st.ElapsedSec*float64(time.Second)).Round(time.Second), goalLimit(g))
 	cost, partly := cost(st)
@@ -57,6 +57,14 @@ func Status(root, goalID string, personal contract.Personal, out io.Writer) erro
 	}
 	fmt.Fprintf(out, "Next: %s\n", next)
 	return nil
+}
+
+// since is where the count of failed attempts starts.
+func since(st store.TaskState) string {
+	if st.Takeover {
+		return "the fresh start (takeover)"
+	}
+	return "approval"
 }
 
 // standing says what state the task is in and what to do. It says "accepted"
@@ -84,7 +92,7 @@ func (r *run) standing() (status, next string, err error) {
 		reason := strings.TrimSuffix(block([]byte(err.Error())), "\n")
 		return marked + ", but the agents changed since approval:\n" + reason, approve, nil
 	} else if hash != r.approval.Setup {
-		return marked + ", but the agents changed since approval", approve, nil
+		return marked + ", but " + otherAgents, approve, nil
 	}
 
 	during := fmt.Sprintf("attempt %d", r.st.Attempt)

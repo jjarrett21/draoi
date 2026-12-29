@@ -97,8 +97,10 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		return needsApproval{err}
 	}
 	// Before the question: a yes would be of no use.
-	if err := agent.Installed(setup.Build); err != nil {
-		return err
+	for _, a := range []contract.Agent{setup.Build, setup.Takeover} {
+		if err := agent.Installed(a); err != nil {
+			return err
+		}
 	}
 	task := g.Tasks[0]
 	state, err := s.LoadTask(task.ID)
@@ -152,7 +154,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 			return err
 		}
 	}
-	if warning := unset(cfg, setup.Build); warning != "" {
+	if warning := unset(cfg, setup.Build, setup.Takeover); warning != "" {
 		fmt.Fprintf(&shown, "\n%s", warning)
 	}
 	if err := ask(ctx, in, out, shown.Bytes()); err != nil {
@@ -610,11 +612,14 @@ func show(out io.Writer, g contract.Goal, cfg contract.Config, setup contract.Se
 	fmt.Fprintf(out, "  task check, now and after every attempt: %s\n", name(task.Check))
 	fmt.Fprintf(out, "  goal check, after the task passes: %s\n", name(g.Check))
 	showAgent(out, "  ", "agent", setup.Build, "")
+	if setup.Takeover.Name != setup.Build.Name {
+		showAgent(out, "  ", "takeover", setup.Takeover, "")
+	}
 	unused := []struct {
 		role  string
 		agent contract.Agent
-	}{{"plan", setup.Plan}, {"review", setup.Review}, {"takeover", setup.Takeover}}
-	shown := []string{setup.Build.Name}
+	}{{"plan", setup.Plan}, {"review", setup.Review}}
+	shown := []string{setup.Build.Name, setup.Takeover.Name}
 	for _, u := range unused {
 		if slices.Contains(shown, u.agent.Name) {
 			continue
@@ -640,8 +645,8 @@ func show(out io.Writer, g contract.Goal, cfg contract.Config, setup contract.Se
 	if g.BudgetUSD > 0 {
 		budget = "$" + strconv.FormatFloat(g.BudgetUSD, 'f', -1, 64)
 	}
-	fmt.Fprintf(out, "\nLimits: attempts %d, %s per attempt, %s per check, %s for the goal, budget %s\n",
-		g.Attempts, g.AttemptTimeout, g.CheckTimeout, g.GoalTimeout, budget)
+	fmt.Fprintf(out, "\nLimits: attempts %d, then %d more for the takeover, %s per attempt, %s per check, %s for the goal, budget %s\n",
+		g.Attempts, g.Attempts, g.AttemptTimeout, g.CheckTimeout, g.GoalTimeout, budget)
 
 	dirty = slices.DeleteFunc(dirty, func(p string) bool {
 		return slices.Contains(removed, p) || slices.ContainsFunc(files, func(f file) bool { return f.path == p })
@@ -681,10 +686,15 @@ func showAgent(out io.Writer, indent, label string, a contract.Agent, note strin
 	}
 }
 
-// unset warns of the variables that "env" names for a and that are not set, or is "".
-func unset(cfg contract.Config, a contract.Agent) string {
+// unset warns of the variables that "env" names for agents and that are not set, or
+// is "".
+func unset(cfg contract.Config, agents ...contract.Agent) string {
+	env := slices.Clone(cfg.Env)
+	for _, a := range agents {
+		env = append(env, a.Env...)
+	}
 	var missing []string
-	for _, v := range slices.Concat(cfg.Env, a.Env) {
+	for _, v := range env {
 		if _, ok := os.LookupEnv(v); !ok && !slices.Contains(missing, v) {
 			missing = append(missing, v)
 		}

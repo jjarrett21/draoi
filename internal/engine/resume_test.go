@@ -312,7 +312,7 @@ func TestCost_AnAttemptDidNotReport(t *testing.T) {
 			}
 			return res, err
 		}
-		if outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), io.Discard); err != nil || outcome != Blocked || a.calls != 3 {
+		if outcome, err := Run(context.Background(), root, "g", noPersonal, use(a), io.Discard); err != nil || outcome != Blocked || a.calls != 5 {
 			t.Fatal(outcome, a.calls, err)
 		}
 		wantAll(t, report(t, root), "Cost: at least $0.1000"+partly+"\n")
@@ -706,8 +706,11 @@ func TestResume_SetupFailsOnTheAttempt(t *testing.T) {
 
 func TestStatus_AfterAFailedGoalCheck(t *testing.T) {
 	t.Parallel()
-	root := approved(t, goal{goalCheck: "false"}, good)
-	mustRun(t, root, Blocked, 1)
+	flag := filepath.Join(t.TempDir(), "flag")
+	root := approved(t, goal{goalCheck: "test ! -e " + flag}, good)
+	mustRun(t, root, Accepted, 1)
+	write(t, flag, "")
+	mustRun(t, root, Blocked, 0)
 	next := strings.SplitN(report(t, root), "\n", 3)[1]
 	wantAll(t, status(t, root), "goal check failed", next)
 }

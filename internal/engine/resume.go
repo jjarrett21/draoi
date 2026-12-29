@@ -125,21 +125,28 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 	ev, evErr := r.s.LoadEvidence(r.task.ID, n)
 	proved := evErr == nil && ev.Kind == "task" && ev.Proves(commit, r.approval.Hash)
 	// What accept leaves when it is stopped after moving the branch.
-	ours := moved && proved && r.st.Status == store.Verifying
+	goal, goalErr := r.s.LoadGoalEvidence()
+	ours := moved && proved && r.st.Status == store.Verifying &&
+		goalErr == nil && goal.Kind == "goal" && goal.Proves(commit, r.approval.Hash)
 	if moved || proved {
 		// approve can drop an attempt only while the branch does not hold it.
 		r.judging = !moved
-		why, err := r.judge(ctx, n, commit, ours)
+		tree, err := r.repo.Tree(commit)
 		if err != nil {
 			return "", err
 		}
-		if why == "" {
-			r.tries = append(r.tries, tried{n: n})
-			return r.accept(ctx, commit)
+		v, err := r.gates(ctx, n, commit, tree)
+		if err != nil {
+			return "", err
+		}
+		v.log.Close()
+		if v.why == "" {
+			r.tries = append(r.tries, tried{n: n, agent: r.worker()})
+			return r.accept(commit)
 		}
 		if moved {
 			held := needsApproval{fmt.Errorf("branch draoi/%s is at the work of attempt %d, which does not pass: %s\nlook at it, move the branch back with \"git update-ref %s %s\", then run \"draoi approve %s\"",
-				r.g.ID, n, why, r.ref, base, r.g.ID)}
+				r.g.ID, n, v.why, r.ref, base, r.g.ID)}
 			if ours {
 				return "", held // Draoi put it there: a later run may find that it passes
 			}
@@ -147,7 +154,7 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 		}
 	}
 	fmt.Fprintf(r.out, "Attempt %d was interrupted\n", n)
-	r.tries = append(r.tries, tried{n: n, result: "interrupted"})
+	r.tries = append(r.tries, tried{n: n, agent: r.worker(), result: "interrupted"})
 	r.st.Status = store.Pending
 	return "", r.save()
 }
@@ -169,51 +176,13 @@ func (r *run) inScope(commit string) (why string, changed int, err error) {
 	return "", len(files), nil
 }
 
-// judge puts an attempt's commit through the gates without an agent, and says
-// why it does not pass, or "". With keep, a failure does not replace the saved
-// evidence, which records why Draoi moved the branch.
-func (r *run) judge(ctx context.Context, n int, commit string, keep bool) (string, error) {
-	why, changed, err := r.inScope(commit)
-	if err != nil || why != "" {
-		return why, err
-	}
-	if changed == 0 {
-		return "no changes", nil
-	}
-	path := filepath.Join(r.s.AttemptDir(r.task.ID, n), "check.log")
-	log, err := create(path)
-	if err != nil {
+// accept moves the goal branch to commit, which gates passed, unless it is there
+// already, and the goal is done.
+func (r *run) accept(commit string) (Outcome, error) {
+	// Before the move, so that resume can tell Draoi's own move from another.
+	if err := r.s.SaveGoalEvidence(r.goalEv); err != nil {
 		return "", err
 	}
-	defer func() { log.Close() }() // it can be replaced
-	ev, checkErr := r.check(ctx, "task", r.task.Check, commit, &log)
-	if err := errors.Join(r.unchanged(), r.stayed()); err != nil {
-		return "", errors.Join(err, checkErr)
-	}
-	if errors.Is(checkErr, gate.ErrCheckout) && !errors.Is(checkErr, gate.ErrEnvironment) {
-		return checkErr.Error(), nil
-	}
-	if checkErr != nil {
-		return "", checkErr
-	}
-	r.checks = append(r.checks, checked{"task check", ev, path})
-	if !keep || ev.Proves(commit, r.approval.Hash) {
-		if err := r.s.SaveEvidence(r.task.ID, n, ev); err != nil {
-			return "", err
-		}
-	}
-	if !ev.Proves(commit, r.approval.Hash) {
-		return "the check " + describe(ev, r.approval.Hash), nil
-	}
-	return "", nil
-}
-
-// accept moves the goal branch to commit, which passed every gate, unless it is
-// there already, and finishes the goal.
-func (r *run) accept(ctx context.Context, commit string) (Outcome, error) {
-	// From here the state stays verifying, so that the next run judges this
-	// commit again instead of paying for another.
-	r.proven = true
 	if r.tip != commit {
 		if err := r.repo.MoveRef(r.ref, commit, r.tip); err != nil {
 			// git can report a failure for a move that it made.
@@ -229,8 +198,5 @@ func (r *run) accept(ctx context.Context, commit string) (Outcome, error) {
 	if r.rec.Tip != "" { // only an approval, which shows the branch, makes up for a lost one
 		r.rec.Tip = commit
 	}
-	if err := r.save(); err != nil {
-		return "", err
-	}
-	return r.finish(ctx)
+	return Accepted, r.save()
 }

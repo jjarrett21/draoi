@@ -405,12 +405,14 @@ func (c Config) Resolve(p Personal) (Setup, error) {
 	return Setup{Plan: role("plan"), Build: build, Review: role("review"), Takeover: role("takeover")}, nil
 }
 
-// Hash is the sha256 of every role's agent. Which file defined it is left out.
+// Hash is the sha256 of every role's agent. Which file defined it is left out. The
+// first line changes when Draoi uses more of the roles, which an older approval was
+// told it does not.
 func (s Setup) Hash() (string, error) {
 	b, err := json.Marshal(s)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(b)
+	sum := sha256.Sum256(append([]byte("draoi setup 2\n"), b...))
 	return hex.EncodeToString(sum[:]), nil
 }

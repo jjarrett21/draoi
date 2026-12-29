@@ -1189,8 +1189,8 @@ func TestApprove_ShowsSetup(t *testing.T) {
 		"other roles in full": {config: `{"agents":{"a":{"use":"claude"},"b":{"command":["tool","x\u001b y"],"env":["B_KEY"]},"c":{"use":"claude","model":"m","allowed_tools":["Read"]}},"roles":{"build":"a","plan":"b","review":"c","takeover":"b"}}`,
 			personal: `{"agents":{"c":{"use":"claude","model":"n","allowed_tools":["Bash(ls)"]}}}`,
 			want: []string{"  agent: a (claude, from the repo's config)\n" +
-				"  plan, takeover: b (command, from the repo's config; this version does not use these roles yet)\n" +
-				`    agent command: ["tool" "x\x1b y"]` + "\n    extra environment variables, for this agent only: B_KEY\n" +
+				"  takeover: b (command, from the repo's config)\n" +
+				`  agent command: ["tool" "x\x1b y"]` + "\n  extra environment variables, for this agent only: B_KEY\n" +
 				"  review: c (claude, from your personal config; " + none + "), model n, allowed tools Bash(ls)\n"}},
 		"command": {config: `{"agents":{"x":{"command":["tool","a b\u001b[2K\n  setup: fake"]}}}`, personal: `{}`,
 			want: []string{"  agent: x (command, from the repo's config)\n", `  agent command: ["tool" "a b\x1b[2K\n  setup: fake"]` + "\n"},

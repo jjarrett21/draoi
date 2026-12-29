@@ -35,7 +35,7 @@ type TaskState struct {
 	Status       Status  `json:"status"`
 	Reason       string  `json:"reason"`  // why blocked, or the last failure
 	Attempt      int     `json:"attempt"` // last attempt number used; never reused
-	Counted      int     `json:"counted"` // failed attempts since approval
+	Counted      int     `json:"counted"` // failed attempts since approval, or since Takeover was set
 	PID          int     `json:"pid"`     // process Draoi is waiting on
 	PIDStart     string  `json:"pid_start"`
 	ElapsedSec   float64 `json:"elapsed_sec"` // since approval
@@ -57,6 +57,10 @@ type TaskState struct {
 	// A process of an earlier run that could not be stopped.
 	LeftPID      int    `json:"left_pid"`
 	LeftPIDStart string `json:"left_pid_start"`
+	// The builder got stuck: the takeover agent has the task until an approval.
+	Takeover bool `json:"takeover"`
+	// The last failed attempt's blocking findings, one "kind\x00file" a line.
+	LastFindings string `json:"last_findings"`
 }
 
 type Approval struct {
@@ -221,8 +225,9 @@ func (s *Store) goalEvidenceFile() string { return filepath.Join(s.dir, "evidenc
 // LoadTask returns a pending state for a task that has none saved.
 func (s *Store) LoadTask(task string) (TaskState, error) {
 	path := s.stateFile(task)
-	// These were kept here before there was a Record.
-	st, err := load[TaskState](path, "tip", "head", "head_branch")
+	// The first three were kept here before there was a Record, and an older
+	// version saved neither of the others.
+	st, err := load[TaskState](path, "tip", "head", "head_branch", "takeover", "last_findings")
 	if errors.Is(err, fs.ErrNotExist) {
 		return TaskState{Status: Pending}, nil
 	}

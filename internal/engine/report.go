@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gate"
 	"github.com/jjarrett21/draoi/internal/store"
 )
@@ -23,6 +24,7 @@ type checked struct {
 // tried is one attempt of this run.
 type tried struct {
 	n           int
+	agent       contract.Agent
 	result, why string
 }
 
@@ -37,16 +39,16 @@ func (r *run) report(outcome Outcome, failed error) error {
 		switch {
 		case errors.Is(failed, ErrVoided):
 			next = fmt.Sprintf("read the files and agents again, then run \"draoi approve %s\"", r.g.ID)
-		case r.proven && !r.held:
-			next = fmt.Sprintf("attempt %d passed its check. Fix the problem below, then run \"draoi run %s\" to finish it", r.st.Attempt, r.g.ID)
 		case errors.Is(failed, context.Canceled):
 			next = fmt.Sprintf("run \"draoi run %s\" to continue it", r.g.ID)
+		case r.proven && !r.held:
+			next = fmt.Sprintf("attempt %d passed its check. Fix the problem below, then run \"draoi run %s\" to finish it", r.st.Attempt, r.g.ID)
 		case errors.Is(failed, store.ErrNotApproved) || errors.As(failed, &stale):
 			next = fmt.Sprintf("fix the problem below, then run \"draoi approve %s\"", r.g.ID)
 		case r.held:
 			next = fmt.Sprintf("branch draoi/%s already holds work that passed the task check; %s", r.g.ID, next)
 		}
-		if r.judging && !r.proven && errors.Is(failed, gate.ErrEnvironment) {
+		if r.judging && !r.moved && errors.Is(failed, gate.ErrEnvironment) {
 			next += fmt.Sprintf(", or run \"draoi approve %s\", which drops that attempt and starts again", r.g.ID)
 		}
 	case outcome == Accepted:
@@ -101,25 +103,21 @@ func (r *run) report(outcome Outcome, failed error) error {
 		b.WriteString("None were run.\n")
 	}
 
-	fmt.Fprintf(&b, "\n## Attempts\nLast attempt number: %d. Failed since approval: %d.\n", r.st.Attempt, r.st.Counted)
-	// Accepted work can be older than this approval, and then another agent's.
-	if a := r.entry; len(r.tries) > 0 {
-		fmt.Fprintf(&b, "Built by: %s (%s", name(a.Name), kind(a))
-		if a.Model != "" {
-			fmt.Fprintf(&b, ", model %s", name(a.Model))
-		}
-		b.WriteString(")")
-		if a.Personal {
-			b.WriteString(", from your personal config")
-		}
-		b.WriteString("\n")
-	}
+	fmt.Fprintf(&b, "\n## Attempts\nLast attempt number: %d. Failed since %s: %d.\n", r.st.Attempt, since(r.st), r.st.Counted)
 	if r.note != "" {
 		fmt.Fprintln(&b, r.note)
 	}
 	for _, t := range r.tries {
 		agentLog := filepath.Join(r.s.AttemptDir(r.task.ID, t.n), "agent.log")
-		fmt.Fprintf(&b, "- attempt %d: %s\n  agent log: %s\n", t.n, t.result, name(agentLog))
+		fmt.Fprintf(&b, "- attempt %d: %s\n  agent: %s (%s", t.n, t.result, name(t.agent.Name), kind(t.agent))
+		if t.agent.Model != "" {
+			fmt.Fprintf(&b, ", model %s", name(t.agent.Model))
+		}
+		b.WriteString(")")
+		if t.agent.Personal {
+			b.WriteString(", from your personal config")
+		}
+		fmt.Fprintf(&b, "\n  agent log: %s\n", name(agentLog))
 		if t.why != "" {
 			b.WriteString(block([]byte(t.why)))
 		}

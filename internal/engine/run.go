@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jjarrett21/draoi/internal/agent"
@@ -48,18 +49,17 @@ type run struct {
 	repo  gitx.Repo
 	s     *store.Store
 	build Builder
-	agent agent.Agent
 	out   io.Writer
 	// Reads the personal config afresh. An agent can write to that file, so it is
 	// used only where it gives the approved agents.
 	personal func() (contract.Personal, error)
 
 	// From one copy of the files, verified against the approval.
-	g     contract.Goal
-	cfg   contract.Config
-	entry contract.Agent // the config of agent
-	task  contract.Task
-	dogma []byte
+	g      contract.Goal
+	cfg    contract.Config
+	agents contract.Setup
+	task   contract.Task
+	dogma  []byte
 
 	approval store.Approval
 	saved    store.Seen       // the approval file as this run loaded it
@@ -74,29 +74,30 @@ type run struct {
 	settings string // git's settings before anything untrusted ran
 	looked   bool   // lookErr is what unchanged found since the last process
 	lookErr  error
-	start    time.Time
+	began    time.Time
 	before   float64 // seconds spent before this run
 
-	moved    bool   // the goal branch holds passing work: the task is not pending again
-	proven   bool   // an attempt's commit passed every gate: the task is not pending again
-	held     bool   // the goal branch holds work that passed the task check
-	judging  bool   // a resume is judging an attempt that approving would drop
-	dir      string // the current attempt's worktree
-	limit    string // the GOAL.md limit that ended the run
-	recorded bool   // where HEAD was is in rec
-	headNote string // that HEAD moved, or ""
-	confNote string // that the personal config changed, or ""
-	note     string // what an earlier run left that the report should mention
+	moved    bool           // the goal branch holds passing work: the task is not pending again
+	proven   bool           // an attempt's commit passed its check and failed no gate since: the task is not pending again
+	goalEv   store.Evidence // of the goal check that gates ran last
+	held     bool           // the goal branch holds work that passed the task check
+	judging  bool           // a resume is judging an attempt that approving would drop
+	dir      string         // the current attempt's worktree
+	limit    string         // the GOAL.md limit that ended the run
+	recorded bool           // where HEAD was is in rec
+	headNote string         // that HEAD moved, or ""
+	confNote string         // that the personal config changed, or ""
+	note     string         // what an earlier run left that the report should mention
 
 	checks []checked
 	tries  []tried
 	why    string // what blocked the goal, or which limit was reached
 }
 
-// Run loops a on the approved task of goalID until its check passes on a commit
-// that the goal branch is then moved to, and the goal check passes there too.
-// An outcome is returned only with a nil error. personal reads the person's own
-// config. build is given the approved agent, so that it cannot differ from that.
+// Run loops the build agent, and then the takeover agent, on the approved task of
+// goalID until its check and the goal check pass on a commit, which the goal branch
+// is then moved to. An outcome is returned only with a nil error. personal reads the
+// person's own config. build is given approved agents, so that none can differ.
 func Run(ctx context.Context, root, goalID string, personal func() (contract.Personal, error), build Builder, out io.Writer) (Outcome, error) {
 	repo, err := gitx.Find(root)
 	if err != nil {
@@ -121,7 +122,7 @@ func Run(ctx context.Context, root, goalID string, personal func() (contract.Per
 	}
 	defer unlock()
 
-	r := &run{repo: repo, s: s, build: build, personal: personal, out: out, g: g, cfg: cfg, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID, start: time.Now()}
+	r := &run{repo: repo, s: s, build: build, personal: personal, out: out, g: g, cfg: cfg, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID, began: time.Now()}
 	// An old report must not outlive a run that dies before writing its own.
 	if err := os.Remove(s.ReportPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
@@ -261,12 +262,14 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	r.g, r.cfg, r.task, r.dogma = g, cfg, g.Tasks[0], dogma
-	setup, err := r.approved(r.cfg)
-	if err != nil {
+	if r.agents, err = r.approved(r.cfg); err != nil {
 		return "", err
 	}
-	r.entry = setup.Build
-	fmt.Fprint(r.out, unset(r.cfg, r.entry))
+	used := []contract.Agent{r.agents.Build, r.agents.Takeover}
+	if r.st.Takeover {
+		used = used[1:]
+	}
+	fmt.Fprint(r.out, unset(r.cfg, used...))
 	again := fmt.Sprintf("run \"draoi approve %s\"", r.g.ID)
 	if r.tip, err = r.repo.Resolve(r.ref); err != nil {
 		return "", needsApproval{fmt.Errorf("branch draoi/%s: %w: %s", r.g.ID, err, again)}
@@ -340,11 +343,10 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		}
 		return "", why
 	}
-	if err := agent.Installed(r.entry); err != nil {
-		return "", err
-	}
-	if r.agent, err = r.build(r.entry); err != nil {
-		return "", err
+	for _, a := range used {
+		if err := agent.Installed(a); err != nil {
+			return "", err
+		}
 	}
 	// MoveRef would refuse too, but only after the work is done.
 	if at, err := r.repo.CheckedOut(r.ref); err != nil {
@@ -410,12 +412,15 @@ func (r *run) resolved(cfg contract.Config) (contract.Setup, string, error) {
 	return resolve(cfg, p)
 }
 
+// otherAgents also covers an approval from a version that used fewer roles.
+const otherAgents = "the agents changed since approval, or Draoi now uses more of them"
+
 // approved returns the agents of cfg and the personal config, and requires them to
 // be those that were approved.
 func (r *run) approved(cfg contract.Config) (contract.Setup, error) {
 	setup, hash, err := r.resolved(cfg)
 	if err != nil || hash != r.approval.Setup {
-		err = errors.Join(fmt.Errorf("the agents changed since approval: run \"draoi approve %s\"", r.g.ID), err)
+		err = errors.Join(fmt.Errorf("%s: run \"draoi approve %s\"", otherAgents, r.g.ID), err)
 		return contract.Setup{}, needsApproval{err}
 	}
 	return setup, nil
@@ -476,10 +481,6 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if limit, why := r.spent(); limit != "" {
 		return r.outOf(limit, why)
 	}
-	var budget float64 // 0 = no limit
-	if r.g.BudgetUSD > 0 {
-		budget = r.g.BudgetUSD - r.st.CostUSD
-	}
 	// A number with a ref is used, even if the saved state has forgotten it.
 	n := r.st.Attempt + 1
 	for ; ; n++ {
@@ -495,7 +496,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if err := r.save(); err != nil {
 		return "", err
 	}
-	r.tries = append(r.tries, tried{n: n, result: "stopped"})
+	r.tries = append(r.tries, tried{n: n, agent: r.worker(), result: "stopped"})
 	fmt.Fprintf(r.out, "Attempt %d\n", n)
 
 	start := r.tip
@@ -533,7 +534,9 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		}
 		return "", err
 	}
-	text := work{dogma: r.dogma, task: r.task, failure: r.st.LastFailure}.prompt()
+	// Once one of its own attempts has failed, that is the last failure.
+	fresh := r.st.Takeover && r.st.Counted == 0
+	text := work{dogma: r.dogma, task: r.task, failure: r.st.LastFailure, takeover: fresh}.prompt()
 	if err := replace(filepath.Join(files, "prompt.md"), text); err != nil {
 		return "", err
 	}
@@ -545,7 +548,71 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 
-	watched, onStart, onEnd, done := r.watch(ctx, store.Running)
+	end, err := r.start(ctx, r.worker(), dir, text, log, n)
+	if err != nil {
+		return "", err
+	}
+	if end.limit != "" {
+		return r.outOf(end.limit, end.why)
+	}
+
+	commit, err := r.repo.CommitAll(dir, start, fmt.Sprintf("draoi: goal %s task %s attempt %d", r.g.ID, r.task.ID, n))
+	if cerr := ctx.Err(); cerr != nil {
+		return "", cerr
+	}
+	if err != nil {
+		return r.fail(verdict{why: "the work could not be committed: " + err.Error(), clean: true}, "", false)
+	}
+	if err := r.repo.MoveRef(r.attemptRef(n), commit, ""); err != nil {
+		return "", err
+	}
+	tree, err := r.repo.Tree(commit)
+	if err != nil {
+		return "", err
+	}
+	if ok, err := r.repo.Descends(commit, r.tip); err != nil {
+		return "", err
+	} else if !ok {
+		return r.fail(verdict{why: "the attempt's commit does not descend from the goal branch: history was rewritten", clean: true}, tree, false)
+	}
+	if end.timedOut > 0 {
+		return r.fail(verdict{why: fmt.Sprintf("the agent timed out after %s", end.timedOut)}, tree, true)
+	}
+	r.st.Status = store.Verifying
+	if err := r.save(); err != nil {
+		return "", err
+	}
+
+	v, err := r.gates(ctx, n, commit, tree)
+	if err != nil {
+		return "", err
+	}
+	defer v.log.Close()
+	if v.why != "" {
+		return r.fail(v, tree, false)
+	}
+	return r.accept(commit)
+}
+
+// agentEnd is how an agent ended that ran, or was cut short by a limit.
+type agentEnd struct {
+	limit, why string        // the limit of GOAL.md that ended it, or ""
+	timedOut   time.Duration // the time limit of one attempt, if that ended it
+}
+
+// start runs a in dir until it ends or a limit does, and counts what it cost. The
+// task keeps its status meanwhile. An error means that nothing the agent left may
+// be used.
+func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log *os.File, n int) (agentEnd, error) {
+	worker, err := r.build(a)
+	if err != nil {
+		return agentEnd{}, err
+	}
+	var budget float64 // 0 = no limit
+	if r.g.BudgetUSD > 0 {
+		budget = r.g.BudgetUSD - r.st.CostUSD
+	}
+	watched, onStart, onEnd, done := r.watch(ctx, r.st.Status)
 	limit := attemptLimit(r.g)
 	left := goalLimit(r.g) - time.Duration(r.elapsed()*float64(time.Second))
 	goalCut := left < limit
@@ -559,8 +626,8 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		r.st.Uncosted = true // saved now, so that a kill leaves it
 		onStart(pid)
 	}
-	res, agentErr := r.agent.Run(timed, agent.Request{
-		Dir: dir, Prompt: text, Attempt: n, Env: proc.Env(slices.Concat(r.cfg.Env, r.entry.Env)),
+	res, agentErr := worker.Run(timed, agent.Request{
+		Dir: dir, Prompt: text, Attempt: n, Env: proc.Env(slices.Concat(r.cfg.Env, a.Env)),
 		BudgetUSD: budget, Log: log, OnStart: started, OnEnd: onEnd,
 	})
 	timedOut := errors.Is(agentErr, context.DeadlineExceeded)
@@ -571,94 +638,106 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		r.st.Unpriced = true
 	}
 	if err := done(agentErr); err != nil {
-		return "", errors.Join(err, r.unchanged())
+		return agentEnd{}, errors.Join(err, r.unchanged())
 	}
 	// Before any other git call, which the agent's settings could steer.
 	if err := r.unchanged(); err != nil {
-		return "", errors.Join(err, ctx.Err())
+		return agentEnd{}, errors.Join(err, ctx.Err())
 	}
 	if err := r.stayed(); err != nil {
-		return "", err
+		return agentEnd{}, err
 	}
 	switch {
 	case errors.Is(agentErr, proc.ErrSurvivors):
-		return "", errors.Join(ctx.Err(), agentErr)
+		return agentEnd{}, errors.Join(ctx.Err(), agentErr)
 	case ctx.Err() != nil: // before the attempt's own deadline, which looks alike
-		return "", ctx.Err()
+		return agentEnd{}, ctx.Err()
 	case errors.Is(agentErr, agent.ErrBudget):
-		return r.outOf("budget_usd", "the agent reached the money limit budget_usd")
+		return agentEnd{limit: "budget_usd", why: "the agent reached the money limit budget_usd"}, nil
 	case timedOut && goalCut:
-		return r.outOf("goal_minutes", fmt.Sprintf("the time limit goal_minutes (%s) cut attempt %d short, which is not counted", goalLimit(r.g), n))
-	case agentErr != nil && !timedOut:
-		return "", agentErr
+		return agentEnd{limit: "goal_minutes", why: fmt.Sprintf("the time limit goal_minutes (%s) cut attempt %d short, which is not counted", goalLimit(r.g), n)}, nil
+	case timedOut:
+		return agentEnd{timedOut: limit}, nil
 	}
+	return agentEnd{}, agentErr
+}
 
-	commit, err := r.repo.CommitAll(dir, start, fmt.Sprintf("draoi: goal %s task %s attempt %d", r.g.ID, r.task.ID, n))
-	if cerr := ctx.Err(); cerr != nil {
-		return "", cerr
-	}
-	if err != nil {
-		return r.fail("the work could not be committed: "+err.Error(), nil, "", true, false)
-	}
-	if err := r.repo.MoveRef(r.attemptRef(n), commit, ""); err != nil {
-		return "", err
-	}
-	tree, err := r.repo.Tree(commit)
-	if err != nil {
-		return "", err
-	}
-	if ok, err := r.repo.Descends(commit, r.tip); err != nil {
-		return "", err
-	} else if !ok {
-		return r.fail("the attempt's commit does not descend from the goal branch: history was rewritten", nil, tree, true, false)
-	}
-	if timedOut {
-		return r.fail(fmt.Sprintf("the agent timed out after %s", limit), nil, tree, false, true)
-	}
-	r.st.Status = store.Verifying
-	if err := r.save(); err != nil {
-		return "", err
-	}
+// verdict is what the gates say of a commit.
+type verdict struct {
+	why      string   // why it does not pass, or ""
+	log      *os.File // the failed check's, for the caller to close, or nil
+	clean    bool     // the next attempt must not build on the commit
+	findings string   // as TaskState.LastFindings
+}
 
-	changed, err := r.repo.ChangedFiles(r.tip, commit)
+// gates puts attempt n's commit, whose tree is tree, through everything that it has
+// to pass before the goal branch may hold it. An error says nothing of the work.
+func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, error) {
+	why, changed, err := r.inScope(commit)
+	if err != nil || why != "" {
+		return verdict{why: why, clean: true}, err
+	}
+	if changed == 0 {
+		return verdict{why: "no changes"}, nil
+	}
+	dir := r.s.AttemptDir(r.task.ID, n)
+	ev, v, err := r.judge(ctx, "task", r.task.Check, commit, filepath.Join(dir, "check.log"))
 	if err != nil {
-		return "", err
+		return v, err
 	}
-	if len(changed) == 0 {
-		return r.fail("no changes", nil, tree, false, false)
+	// A failure does not replace what shows why Draoi moved the branch to commit.
+	if ev.Commit != "" && (v.why == "" || r.tip != commit) {
+		if err := r.s.SaveEvidence(r.task.ID, n, ev); err != nil {
+			v.log.Close()
+			return verdict{}, err
+		}
 	}
-	if err := gate.Scope(changed, r.g, r.task, r.cfg); err != nil {
-		return r.fail(err.Error(), nil, tree, true, false)
+	if v.why != "" {
+		return v, nil
 	}
-	checkLog := filepath.Join(files, "check.log")
-	cl, err := create(checkLog)
+	// From here a run that stops leaves the state verifying, so that the next one
+	// judges this commit again instead of paying for another.
+	r.proven = true
+	if r.goalEv, v, err = r.judge(ctx, "goal", r.g.Check, commit, filepath.Join(dir, "goal.log")); v.why != "" {
+		r.proven = false
+	}
+	return v, err
+}
+
+// judge runs one check on commit for gates, with its log at path.
+func (r *run) judge(ctx context.Context, kind, command, commit, path string) (ev store.Evidence, v verdict, err error) {
+	log, err := create(path)
 	if err != nil {
-		return "", err
+		return ev, v, err
 	}
-	defer func() { cl.Close() }() // it can be replaced
-	ev, checkErr := r.check(ctx, "task", r.task.Check, commit, &cl)
+	defer func() { // log can be replaced
+		if v.log == nil {
+			log.Close()
+		}
+	}()
+	ev, checkErr := r.check(ctx, kind, command, commit, &log)
 	// The check runs the agent's code.
 	if err := r.unchanged(); err != nil {
-		return "", errors.Join(err, checkErr)
+		return ev, v, errors.Join(err, checkErr)
 	}
 	if err := r.stayed(); err != nil {
-		return "", errors.Join(err, checkErr)
+		return ev, v, errors.Join(err, checkErr)
 	}
 	if errors.Is(checkErr, gate.ErrCheckout) && !errors.Is(checkErr, gate.ErrEnvironment) {
-		return r.fail(checkErr.Error(), nil, tree, true, false)
+		return ev, verdict{why: checkErr.Error(), clean: true}, nil
 	}
 	if checkErr != nil {
-		return "", checkErr
+		return ev, v, checkErr
 	}
-	r.checks = append(r.checks, checked{"task check", ev, checkLog})
-	if err := r.s.SaveEvidence(r.task.ID, n, ev); err != nil {
-		return "", err
-	}
+	r.checks = append(r.checks, checked{kind + " check", ev, path})
 	if !ev.Proves(commit, r.approval.Hash) {
-		return r.fail("the check "+describe(ev, r.approval.Hash), cl, tree, false, false)
+		what := "the check "
+		if kind == "goal" {
+			what = "the goal check "
+		}
+		return ev, verdict{why: what + describe(ev, r.approval.Hash), log: log}, nil
 	}
-
-	return r.accept(ctx, commit)
+	return ev, v, nil
 }
 
 // spent names the limit of GOAL.md that is reached, if one is, and says why.
@@ -717,7 +796,7 @@ func (r *run) recheck(ctx context.Context) error {
 	return nil
 }
 
-// finish runs the goal check on the goal branch, which holds the task's work.
+// finish runs the goal check on a goal branch that holds accepted work.
 func (r *run) finish(ctx context.Context) (Outcome, error) {
 	r.held = true
 	path := filepath.Join(filepath.Dir(r.s.ReportPath()), "goal.log")
@@ -752,11 +831,25 @@ func (r *run) finish(ctx context.Context) (Outcome, error) {
 	return Accepted, nil
 }
 
-// fail counts a failed attempt, and blocks the task when the attempts are used
-// up or two in a row got nowhere. log is the failed check's, or nil. Timeouts
-// all read alike, so only their trees are compared.
-func (r *run) fail(reason string, log *os.File, tree string, clean, timedOut bool) (Outcome, error) {
-	reason = Visible(reason)
+// worker is the agent that has the task now.
+func (r *run) worker() contract.Agent {
+	if r.st.Takeover {
+		return r.agents.Takeover
+	}
+	return r.agents.Build
+}
+
+// common reports whether two TaskState.LastFindings share an entry.
+func common(a, b string) bool {
+	entries := strings.Split(a, "\n")
+	return slices.ContainsFunc(strings.Split(b, "\n"), func(e string) bool { return e != "" && slices.Contains(entries, e) })
+}
+
+// fail counts a failed attempt. When an agent's attempts are used up, or two in a
+// row got nowhere, the takeover agent gets the task, and if it had it, the task is
+// blocked. Timeouts all read alike, so only their trees are compared.
+func (r *run) fail(v verdict, tree string, timedOut bool) (Outcome, error) {
+	reason, log := Visible(v.why), v.log
 	var output, sum string
 	var whole *io.SectionReader
 	if log != nil {
@@ -776,33 +869,47 @@ func (r *run) fail(reason string, log *os.File, tree string, clean, timedOut boo
 			return "", err
 		}
 	}
-	same := r.st.Counted > 0 && (tree != "" && tree == r.st.LastTree || sum != "" && sum == r.st.LastFailureHash)
+	same := r.st.Counted > 0 && (tree != "" && tree == r.st.LastTree || sum != "" && sum == r.st.LastFailureHash || common(r.st.LastFindings, v.findings))
 	reason = head(reason)
 	text := reason
 	if output != "" {
 		text += "\n" + output
 	}
-	r.tries[len(r.tries)-1] = tried{r.st.Attempt, "failed", reason}
+	last := &r.tries[len(r.tries)-1]
+	last.result, last.why = "failed", reason
 	r.st.Counted++
 	r.st.Status, r.st.Reason = store.Pending, reason
-	r.st.LastFailure, r.st.LastFailureHash, r.st.LastTree = text, sum, tree
-	r.st.RestartClean, r.st.LastCounted = clean, r.st.Attempt
-	if clean {
+	r.st.LastFailure, r.st.LastFailureHash, r.st.LastTree, r.st.LastFindings = text, sum, tree, v.findings
+	r.st.RestartClean, r.st.LastCounted = v.clean, r.st.Attempt
+	if v.clean {
 		r.st.LastCounted = 0
 	}
-	var outcome Outcome
-	if same || r.st.Counted >= r.g.Attempts {
-		outcome, r.st.Status = Blocked, store.Blocked
-		if same {
-			r.st.Reason = "two attempts in a row got nowhere: " + reason
-		}
-		r.why = r.st.Reason
-	}
 	fmt.Fprintf(r.out, "Attempt %d failed\n", r.st.Attempt)
-	return outcome, r.save()
+	stuck := ""
+	switch {
+	case same:
+		stuck = "two attempts in a row got nowhere"
+	case r.st.Counted >= r.g.Attempts:
+		stuck = "the attempts are used up"
+	default:
+		return "", r.save()
+	}
+	first, second := name(r.agents.Build.Name), name(r.agents.Takeover.Name)
+	if r.st.Takeover {
+		r.st.Status = store.Blocked
+		r.st.Reason = fmt.Sprintf("%s got stuck, and so did %s after a fresh start: %s: %s", first, second, stuck, reason)
+		r.why = r.st.Reason
+		return Blocked, r.save()
+	}
+	// In one save, so that a kill leaves the task with one agent or the other. The
+	// time and money spent stay.
+	r.st.Takeover, r.st.RestartClean, r.st.Counted, r.st.LastCounted = true, true, 0, 0
+	r.st.LastTree, r.st.LastFailureHash, r.st.LastFindings = "", "", ""
+	fmt.Fprintf(r.out, "Taking over: %s starts again from the approved work (%s)\n", second, stuck)
+	return "", r.save()
 }
 
-func (r *run) elapsed() float64 { return r.before + time.Since(r.start).Seconds() }
+func (r *run) elapsed() float64 { return r.before + time.Since(r.began).Seconds() }
 
 func (r *run) save() error {
 	r.st.ElapsedSec = r.elapsed()

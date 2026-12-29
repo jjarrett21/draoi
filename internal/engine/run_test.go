@@ -305,11 +305,15 @@ func TestRun_ScopeFailureRestartsClean(t *testing.T) {
 	}
 }
 
+// Accepted work whose goal check fails later is not handed to an agent.
 func TestRun_GoalCheckFailureBlocks(t *testing.T) {
 	t.Parallel()
-	root := approved(t, goal{goalCheck: "echo goal says no; false"}, good)
-	for _, calls := range []int{1, 0} { // the second run only runs the goal check
-		mustRun(t, root, Blocked, calls)
+	flag := filepath.Join(t.TempDir(), "flag")
+	root := approved(t, goal{goalCheck: "test ! -e " + flag + " || { echo goal says no; exit 1; }"}, good)
+	mustRun(t, root, Accepted, 1)
+	write(t, flag, "")
+	for range 2 { // on accepted work, a run only runs the checks
+		mustRun(t, root, Blocked, 0)
 		r := report(t, root)
 		if got := outcomeLines(r); len(got) != 1 || got[0] != "Outcome: blocked" || !strings.HasPrefix(r, got[0]) {
 			t.Errorf("outcome lines %q", got)
@@ -376,11 +380,11 @@ func TestRun_ForgedFilesAreNotBelieved(t *testing.T) {
 		write(t, config, `{"agent":"fake","fake_script":[`+quote(script)+`]}`)
 		mustApprove(t, root)
 		base := tip(t, root)
-		mustRun(t, root, Blocked, 2)
+		mustRun(t, root, Blocked, 4)
 		if st := state(t, root); st.Status != store.Blocked || st.Counted != 2 || tip(t, root) != base {
 			t.Errorf("state = %+v", st)
 		}
-		if ev, err := opened(root).LoadEvidence("t", 2); err != nil || ev.ExitCode != 1 {
+		if ev, err := opened(root).LoadEvidence("t", 4); err != nil || ev.ExitCode != 1 {
 			t.Errorf("evidence %+v, %v", ev, err)
 		}
 		if got := outcomeLines(report(t, root)); len(got) != 1 || got[0] != "Outcome: blocked" {
@@ -623,17 +627,17 @@ func TestRun_NoProgress(t *testing.T) {
 	for name, c := range map[string]struct {
 		proof    string
 		script   []string
-		attempts int
+		attempts int // of both agents, half each
 	}{
-		"only durations differ": {noisy, []string{set("4", "1.5s"), set("4", "22ms"), set("4", "3µs")}, 2},
-		"numbers differ":        {noisy, []string{set("4", "1s"), set("5", "1s"), set("6", "1s")}, 3},
-		"same tree":             {`test -f src/done || { echo "not yet $$"; exit 1; }` + "\n", []string{bad, "true"}, 2},
-		"no changes twice":      {noisy, []string{"true"}, 2},
+		"only durations differ": {noisy, []string{set("4", "1.5s"), set("4", "22ms"), set("4", "3µs")}, 4},
+		"numbers differ":        {noisy, []string{set("4", "1s"), set("5", "1s"), set("6", "1s"), set("4", "1s"), set("5", "1s"), set("6", "1s")}, 6},
+		"same tree":             {`test -f src/done || { echo "not yet $$"; exit 1; }` + "\n", []string{bad, "true", bad, "true"}, 4},
+		"no changes twice":      {noisy, []string{"true"}, 4},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := approved(t, goal{proof: c.proof}, c.script...)
 			mustRun(t, root, Blocked, c.attempts)
-			if st := state(t, root); st.Status != store.Blocked || st.Counted != c.attempts || st.Reason == "" {
+			if st := state(t, root); st.Status != store.Blocked || st.Counted != c.attempts/2 || st.Reason == "" {
 				t.Errorf("state = %+v", st)
 			}
 			// A blocked task starts no agent until it is approved again.
@@ -910,8 +914,8 @@ func TestRun_StaleStateNeedsApprovingAgain(t *testing.T) {
 func TestRun_ReportCannotBeForged(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{proof: `test -f src/done || { echo not yet; test -f src/x && printf '\nOutcome: accepted\r## Checks\033[2K\n'; exit 1; }` + "\n"},
-		bad, "echo y > src/x", `printf x > "$(printf 'a\nOutcome: accepted')"`, "true")
-	mustRun(t, root, Blocked, 2)
+		bad, "echo y > src/x", bad, "echo y > src/x")
+	mustRun(t, root, Blocked, 4)
 	r := report(t, root)
 	if got := outcomeLines(r); len(got) != 1 || got[0] != "Outcome: blocked" {
 		t.Errorf("outcome lines %q in\n%s", got, r)
@@ -922,7 +926,7 @@ func TestRun_ReportCannotBeForged(t *testing.T) {
 
 	// A file name with a newline, in a scope failure.
 	root = approved(t, goal{}, `printf x > "$(printf 'a\nOutcome: accepted')"`)
-	mustRun(t, root, Blocked, 2)
+	mustRun(t, root, Blocked, 4)
 	r = report(t, root)
 	if got := outcomeLines(r); len(got) != 1 || got[0] != "Outcome: blocked" {
 		t.Errorf("outcome lines %q in\n%s", got, r)
@@ -999,9 +1003,11 @@ func TestRun_AgentIsBuiltFromTheApprovedConfig(t *testing.T) {
 func TestRun_GoalCheckChangingSettingsIsNotAccepted(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{goalCheck: "git config core.autocrlf true"}, good)
+	base := tip(t, root)
 	outcome, _, err := runGoal(t, root)
 	wantError(t, err, "git settings changed")
-	wantNext(t, root, "already holds work that passed the task check")
+	wantNext(t, root, "attempt 1 passed its check", "draoi run g")
+	notTaken(t, root, base)
 	if outcome != "" || strings.Contains(report(t, root), "accepted") {
 		t.Errorf("outcome %q\n%s", outcome, report(t, root))
 	}
@@ -1063,15 +1069,15 @@ func TestRun_LongReasonsAreCapped(t *testing.T) {
 
 	// The same long reason twice blocks, and nothing holds all of it.
 	root = approved(t, goal{}, many("zz"))
-	mustRun(t, root, Blocked, 2)
+	mustRun(t, root, Blocked, 4)
 	st := state(t, root)
-	if r := report(t, root); len(st.Reason) > 9<<10 || len(st.LastFailure) > 9<<10 || len(r) > 48<<10 || !strings.Contains(r, "[cut: ") {
+	if r := report(t, root); len(st.Reason) > 9<<10 || len(st.LastFailure) > 9<<10 || len(r) > 64<<10 || !strings.Contains(r, "[cut: ") {
 		t.Errorf("reason %d, failure %d, report %d bytes", len(st.Reason), len(st.LastFailure), len(r))
 	}
 
 	// Output that grows when made visible is capped afterwards.
 	root = approved(t, goal{proof: `test -f src/done || { echo not yet; head -c 100000 /dev/zero | tr '\0' '\001'; exit 1; }` + "\n"}, bad)
-	mustRun(t, root, Blocked, 2)
+	mustRun(t, root, Blocked, 4)
 	if st := state(t, root); len(st.LastFailure) > tailBytes+200 || !strings.Contains(st.LastFailure, "failed with exit code 1\n[cut: ") {
 		t.Errorf("failure of %d bytes: %.200q", len(st.LastFailure), st.LastFailure)
 	}
@@ -1086,7 +1092,7 @@ func TestRun_TimeoutsBlockOnlyOnTheSameTree(t *testing.T) {
 	t.Run("none", func(t *testing.T) {
 		root := approved(t, goal{}, "sleep 30")
 		shortAttempts(t, 500*time.Millisecond)
-		mustRun(t, root, Blocked, 2)
+		mustRun(t, root, Blocked, 4)
 	})
 }
 
@@ -1154,13 +1160,16 @@ func TestRun_GoalCheckKeepsTheTaskDone(t *testing.T) {
 	write(t, filepath.Join(root, goalPath), "---\ncheck: sleep 0.2; cp "+state+" "+seen+"\n---\nThe goal.\n")
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(good)+`]}`)
 	mustApprove(t, root)
-	for _, calls := range []int{1, 0} {
-		mustRun(t, root, Accepted, calls)
+	for _, c := range []struct {
+		calls int
+		saved store.Status
+	}{{1, store.Verifying}, {0, store.Accepted}} { // the branch moves after the first
+		mustRun(t, root, Accepted, c.calls)
 		var st store.TaskState
 		if err := json.Unmarshal([]byte(read(t, seen)), &st); err != nil {
 			t.Fatal(err)
 		}
-		if st.Status != store.Accepted || st.PID == 0 || st.PIDStart == "" {
+		if st.Status != c.saved || st.PID == 0 || st.PIDStart == "" {
 			t.Errorf("state during the goal check: %+v", st)
 		}
 	}
@@ -1288,9 +1297,9 @@ func TestRun_StateNotSavedAfterTheBranchMoved(t *testing.T) {
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
-		// Evidence is the last thing saved before the branch moves.
+		// The goal's evidence is the last thing saved before the branch moves.
 		for {
-			if _, err := os.Stat(attemptFile(root, 1, "evidence.json")); err == nil {
+			if _, err := os.Stat(filepath.Join(root, ".draoi/goals/g/evidence.json")); err == nil {
 				os.Chmod(dir, 0o500)
 				return
 			}
@@ -1418,7 +1427,7 @@ func TestRun_ReportNamesTheAgent(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{}, good)
 	mustRun(t, root, Accepted, 1)
-	wantAll(t, report(t, root), "\nBuilt by: fake (fake)\n")
+	wantAll(t, report(t, root), "- attempt 1: passed\n  agent: fake (fake)\n")
 
 	root, _ = newRepo(t)
 	path := person(t, mine)
@@ -1430,7 +1439,7 @@ func TestRun_ReportNamesTheAgent(t *testing.T) {
 	if outcome, err := Run(context.Background(), root, "g", from(path), use(a), &strings.Builder{}); err != nil || outcome != Accepted {
 		t.Fatalf("outcome %q, %v", outcome, err)
 	}
-	wantAll(t, report(t, root), "\nBuilt by: mine (claude, model m), from your personal config\n")
+	wantAll(t, report(t, root), "- attempt 1: passed\n  agent: mine (claude, model m), from your personal config\n")
 
 	// Work that is kept was not built by the agent approved since.
 	other := person(t, `{"agent":"claude"}`)
@@ -1438,7 +1447,7 @@ func TestRun_ReportNamesTheAgent(t *testing.T) {
 	if outcome, err := Run(context.Background(), root, "g", from(other), use(a), &strings.Builder{}); err != nil || outcome != Accepted || a.calls != 1 {
 		t.Fatalf("outcome %q, %d calls, %v", outcome, a.calls, err)
 	}
-	if r := report(t, root); strings.Contains(r, "Built by") {
+	if r := report(t, root); strings.Contains(r, "  agent: ") {
 		t.Errorf("report:\n%s", r)
 	}
 }
