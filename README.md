@@ -172,7 +172,9 @@ Each row that names a test has it in [`internal/engine/failures_test.go`](intern
 - Agents are not sandboxed. They run as you, with your files, ports, databases and network.
 - Draoi detects changes to the repo's settings that can alter what git checks out or commits, to the goal branch and saved approval during a run, and to the proof files. It does not detect every write elsewhere.
 - It does not check remotes, credentials, aliases, or hooks in `.git/hooks`. A hook that an agent leaves there runs the next time you use git yourself.
-- An agent that kills Draoi during its attempt can still forge the local approval, because it runs as you. After any stop you did not cause, read the approved files on `draoi/<goal>` before running again.
+- An agent that kills Draoi during its attempt can still forge the local approval, because it runs as you. After any run that did not end by itself or with one Ctrl-C, including `kill -9`, read the approved files on `draoi/<goal>` before running again.
+- An agent can also forge the approval of another goal in the same repo. Draoi warns when another goal's approval or branch changed during a run, but cannot tell whether that was you.
+- Removing the approval can fail, for example if the file was made immutable. Draoi says so. Do not run again until you have deleted it.
 
 **What a pass can hide**
 
