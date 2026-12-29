@@ -22,9 +22,9 @@ func TestFake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
+	dir, log := t.TempDir(), request(t).Log
 	run := func(attempt int) error {
-		_, err := a.Run(context.Background(), Request{Dir: dir, Attempt: attempt})
+		_, err := a.Run(context.Background(), Request{Dir: dir, Attempt: attempt, Log: log})
 		return err
 	}
 	if err := run(2); err != nil {

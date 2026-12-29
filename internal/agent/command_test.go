@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/jjarrett21/draoi/internal/contract"
-	"github.com/jjarrett21/draoi/internal/proc"
 )
 
 // runCommand runs words as agent "mine" in a new folder.
@@ -61,7 +60,7 @@ func TestCommand_PromptOnStdin(t *testing.T) {
 
 func TestCommand_NonZeroIsUnavailable(t *testing.T) {
 	_, _, err := runCommand(t, context.Background(), Request{}, "sh", "-c", "exit 7")
-	if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "exit code 7") {
+	if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "agent mine: exit code 7; its output is in /") || !strings.HasSuffix(err.Error(), "/agent.log") {
 		t.Errorf("err = %v", err)
 	}
 }
@@ -85,19 +84,47 @@ func TestCommand_Timeout(t *testing.T) {
 	if err != nil || pid <= 1 {
 		t.Fatalf("pid %d: %v", pid, err)
 	}
-	if _, err := proc.StartTime(pid); err == nil {
-		syscall.Kill(pid, syscall.SIGKILL) // this test started it
-		t.Errorf("process %d is still alive", pid)
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if syscall.Kill(pid, 0) == syscall.ESRCH {
+			return
+		}
+	}
+	syscall.Kill(pid, syscall.SIGKILL) // this test started it
+	t.Errorf("process %d is still alive", pid)
+}
+
+// program writes an executable file.
+func program(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The file is there, so "no such file or directory" alone would mislead.
+func TestCommand_CannotStart(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for name, first := range map[string]string{"no first line": "", "wrong interpreter": "#!/no/such/sh\n"} {
+		program(t, filepath.Join(bin, "tool"), first+"exit 0\n")
+		_, _, err := runCommand(t, context.Background(), Request{}, "tool")
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, s := range []string{"agent mine: ", filepath.Join(bin, "tool"), "could not be started", "check its first line"} {
+			if !strings.Contains(err.Error(), s) {
+				t.Errorf("%s: %q lacks %q", name, err, s)
+			}
+		}
 	}
 }
 
 // A PATH entry that is not absolute is one that a worker could put a program in.
 func TestCommand_RelativePathEntrySkipped(t *testing.T) {
 	work, bin := t.TempDir(), t.TempDir()
-	for path, to := range map[string]string{filepath.Join(work, "tool"): "false", filepath.Join(bin, "tool"): "true"} {
-		if err := os.Symlink("/usr/bin/"+to, path); err != nil {
-			t.Fatal(err)
-		}
+	for _, name := range []string{"tool", "claude"} {
+		program(t, filepath.Join(work, name), "#!/bin/sh\nexit 1\n")
+		program(t, filepath.Join(bin, name), "#!/bin/sh\necho '{\"type\":\"result\"}'\n")
 	}
 	was, err := os.Getwd()
 	if err != nil {
@@ -110,6 +137,15 @@ func TestCommand_RelativePathEntrySkipped(t *testing.T) {
 	path := ":.:" + bin
 	if _, _, err := runCommand(t, context.Background(), Request{Dir: work, Env: []string{"PATH=" + path}}, "tool"); err != nil {
 		t.Errorf("err = %v", err)
+	}
+	// The PATH that the agent gets counts, not Draoi's own.
+	own := t.TempDir()
+	program(t, filepath.Join(own, "claude"), "#!/bin/sh\nexit 1\n") // so that no real one can be started
+	t.Setenv("PATH", own+string(os.PathListSeparator)+os.Getenv("PATH"))
+	r := request(t)
+	r.Dir, r.Env = work, []string{"PATH=" + path}
+	if _, err := runClaude(t, context.Background(), contract.Agent{}, r); err != nil {
+		t.Errorf("claude: %v", err)
 	}
 	t.Setenv("PATH", ".:")
 	if err := Installed(contract.Agent{Name: "mine", Command: []string{"tool"}}); err == nil {

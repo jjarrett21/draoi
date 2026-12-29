@@ -14,27 +14,25 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/proc"
 )
 
 // claude runs Claude Code, without the person's own settings, hooks, plugins, MCP
 // servers, instructions and memory. The repo's own settings still apply.
-type claude struct {
-	model string
-	tools []string
-}
+type claude contract.Agent
 
 const noMemory = "CLAUDE_CODE_DISABLE_AUTO_MEMORY"
 
 func (c claude) args(settings string, budget float64) []string {
-	args := []string{"claude", "-p", "--output-format", "stream-json", "--verbose",
+	args := []string{"-p", "--output-format", "stream-json", "--verbose",
 		"--setting-sources", "project", "--settings", settings, "--strict-mcp-config", "--permission-mode", "acceptEdits"}
-	if len(c.tools) > 0 {
-		args = append(append(args, "--allowedTools"), c.tools...)
+	if len(c.AllowedTools) > 0 {
+		args = append(append(args, "--allowedTools"), c.AllowedTools...)
 	}
 	args = append(args, "--disallowedTools", "Bash(git push:*)")
-	if c.model != "" {
-		args = append(args, "--model", c.model)
+	if c.Model != "" {
+		args = append(args, "--model", c.Model)
 	}
 	if budget > 0 {
 		args = append(args, "--max-budget-usd", strconv.FormatFloat(budget, 'f', -1, 64))
@@ -58,8 +56,9 @@ func (c claude) Run(ctx context.Context, r Request) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	env = append(slices.Clip(env), noMemory+"=1") // the last value counts
-	code, err := proc.Run(ctx, proc.Cmd{Dir: r.Dir, Argv: c.args(string(settings), r.BudgetUSD), Env: env, Stdin: r.Prompt, Out: r.Log, OnStart: r.OnStart, OnEnd: r.OnEnd})
+	r.Env = append(slices.Clip(env), noMemory+"=1") // the last value counts
+	a := contract.Agent(c)
+	code, err := start(ctx, a, "claude", c.args(string(settings), r.BudgetUSD), r)
 	var res Result
 	// Up to where it is now: something that got away can still be writing to it.
 	after, statErr := r.Log.Stat()
@@ -72,20 +71,18 @@ func (c claude) Run(ctx context.Context, r Request) (Result, error) {
 		res = Result{CostUSD: *last.Cost, CostKnown: true}
 	}
 	switch {
-	case ctx.Err() != nil && err != nil:
-		return res, err
 	case err != nil:
-		return res, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		return res, stopped(ctx, err)
 	case readErr != nil:
 		return res, fmt.Errorf("%w: agent log: %w", ErrUnavailable, readErr)
 	case last == nil:
-		return res, fmt.Errorf("%w: claude gave no result (exit code %d) %s", ErrUnavailable, code, short(said))
+		return res, failed(a, r, strings.TrimSpace(fmt.Sprintf("no result (exit code %d) %s", code, short(said))))
 	case strings.HasPrefix(last.Subtype, "error_max_budget"):
 		return res, ErrBudget
 	case last.IsError || strings.HasPrefix(last.Subtype, "error"):
-		return res, fmt.Errorf("%w: claude: %s", ErrUnavailable, last.message())
+		return res, failed(a, r, last.message())
 	case code != 0:
-		return res, fmt.Errorf("%w: claude: exit code %d", ErrUnavailable, code)
+		return res, failed(a, r, fmt.Sprintf("exit code %d", code))
 	}
 	return res, nil
 }

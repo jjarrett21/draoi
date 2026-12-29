@@ -1077,11 +1077,12 @@ func TestFailure13_AgentBroken(t *testing.T) {
 			t.Parallel()
 			root := approved(t, goal{}, c.command)
 			base := tip(t, root)
-			wantExit(t, draoi(t, root, "run", "g"), 3, "draoi: the agent could not run: "+c.want, "Report: ")
+			want := "the agent could not run: agent fake: " + c.want + "; its output is in " + attemptFile(root, 1, "agent.log")
+			wantExit(t, draoi(t, root, "run", "g"), 3, "draoi: "+want, "Report: ")
 			if st := state(t, root); st.Counted != 0 || st.Status != store.Pending {
 				t.Errorf("state = %+v", st)
 			}
-			wantAll(t, report(t, root), "Outcome: error\n", "the agent could not run: "+c.want)
+			wantAll(t, report(t, root), "Outcome: error\n", want)
 			notTaken(t, root, base)
 		})
 	}

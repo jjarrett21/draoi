@@ -77,7 +77,7 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 		for _, program := range []string{"claude", "tool"} {
-			if err := os.Symlink("/usr/bin/false", filepath.Join(stub, program)); err != nil {
+			if err := os.WriteFile(filepath.Join(stub, program), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 				panic(err)
 			}
 		}

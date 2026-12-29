@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -15,16 +16,27 @@ import (
 type command contract.Agent
 
 func (c command) Run(ctx context.Context, r Request) (Result, error) {
+	a := contract.Agent(c)
+	code, err := start(ctx, a, c.Command[0], c.Command[1:], r)
+	return exited(ctx, a, r, code, err) // the cost is never known
+}
+
+// start runs program, as find returns it, for a.
+func start(ctx context.Context, a contract.Agent, program string, args []string, r Request) (int, error) {
 	env := r.Env
 	if env == nil {
 		env = proc.Env(nil)
 	}
-	path, err := find(contract.Agent(c), c.Command[0], env)
+	path, err := find(a, program, env)
 	if err != nil {
-		return Result{}, err
+		return -1, err
 	}
-	code, err := proc.Run(ctx, proc.Cmd{Dir: r.Dir, Argv: append([]string{path}, c.Command[1:]...), Env: env, Stdin: r.Prompt, Out: r.Log, OnStart: r.OnStart, OnEnd: r.OnEnd})
-	return exited(ctx, code, err) // the cost is never known
+	code, err := proc.Run(ctx, proc.Cmd{Dir: r.Dir, Argv: append([]string{path}, args...), Env: env, Stdin: r.Prompt, Out: r.Log, OnStart: r.OnStart, OnEnd: r.OnEnd})
+	// Not errors.As: an error about survivors can hold one too, and must stay.
+	if broken, ok := err.(*fs.PathError); ok {
+		err = explained(fmt.Sprintf("agent %s: %q could not be started (%v): if it is a script, check its first line, such as #!/bin/sh", a.Name, path, broken.Err))
+	}
+	return code, err
 }
 
 // Installed says whether the program that a runs can be found.
@@ -68,11 +80,11 @@ func find(a contract.Agent, program string, env []string) (string, error) {
 			}
 		}
 	}
-	return "", missing(fmt.Sprintf("agent %s: %q %s: install it, or change the agent in %s", a.Name, program, why, a.File()))
+	return "", explained(fmt.Sprintf("agent %s: %q %s: install it, or change the agent in %s", a.Name, program, why, a.File()))
 }
 
-// missing is an ErrUnavailable that says only what to do.
-type missing string
+// explained is an ErrUnavailable that says only what is wrong and what to do.
+type explained string
 
-func (m missing) Error() string { return string(m) }
-func (missing) Unwrap() error   { return ErrUnavailable }
+func (e explained) Error() string { return string(e) }
+func (explained) Unwrap() error   { return ErrUnavailable }

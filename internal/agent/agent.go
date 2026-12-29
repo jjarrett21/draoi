@@ -43,9 +43,9 @@ func New(a contract.Agent) (Agent, error) {
 	}
 	switch a.Use {
 	case "fake":
-		return fake(a.FakeScript), nil
+		return fake(a), nil
 	case "claude":
-		return claude{a.Model, a.AllowedTools}, nil
+		return claude(a), nil
 	}
 	return nil, fmt.Errorf("agent %q: unknown kind %q", a.Name, a.Use)
 }

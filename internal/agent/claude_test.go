@@ -142,13 +142,13 @@ func TestClaude_Errors(t *testing.T) {
 		"no message":    {`echo '{"type":"result","subtype":"error_max_turns"}'`, ErrUnavailable, "error_max_turns", Result{}},
 		"budget":        {`echo '{"type":"result","subtype":"error_max_budget_usd","is_error":true,"total_cost_usd":0.51}'; exit 1`, ErrBudget, "", Result{0.51, true}},
 		"bad flag":      {`echo "error: unknown option '--x'" >&2; exit 1`, ErrUnavailable, "unknown option '--x'", Result{}},
-		"no result":     {`echo '{"type":"system"}'`, ErrUnavailable, "no result", Result{}},
-		"exit code":     {`echo '{"type":"result","subtype":"success","result":"Done.","total_cost_usd":0.1}'; exit 3`, ErrUnavailable, "exit code 3", Result{0.1, true}},
+		"no result":     {`echo '{"type":"system"}'`, ErrUnavailable, "agent c: no result", Result{}},
+		"exit code":     {`echo '{"type":"result","subtype":"success","result":"Done.","total_cost_usd":0.1}'; exit 3`, ErrUnavailable, "agent c: exit code 3; its output is in /", Result{0.1, true}},
 		"long message":  {`printf '{"type":"result","is_error":true,"result":"why '; head -c 100000 /dev/zero | tr '\0' x; echo '"}'`, ErrUnavailable, "why xxx", Result{}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			stub(t, c.script)
-			got, err := runClaude(t, context.Background(), contract.Agent{}, request(t))
+			got, err := runClaude(t, context.Background(), contract.Agent{Name: "c"}, request(t))
 			if !errors.Is(err, c.is) || errors.Is(err, ErrBudget) != (c.is == ErrBudget) || got != c.cost {
 				t.Fatalf("result = %+v, %v", got, err)
 			}
