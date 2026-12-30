@@ -39,6 +39,7 @@ type limits struct {
 	attempt, check, goal func(contract.Goal) time.Duration
 	plan                 time.Duration // of one start of the planner
 	skipped              int           // how many attempt numbers in a row may have a ref already
+	step                 func()        // called after each thing that a join saves
 }
 
 func standard() limits {
@@ -48,6 +49,7 @@ func standard() limits {
 		goal:    func(g contract.Goal) time.Duration { return g.GoalTimeout },
 		plan:    30 * time.Minute,
 		skipped: 1000,
+		step:    func() {},
 	}
 }
 
@@ -344,7 +346,7 @@ func (r *run) remember() error {
 		if errors.Is(err, gitx.ErrNoRef) {
 			ev, everr := r.s.LoadEvidence(r.task.ID, n)
 			was, said, how := ev.Commit, "the saved evidence", "passed its check"
-			if everr != nil || ev.Kind != "task" || !ev.Proves(ev.Commit, r.hash) {
+			if everr != nil || !r.passing(ev) {
 				was, said, how = cleared(r.reviews, n), "review.json", "is to be judged again"
 				if was == "" {
 					was, said = r.st.Kept, "state.json"
@@ -383,6 +385,16 @@ func (r *run) remember() error {
 		}
 	}
 	return nil
+}
+
+// passing reports whether ev, as saved, says that work of the task passed its check. In a
+// lane it can be for either commit of a join that was cut short, each with its own hash.
+func (r *run) passing(ev store.Evidence) bool {
+	hash := r.hash
+	if r.team != nil {
+		hash = ev.ContractHash
+	}
+	return ev.Kind == "task" && ev.Proves(ev.Commit, hash)
 }
 
 // intact reports whether the goal branch is where this run left it and the
@@ -452,8 +464,8 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	// Before anything is checked out: an earlier run's agent may have set them.
-	if r.st.Settings != "" && r.st.Settings != r.settings {
-		return "", fmt.Errorf("%w: git settings are not what they were when an earlier run started: look at %s; put them back, or if you want them as they are, %s", gate.ErrEnvironment, settingsFiles, again)
+	if err := r.asBefore(); err != nil {
+		return "", err
 	}
 
 	if r.st.Status == store.Blocked {
@@ -527,6 +539,14 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		return "", fmt.Errorf("branch draoi/%s is checked out in %s: switch that folder to another branch", r.g.ID, name(at))
 	}
 	return r.work(ctx)
+}
+
+// asBefore fails if git's settings are not what they were when a run began that was stopped.
+func (r *run) asBefore() error {
+	if r.st.Settings == "" || r.st.Settings == r.settings {
+		return nil
+	}
+	return fmt.Errorf("%w: git settings are not what they were when an earlier run started: look at %s; put them back, or if you want them as they are, run \"draoi approve %s\"", gate.ErrEnvironment, settingsFiles, r.g.ID)
 }
 
 // begin reads all that a run needs once for its goal, before anything has run, and requires

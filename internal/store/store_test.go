@@ -890,3 +890,22 @@ func TestLoadTask_Kept(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+// A goal with one task has no base, and its file does not say so. One that is no hash is
+// dropped, as a run can do without.
+func TestLoadTask_Base(t *testing.T) {
+	s, hash := open(t.TempDir()), strings.Repeat("a", 40)
+	path := s.stateFile("t")
+	for base, want := range map[string]string{"": "", hash: hash, "run this": ""} {
+		if err := s.SaveTask("t", TaskState{Status: Pending, Base: base}); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil || strings.Contains(string(b), `"base"`) != (base != "") {
+			t.Errorf("%q: %v\n%s", base, err, b)
+		}
+		if st, err := s.LoadTask("t"); err != nil || st.Base != want {
+			t.Errorf("%q: %+v, %v", base, st, err)
+		}
+	}
+}

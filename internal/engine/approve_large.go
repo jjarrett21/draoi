@@ -70,6 +70,7 @@ func (p *part) keep(s *store.Store, commit, hash string, reviewOff bool) error {
 		p.state.Attempt, p.state.Used = p.attempt, last
 	}
 	p.state.Status = store.Accepted
+	p.state.Base = ""
 	p.state.Settings = "" // approving accepts git's settings as they are
 	p.state.Unpriced = false
 	p.state.Uncosted = p.state.Uncosted && p.state.CostKnown // the budget is new to the agents that ran

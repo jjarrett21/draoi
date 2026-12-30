@@ -41,13 +41,13 @@ func (r *run) join(ctx context.Context, n int, commit, tree string) (Outcome, er
 	refuse := func(v verdict, short string) (Outcome, error) {
 		defer v.log.Close()
 		r.say("Attempt %d cannot join: %s", n, short)
-		r.proven = false
 		if work != commit && !v.clean {
 			if err := r.repo.PutBack(r.attemptRef(n), work); err != nil {
 				return "", err
 			}
 			r.commits[n] = work
 		}
+		r.proven, r.st.Base = false, r.base
 		return r.fail(v, tree, false)
 	}
 
@@ -126,21 +126,26 @@ func (r *run) land(n int, commit, work string, ev store.Evidence) (Outcome, erro
 		reviews.List = append(slices.Clone(r.reviews.List), rv)
 	}
 	next := store.Join{Task: r.task.ID, Attempt: n, Commit: work}
-	r.taskEv, r.reviews, r.commits[n] = ev, reviews, work
-	err := r.s.SaveEvidence(r.task.ID, n, ev)
-	if err == nil && !r.g.ReviewOff {
-		err = r.s.SaveReviews(r.task.ID, reviews)
-	}
-	if err == nil {
-		err = r.repo.PutBack(r.attemptRef(n), work)
-	}
-	if err != nil {
-		return "", err
-	}
-
-	t.joined.Next = &next // only the lane that joins, and close, use it
-	if err := t.s.SaveJoined(t.joined); err != nil {
-		return "", err
+	r.taskEv, r.reviews, r.commits[n], r.st.Base = ev, reviews, work, r.base
+	for _, step := range []func() error{
+		func() error { return r.s.SaveEvidence(r.task.ID, n, ev) },
+		func() error {
+			if r.g.ReviewOff {
+				return nil
+			}
+			return r.s.SaveReviews(r.task.ID, reviews)
+		},
+		r.save, // the base, before the ref has work that needs it: see goOn
+		func() error { return r.repo.PutBack(r.attemptRef(n), work) },
+		func() error {
+			t.joined.Next = &next // only the lane that joins, and close, use it
+			return t.s.SaveJoined(t.joined)
+		},
+	} {
+		if err := step(); err != nil {
+			return "", err
+		}
+		t.limits.step()
 	}
 	// Last before the move: processes of other lanes can have changed either meanwhile.
 	if err := r.unchanged(); err != nil {
@@ -153,9 +158,12 @@ func (r *run) land(n int, commit, work string, ev store.Evidence) (Outcome, erro
 	if !at {
 		return "", err
 	}
+	t.limits.step()
 	t.joined.Next = nil
 	err = errors.Join(err, t.s.SaveJoined(t.joined))
+	t.limits.step()
 	outcome, serr := r.landed(work)
+	t.limits.step()
 	if err = errors.Join(err, serr); err != nil {
 		return "", err
 	}

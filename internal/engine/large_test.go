@@ -233,16 +233,13 @@ func TestLarge_RunsInParallel(t *testing.T) {
 		if r := report(t, root); saysAccepted(r) || !strings.Contains(r, "nothing has checked it as a whole") {
 			t.Errorf("report:\n%s", r)
 		}
-		// It is not a fresh approval any more.
-		_, _, err = runLarge(t, context.Background(), root, dir, &squad{})
-		if !errors.Is(err, ErrNeedsApproval) || !strings.Contains(err.Error(), "draoi approve g") {
-			t.Errorf("again: %v", err)
+		// All of it stays accepted, and there is nothing left to do, also after an approval.
+		for range 2 {
+			outcome, _, err = runLarge(t, context.Background(), root, dir, &squad{})
+			endsAs(t, outcome, Unchecked, err)
+			sound(t, root, "a", "b")
+			mustApprove(t, root)
 		}
-		// All of it stays accepted, and there is nothing left to do.
-		mustApprove(t, root)
-		outcome, _, err = runLarge(t, context.Background(), root, dir, &squad{})
-		endsAs(t, outcome, Unchecked, err)
-		sound(t, root, "a", "b")
 	})
 	t.Run("one at a time", func(t *testing.T) {
 		t.Parallel()
@@ -430,6 +427,12 @@ func TestLarge_StuckTaskLeavesOthers(t *testing.T) {
 	if b := taskState(t, root, "b"); b.Status != store.Pending || b.Attempt != 0 {
 		t.Errorf("b: %+v", b)
 	}
+	// A blocked task stays so until an approval, and no agent is started.
+	outcome, out, err = runLarge(t, context.Background(), root, dir, &squad{})
+	endsAs(t, outcome, Blocked, err)
+	sound(t, root, "d")
+	wantAll(t, out, "[a] Blocked: ", "[c] Does not start: it needs the work of a, which is blocked\n")
+	wantAll(t, report(t, root), "\n- a: blocked\n  | ", "\n- d: done, commit ")
 }
 
 func TestLarge_BaselineAtStart(t *testing.T) {
@@ -1112,7 +1115,12 @@ func TestLarge_NotSavedAfterTheMove(t *testing.T) {
 	ev := store.Evidence{Kind: "task", Commit: work, ContractHash: r.hash}
 	must(w.s.SaveEvidence("a", 1, ev))
 	folder := filepath.Join(root, ".draoi/goals/g/tasks/a")
-	must(os.Chmod(folder, 0o555))
+	steps := 0
+	w.limits.step = func() {
+		if steps++; steps == 5 { // the next is the move
+			must(os.Chmod(folder, 0o555))
+		}
+	}
 	t.Cleanup(func() { os.Chmod(folder, 0o755) })
 	if _, err = r.land(1, work, work, ev); err == nil || tip(t, root) != work {
 		t.Fatalf("the branch is at %s, %v", tip(t, root), err)
@@ -1210,9 +1218,7 @@ func TestLarge_Interrupt(t *testing.T) {
 	stoppedClean(t, root, dir, "b")
 	stoppedClean(t, root, dir, "c")
 	sound(t, root, "a")
-	wantAll(t, out, "Interrupted: \"draoi approve g\" and then \"draoi run g\" go on")
-	// What it says is true.
-	mustApprove(t, root)
+	wantAll(t, out, "Interrupted: \"draoi run g\" continues it")
 	c = &squad{scripts: map[string][]string{"b": {makes("b")}, "c": {makes("c")}, "d": {makes("d")}}}
 	outcome, _, err = runLarge(t, context.Background(), root, t.TempDir(), c)
 	endsAs(t, outcome, Unchecked, err)
@@ -1276,10 +1282,8 @@ func TestLarge_LeftoversOfEveryTask(t *testing.T) {
 			if err := opened(root).SaveTask(task, st); err != nil {
 				t.Fatal(err)
 			}
-			_, _, err := runLarge(t, context.Background(), root, dir, &squad{scripts: map[string][]string{"a": {makes("a")}, "b": {makes("b")}}})
-			if task != store.Final && !errors.Is(err, ErrNeedsApproval) {
-				t.Errorf("continued: %v", err)
-			}
+			outcome, _, err := runLarge(t, context.Background(), root, dir, &squad{scripts: map[string][]string{"a": {makes("a")}, "b": {makes("b")}}})
+			endsAs(t, outcome, Unchecked, err)
 			hasStopped(t, pid)
 			if st := taskState(t, root, task); st.PID != 0 {
 				t.Errorf("state: %+v", st)
@@ -1315,7 +1319,7 @@ func TestLarge_Program(t *testing.T) {
 	mustApprove(t, root)
 	wantExit(t, draoi(t, root, "run", "g"), 1, "goal g is unchecked")
 	sound(t, root, "a", "b", "c")
-	wantExit(t, draoi(t, root, "run", "g"), 2, "draoi approve g")
+	wantExit(t, draoi(t, root, "run", "g"), 1, "goal g is unchecked")
 }
 
 func TestReplay_NamesConflicts(t *testing.T) {

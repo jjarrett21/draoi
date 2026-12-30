@@ -75,6 +75,8 @@ type TaskState struct {
 	KeptAs int    `json:"kept_as"`
 	KeptBy string `json:"kept_by"`
 	MadeBy string `json:"made_by"` // the agent of the last attempt that was started
+	// In a goal with several tasks, the commit that the work of this one builds on.
+	Base string `json:"base,omitempty"`
 }
 
 // LastNumber is the last attempt number used, which no later attempt may have.
@@ -247,7 +249,7 @@ func (s *Store) LoadTask(task string) (TaskState, error) {
 	path := s.stateFile(task)
 	// The first three were kept here before there was a Record, and an older
 	// version saved none of the others.
-	st, err := load[TaskState](path, "tip", "head", "head_branch", "takeover", "last_findings", "waived", "used", "over_limit", "kept", "kept_as", "kept_by", "made_by")
+	st, err := load[TaskState](path, "tip", "head", "head_branch", "takeover", "last_findings", "waived", "used", "over_limit", "kept", "kept_as", "kept_by", "made_by", "base")
 	if errors.Is(err, fs.ErrNotExist) {
 		return TaskState{Status: Pending}, nil
 	}
@@ -256,6 +258,9 @@ func (s *Store) LoadTask(task string) (TaskState, error) {
 	}
 	if err := errors.Join(checkStatus(path, st.Status), checkNumbers(path, st)); err != nil {
 		return TaskState{}, err
+	}
+	if !savedHash.MatchString(st.Base) {
+		st.Base = "" // a run can do without
 	}
 	return st, plain(path, savedHash, st.Kept)
 }

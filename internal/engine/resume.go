@@ -122,19 +122,23 @@ func stopAll(s *store.Store, say func(format string, args ...any)) error {
 func (r *run) resume(ctx context.Context) (Outcome, error) {
 	n, approved := r.st.Attempt, r.approval.BaseCommit
 	commit := r.commits[n]
-	moved := commit != "" && commit != r.base && r.branch.at() == commit
-	if !moved && r.branch.at() != approved {
+	alone := r.team == nil // else the branch is not this task's, and has been looked at
+	moved := alone && commit != "" && commit != r.base && r.branch.at() == commit
+	if alone && !moved && r.branch.at() != approved {
 		return "", r.void(needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s: Draoi did not put it there", r.g.ID, approved)})
 	}
 	if moved && !r.lets(commit) { // Draoi saves the review before it moves the branch
 		return "", r.void(needsApproval{fmt.Errorf("the branch is at the work of attempt %d, but %s", n, r.noReview())})
 	}
-	ev, evErr := r.s.LoadEvidence(r.task.ID, n)
-	proved := evErr == nil && ev.Kind == "task" && ev.Proves(commit, r.hash)
-	// What accept leaves when it is stopped after moving the branch.
-	goal, goalErr := r.s.LoadGoalEvidence()
-	ours := moved && proved && r.st.Status == store.Verifying &&
-		goalErr == nil && goal.Kind == "goal" && goal.Proves(commit, r.hash)
+	proved, ours := r.proven, false // of a lane, as agents of others can have run by now
+	if alone {
+		ev, evErr := r.s.LoadEvidence(r.task.ID, n)
+		proved = evErr == nil && ev.Kind == "task" && ev.Proves(commit, r.hash)
+		// What accept leaves when it is stopped after moving the branch.
+		goal, goalErr := r.s.LoadGoalEvidence()
+		ours = moved && proved && r.st.Status == store.Verifying &&
+			goalErr == nil && goal.Kind == "goal" && goal.Proves(commit, r.hash)
+	}
 	// Work that was refused before its check ran has no evidence.
 	again := commit != "" && (commit == cleared(r.reviews, n) || commit == r.st.Kept)
 	if moved || proved || again {
@@ -158,10 +162,14 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 		if !moved || v.why == "" { // accept and fail fill in how it went
 			r.tries = append(r.tries, tried{n: n, agent: r.maker()})
 		}
+		if v.why == "" && !alone {
+			return r.join(ctx, n, commit, tree)
+		}
 		if v.why == "" {
 			return r.accept(commit)
 		}
 		if !moved {
+			r.proven = false
 			cache, err := r.repo.CacheDir()
 			if err != nil {
 				return "", err
@@ -223,7 +231,7 @@ func (r *run) accept(commit string) (Outcome, error) {
 func (r *run) landed(commit string) (Outcome, error) {
 	r.moved, r.held, r.landedAt = true, true, commit
 	r.tries[len(r.tries)-1].result = "passed"
-	r.st.Status, r.st.Reason = store.Accepted, ""
+	r.st.Status, r.st.Reason, r.st.Base = store.Accepted, "", ""
 	r.recMu.Lock()
 	if r.rec.Tip != "" { // only an approval, which shows the branch, makes up for a lost one
 		r.rec.Tip = commit

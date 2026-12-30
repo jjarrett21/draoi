@@ -56,7 +56,7 @@ func (t *team) unenforced() bool {
 }
 
 func (t *team) again() string {
-	return fmt.Sprintf("\"draoi approve %[1]s\" and then \"draoi run %[1]s\" go on. Tasks that are done stay so, the others start again", t.g.ID)
+	return fmt.Sprintf("\"draoi run %s\" continues it", t.g.ID)
 }
 
 // do has the goal's tasks worked on, and then looks at what that did to the rest.
@@ -90,6 +90,17 @@ func (t *team) proceed(ctx context.Context) (Outcome, error) {
 	if t.modes, err = t.repo.FileMode(); err != nil {
 		return "", err
 	}
+	killed := slices.ContainsFunc(t.lanes, func(r *run) bool { return r.st.Settings != "" })
+	for _, r := range t.lanes {
+		if killed && r.landedAt == "" {
+			if err := r.disbelieve(); err != nil {
+				return "", err
+			}
+		}
+		if err := r.asBefore(); err != nil {
+			return "", err
+		}
+	}
 	used := []contract.Agent{t.agents.Build, t.agents.Takeover}
 	if !t.g.ReviewOff {
 		used = append(used, t.agents.Review)
@@ -110,23 +121,25 @@ func (t *team) proceed(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	// Saved before any process starts, so that a kill cannot lose them.
+	if err := t.s.SaveJoined(t.joined); err != nil {
+		return "", err
+	}
 	for _, r := range t.lanes {
-		if t.fates[r.task.ID] != joined {
-			r.st.Settings = t.settings
-		}
+		r.st.Settings = t.settings
 		if err := r.save(); err != nil {
 			return "", err
 		}
 	}
+	if err := t.holds(ctx); err != nil {
+		return "", err
+	}
 	return t.work(ctx)
 }
 
-// load reads the state of every task, before anything has run. It requires it to be as an
-// approval leaves it.
-// shortcut: a goal that a run has worked on has to be approved again, which starts open tasks
-// over; go on from the saved state once a lane's base is saved too.
+// load reads what is saved, before anything has run. An agent can have written it, so it only
+// suggests how far the tasks are: joined work is checked again, and that of other tasks goes
+// through every gate again. It voids the approval if the branch is not where a run left it.
 func (t *team) load() error {
-	worked := needsApproval{fmt.Errorf("goal %[1]s was worked on since it was approved, and going on from there is not built yet: run \"draoi approve %[1]s\", which keeps the tasks that are done, and then this again", t.g.ID)}
 	var err error
 	if t.joined, err = t.s.LoadJoined(); err != nil {
 		return err
@@ -134,8 +147,6 @@ func (t *team) load() error {
 	if t.final, err = t.s.LoadTask(store.Final); err != nil {
 		return err
 	}
-	// Only from here: a task that stays done has what it cost before the approval too.
-	t.purse.earlier(t.final.ElapsedSec, t.final.CostUSD)
 	var lanes []*run
 	t.fates = map[string]fateOf{}
 	for _, task := range t.g.Order() {
@@ -150,39 +161,169 @@ func (t *team) load() error {
 		}
 		lanes = append(lanes, r)
 	}
-	base := t.approval.BaseCommit
-	if t.branch.at() != base || t.joined.Next != nil {
-		return worked
+	if err := t.loadJoined(lanes); err != nil {
+		return err
 	}
+	seconds, cost := t.final.ElapsedSec, 0.0
+	for _, r := range lanes {
+		// A task that stays done has what it cost before the approval.
+		if r.landedAt == t.approval.BaseCommit {
+			continue
+		}
+		seconds, cost = max(seconds, r.st.ElapsedSec), cost+r.st.CostUSD
+		if r.landedAt != "" {
+			continue
+		}
+		if err := r.recollect(); err != nil {
+			return err
+		}
+	}
+	// A task's state is saved before that of the goal, so a kill can leave the goal's behind.
+	t.purse.earlier(seconds, max(t.final.CostUSD, cost))
+	if t.purse.gone() { // no agent may get what rounding left
+		t.purse.earlier(seconds, max(t.final.CostUSD, cost, t.g.BudgetUSD))
+	}
+	t.lanes = lanes
+	return nil
+}
+
+// loadJoined finds which tasks the goal branch has the work of. A join that was stopped
+// counts if the branch has moved and the evidence is for that very commit.
+func (t *team) loadJoined(lanes []*run) error {
+	base, at := t.approval.BaseCommit, t.branch.at()
+	list, last := t.joined.List, base
+	if len(list) > 0 {
+		last = list[len(list)-1].Commit
+	}
+	sure := len(list)
+	if next := t.joined.Next; next != nil && at == next.Commit && at != last {
+		list, last = append(list, *next), at
+	}
+	if at != last {
+		return t.void(needsApproval{fmt.Errorf("branch draoi/%s is at %s, and not at %s, where the saved state has it: Draoi did not put it there", t.g.ID, at, last)})
+	}
+	for from, to := 0, 0; from < len(list); from = to {
+		commit := list[from].Commit
+		for to < len(list) && list[to].Commit == commit { // an approval keeps several with one commit
+			to++
+		}
+		view := t.g.View(t.ids(list[:to]), false)
+		hash, err := sum(only(t.files, view), view)
+		if err != nil {
+			return err
+		}
+		on, err := t.repo.Descends(at, commit)
+		if gitx.Interrupted(err) {
+			return err
+		}
+		for _, j := range list[from:to] {
+			i := slices.IndexFunc(lanes, func(r *run) bool { return r.task.ID == j.Task && r.landedAt == "" })
+			ok := on && i >= 0
+			if ok {
+				r := lanes[i]
+				r.hash, r.view = hash, view
+				ev, err := t.s.LoadEvidence(j.Task, j.Attempt)
+				done := r.st.Status == store.Accepted || r.st.Status == store.Verifying && commit != base // stopped before it was saved
+				ok = done && r.st.Attempt == j.Attempt && err == nil && ev.Kind == "task" && ev.Proves(commit, hash) && r.lets(commit)
+				// With this, close saves again what an agent can write over.
+				r.taskEv, r.proven, r.moved, r.held, r.landedAt = ev, true, true, true, commit
+				r.st.Status, r.st.Reason, r.st.Base = store.Accepted, "", ""
+				t.fates[j.Task] = joined
+			}
+			if !ok {
+				bad := needsApproval{fmt.Errorf("task %s is marked done, but what is saved about it does not prove branch draoi/%s: run \"draoi approve %s\"", j.Task, t.g.ID, t.g.ID)}
+				if from >= sure {
+					return t.void(bad)
+				}
+				return bad
+			}
+		}
+	}
+	t.joined = store.Joined{List: list}
+	if t.rec.Tip != "" {
+		t.rec.Tip = at
+	}
+	return nil
+}
+
+// recollect finds what the task, which has not joined, had when an earlier run stopped.
+func (r *run) recollect() error {
+	switch {
+	case r.st.Status == store.Blocked:
+		r.team.fates[r.task.ID], r.why = stuck, r.st.Reason
+	case r.st.Status == store.Accepted:
+		r.say("It was marked done, but branch draoi/%s does not have its work, so it is open again", r.g.ID)
+		r.st.Status = store.Pending
+	case r.st.Baseline:
+		r.say("The baseline check of an earlier run was interrupted.")
+		r.st.Status, r.st.Baseline = store.Pending, false
+	}
+	if err := r.remember(); err != nil {
+		return err
+	}
+	if r.cutShort() && r.commits[r.st.Attempt] != "" {
+		if ev, err := r.s.LoadEvidence(r.task.ID, r.st.Attempt); err == nil && r.passing(ev) {
+			r.taskEv, r.proven = ev, true
+		}
+	}
+	return nil
+}
+
+// holds requires the goal branch to have only the work of the tasks that have joined, with
+// their approved proof, and to pass their checks. Before any lane starts.
+func (t *team) holds(ctx context.Context) error {
+	if len(t.joined.List) == 0 {
+		return nil
+	}
+	at, base := t.branch.at(), t.approval.BaseCommit
 	view := t.g.View(t.ids(t.joined.List), false)
-	hash, err := sum(only(t.files, view), view)
+	files := only(t.files, view)
+	hash, err := sum(files, view)
 	if err != nil {
 		return err
 	}
-	kept := 0
-	for _, r := range lanes {
-		i := slices.IndexFunc(t.joined.List, func(j store.Join) bool { return j.Task == r.task.ID })
-		if i < 0 {
-			if r.st.Status != store.Pending || r.st.Counted != 0 || r.st.Takeover || r.st.Settings != "" || len(r.reviews.List) > 0 {
-				return worked
-			}
+	changed, err := t.repo.ChangedFiles(base, at)
+	if err != nil {
+		return err
+	}
+	var since contract.Task
+	for _, r := range t.lanes {
+		if r.landedAt != "" && r.landedAt != base {
+			since.Owns = append(since.Owns, r.task.Owns...)
+			since.Proof = append(since.Proof, r.task.Proof...)
+		}
+	}
+	changed = slices.DeleteFunc(changed, func(p string) bool { return slices.Contains(since.Proof, p) }) // verify looks at those
+	if err = gate.Scope(changed, t.g, since, t.cfg); err == nil {
+		if err = verify(t.repo, view, at, hash, files, t.modes); err != nil && !errors.Is(err, ErrNeedsApproval) && !errors.Is(err, gate.ErrCheckout) {
+			return err
+		}
+	}
+	if err != nil {
+		return t.void(needsApproval{fmt.Errorf("branch draoi/%s holds more or other than the work of %s and its approved tests: %w", t.g.ID, names(t.ids(t.joined.List)), err)})
+	}
+	for _, r := range t.lanes {
+		if r.landedAt == "" {
 			continue
 		}
-		kept++
-		j := t.joined.List[i]
-		r.base, r.hash, r.view = base, hash, view
-		ev, err := t.s.LoadEvidence(j.Task, j.Attempt)
-		if r.st.Status != store.Accepted || r.st.Attempt != j.Attempt || err != nil || ev.Kind != "task" || j.Commit != base || !ev.Proves(base, hash) || !r.lets(base) {
-			return needsApproval{fmt.Errorf("task %s is marked done, but what is saved about it does not prove branch draoi/%s: run \"draoi approve %s\"", j.Task, t.g.ID, t.g.ID)}
+		r.say("Checking that it still passes")
+		r.hash, r.view = hash, view
+		_, v, err := r.judge(ctx, "joined", "check of task "+r.task.ID, r.task.Check, at, filepath.Join(t.s.AttemptDir(r.task.ID, r.st.Attempt), "check.log"))
+		if err != nil {
+			return err
 		}
-		// With this, close saves again what an agent can write over.
-		r.taskEv, r.proven, r.moved, r.held, r.landedAt = ev, true, true, true, base
-		t.fates[j.Task] = joined
+		if v.why == "" {
+			v.log.Close()
+			continue
+		}
+		output := ""
+		if v.log != nil {
+			output, err = tail(v.log)
+			v.log.Close()
+		}
+		return errors.Join(fmt.Errorf("%w: task %s is done, but on branch draoi/%s, commit %s, %s. The command of that check: %s. It passed there before, so something on this computer changed. Its output:\n%s",
+			gate.ErrEnvironment, r.task.ID, t.g.ID, at, v.why, name(r.task.Check), block([]byte(output))), err)
 	}
-	if kept != len(t.joined.List) {
-		return worked
-	}
-	t.lanes = lanes
 	return nil
 }
 
@@ -207,6 +348,23 @@ func (t *team) work(ctx context.Context) (Outcome, error) {
 	ended := make(chan end)
 	running, said := 0, map[string]bool{}
 	var first error
+	// Finished work first: it can still join when a limit is reached, which ends the run once
+	// a task needs an agent.
+	turn := slices.Clone(t.lanes)
+	slices.SortStableFunc(turn, func(a, b *run) int {
+		if a.proven == b.proven {
+			return 0
+		} else if a.proven {
+			return -1
+		}
+		return 1
+	})
+	limit, _ := t.purse.spent()
+	for _, r := range t.lanes {
+		if t.fates[r.task.ID] == stuck {
+			t.blocked(r)
+		}
+	}
 	for {
 		over := 0 // tasks that take no place any more
 		for _, f := range t.fates {
@@ -216,7 +374,7 @@ func (t *team) work(ctx context.Context) (Outcome, error) {
 		}
 		t.purse.share(min(t.g.Parallel, len(t.lanes)-over))
 		if first == nil && t.limit == "" && ctx.Err() == nil {
-			for _, r := range t.lanes {
+			for _, r := range turn {
 				if t.fates[r.task.ID] != waiting {
 					continue
 				}
@@ -226,7 +384,7 @@ func (t *team) work(ctx context.Context) (Outcome, error) {
 						missing = append(missing, d)
 					}
 				}
-				if len(missing) == 0 && running < t.g.Parallel {
+				if len(missing) == 0 && running < t.g.Parallel && (limit == "" || r.proven || running == 0) {
 					r.say("Starting")
 					t.fates[r.task.ID] = working
 					running++
@@ -260,9 +418,7 @@ func (t *team) work(ctx context.Context) (Outcome, error) {
 			e.r.say("Done: its work is on branch draoi/%s, commit %s", t.g.ID, e.r.landedAt)
 		case e.outcome == Blocked:
 			t.fates[id] = stuck
-			line, _, _ := strings.Cut(e.r.why, "\n")
-			e.r.say("Blocked: %s", name(line))
-			t.bar(id)
+			t.blocked(e.r)
 		case !ending && e.outcome == OutOfBudget:
 			t.limit, t.why = e.r.limit, e.r.why
 			cancel()
@@ -296,6 +452,12 @@ func echo(err error) bool {
 	return (errors.Is(err, context.Canceled) || gitx.Interrupted(err)) && !errors.Is(err, proc.ErrSurvivors) && !errors.Is(err, ErrVoided)
 }
 
+func (t *team) blocked(r *run) {
+	line, _, _ := strings.Cut(r.why, "\n")
+	r.say("Blocked: %s", name(line))
+	t.bar(r.task.ID)
+}
+
 // bar has the tasks that need id, directly or not, never start.
 func (t *team) bar(id string) {
 	for _, r := range t.lanes {
@@ -327,11 +489,142 @@ func (r *run) lane(ctx context.Context) (outcome Outcome, err error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	tip, done := r.team.now()
-	if err := r.found(tip, done); err != nil {
-		return "", err
+	if outcome, err := r.goOn(ctx); outcome != "" || err != nil {
+		return r.ended(outcome, err)
 	}
 	return r.work(ctx)
+}
+
+// cutShort reports whether an earlier run was stopped during the last attempt.
+func (r *run) cutShort() bool {
+	return r.st.Status == store.Running || r.st.Status == store.Verifying
+}
+
+// goOn has the task build on what the goal branch has now, or, if it has work from an
+// earlier run, on the base of that. Work that passed is judged again. Neither an outcome nor
+// an error means that an attempt is due.
+func (r *run) goOn(ctx context.Context) (Outcome, error) {
+	n, had, ours := r.st.Attempt, len(r.commits) > 0, false
+	last := r.commits[r.st.LastCounted]
+	if had {
+		var err error
+		if ours, err = r.regain(); err != nil {
+			return "", err
+		}
+	}
+	if !ours {
+		tip, done := r.team.now()
+		if err := r.found(tip, done); err != nil {
+			return "", err
+		}
+	}
+	lost := had && !ours
+	if commit := r.commits[n]; r.cutShort() && commit != "" {
+		// A join saves its evidence, then its base, then the ref, and one that fails the ref
+		// before the base. Stopped in between, the evidence has the commit that fits the base.
+		at, err := r.fitting(commit, r.taskEv.Commit)
+		if err != nil {
+			return "", err
+		}
+		switch at {
+		case commit:
+		case "":
+			delete(r.commits, n)
+			r.proven, lost = false, true
+		default:
+			r.commits[n] = at
+			if err := r.repo.PutBack(r.attemptRef(n), at); err != nil {
+				return "", err
+			}
+		}
+	}
+	if last != "" {
+		at, err := r.fitting(last)
+		if err != nil {
+			return "", err
+		}
+		if at == "" {
+			r.st.RestartClean, lost = true, true
+		}
+	}
+	if lost {
+		r.say("What is saved about its work does not fit branch draoi/%s, so it starts again from what the branch has. That work is not used, but its failed attempts still count: %d", r.g.ID, r.st.Counted)
+	}
+	r.st.Base = r.base
+	if err := r.save(); err != nil {
+		return "", err
+	}
+	if r.cutShort() {
+		return r.resume(ctx)
+	}
+	return "", nil
+}
+
+// fitting is the first of commits that is built on the task's base, or "".
+func (r *run) fitting(commits ...string) (string, error) {
+	for _, c := range commits {
+		if c == "" {
+			continue
+		}
+		ok, err := r.repo.Descends(c, r.base)
+		if gitx.Interrupted(err) {
+			return "", err
+		}
+		if ok { // not if the commit is unknown
+			return c, nil
+		}
+	}
+	return "", nil
+}
+
+// regain has the task build on its saved base, if that is what Draoi makes of a commit that
+// the goal branch was at and the task's approved proof.
+func (r *run) regain() (bool, error) {
+	if r.st.Base == "" {
+		return false, nil
+	}
+	tip, err := r.repo.Resolve(r.st.Base + "^")
+	if err != nil {
+		if gitx.Interrupted(err) {
+			return false, err
+		}
+		return false, nil
+	}
+	if _, err := r.repo.Resolve(r.st.Base + "^2"); !errors.Is(err, gitx.ErrNoRef) {
+		if gitx.Interrupted(err) {
+			return false, err
+		}
+		return false, nil // a merge
+	}
+	r.team.mu.Lock()
+	list := slices.Clone(r.team.joined.List)
+	r.team.mu.Unlock()
+	// Those that an approval kept come first.
+	last := -1
+	for i, j := range list {
+		if j.Commit == tip {
+			last = i
+		}
+	}
+	if last < 0 && tip != r.approval.BaseCommit {
+		return false, nil
+	}
+	if err := r.found(tip, r.team.ids(list[:last+1])); err != nil {
+		return false, err
+	}
+	made, err := r.repo.Tree(r.base)
+	if err != nil {
+		return false, err
+	}
+	saved, err := r.repo.Tree(r.st.Base)
+	if err != nil {
+		return false, err
+	}
+	if saved != made {
+		return false, nil
+	}
+	r.base = r.st.Base
+	return true, nil
 }
 
 // found has the task build on tip, which has the work of done, with its own approved proof
@@ -397,15 +690,16 @@ func (r *run) unfit(err error) (Outcome, error) {
 // shortcut: one line a task; it needs the requirements, checks and reviews once the last
 // checks can accept the goal.
 func (t *team) report(outcome Outcome, failed error) error {
+	again := fmt.Sprintf("run \"draoi run %s\"", t.g.ID)
 	approve := fmt.Sprintf("run \"draoi approve %[1]s\" and then \"draoi run %[1]s\". Tasks that are done stay so, the others start again", t.g.ID)
 	var next string
 	switch {
 	case errors.Is(failed, ErrVoided):
 		outcome, next = "error", fmt.Sprintf("read the files and agents again, and what branch draoi/%[1]s holds, then run \"draoi approve %[1]s\"", t.g.ID)
 	case errors.Is(failed, context.Canceled):
-		outcome, next = "error", approve
-	case failed != nil && len(t.lanes) == 0 && !errors.Is(failed, ErrNeedsApproval) && !errors.Is(failed, store.ErrNotApproved):
-		outcome, next = "error", fmt.Sprintf("fix the problem below, then run \"draoi run %s\"", t.g.ID)
+		outcome, next = "error", again+" to continue it"
+	case failed != nil && !errors.Is(failed, ErrNeedsApproval) && !errors.Is(failed, store.ErrNotApproved):
+		outcome, next = "error", "fix the problem below, then "+again
 	case failed != nil:
 		outcome, next = "error", "fix the problem below, then "+approve
 	case outcome == Blocked:
@@ -468,7 +762,9 @@ func (r *run) standsAt(f fateOf) string {
 	case barred:
 		return "not started: " + r.why
 	case waiting:
-		return "not started"
+		if r.st.Base == "" {
+			return "not started"
+		}
 	}
 	s := fmt.Sprintf("not done; failed attempts since %s: %d", since(r.st), r.st.Counted)
 	if r.proven {
