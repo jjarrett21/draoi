@@ -199,8 +199,9 @@ func (t *team) proceed(ctx context.Context) (Outcome, error) {
 }
 
 // load reads what is saved, before anything has run. An agent can have written it, so it only
-// suggests how far the tasks are: joined work is checked again, and that of other tasks goes
-// through every gate again. It voids the approval if the branch is not where a run left it.
+// suggests how far the tasks are: joined work is checked again, and so is that of other tasks
+// before it joins. Saved reviews are trusted, though, if the run before ended cleanly: see
+// spares, and disbelieve for a run that was killed. It voids the approval if the branch is not where a run left it.
 func (t *team) load() error {
 	lanes, err := t.read()
 	if err != nil {

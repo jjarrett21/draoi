@@ -536,7 +536,8 @@ func (p *planner) commitAll(ctx context.Context, g contract.Goal, all []file, ha
 }
 
 // proveLarge is prove for a draft with several tasks, or one that should have them. It finds
-// all that is wrong: others and much are what prove has found.
+// all that is wrong: others and much are what prove has found. Only if the person asked for one
+// task is that all it says, and nothing runs, as nothing of such a draft can be used.
 func (p *planner) proveLarge(ctx context.Context, tasks, changed []string, others, much string) (why string, err error) {
 	dir := ".draoi/goals/" + p.draft.Goal + "/tasks"
 	var problems []string
@@ -546,20 +547,26 @@ func (p *planner) proveLarge(ctx context.Context, tasks, changed []string, other
 		}
 	}
 	large := p.draft.Size == "large"
-	reason, split := head(p.draft.Why, reasonBytes/4), head(strings.Join(p.draft.Split, "\n"), reasonBytes/2)
+	reason := head(p.draft.Why, reasonBytes/4)
+	several := "Why the planner wants several:\n" + reason
+	if split := head(strings.Join(p.draft.Split, "\n"), reasonBytes/2); split != "" {
+		several += "\nIt would be split into:\n" + split
+	}
+	// An earlier draft can have left folders, as the planner works on in the same worktree.
+	folders := fmt.Sprintf("%s has %d tasks: %s. Delete all but one of these folders", dir, len(tasks), some(tasks))
 	switch {
+	case p.req.Small && large:
+		return "The person asked for one task, and this is a large goal. " + several, nil
 	case p.req.Small:
-		text := "The person asked for one task, and this is a large goal. Why the planner wants several:\n" + reason
-		if split != "" {
-			text += "\nIt would be split into:\n" + split
-		}
-		add(text)
+		return "The person asked for one task, but " + folders + ".", nil
 	case p.req.Large && !large:
 		add("The person asked for several tasks, and this is a small goal. Why the planner wants one:\n" + reason)
 	case !large:
-		add(fmt.Sprintf("%s says that the goal is small, but %s has %d tasks.", plan.DraftFile, dir, len(tasks)))
+		add(fmt.Sprintf("%s says that the goal is small, but %s, or say that the size is large.", plan.DraftFile, folders))
 	case len(tasks) == 1:
-		add(fmt.Sprintf("A large goal has %d to %d tasks, and %s has only one.", minTasks, maxTasks, dir))
+		add(fmt.Sprintf("A large goal has %d to %d tasks, and %s has only one. %s", minTasks, maxTasks, dir, several))
+	case len(tasks) > maxTasks:
+		much += " " + several
 	}
 	add(others)
 	add(much)
@@ -652,15 +659,17 @@ func (p *planner) wrongSplit(g contract.Goal, tasks []string) string {
 		}
 		ids = append(ids, id)
 	}
+	hint := ""
 	for _, id := range tasks {
 		if !slices.Contains(ids, id) {
 			wrong = append(wrong, "it lacks task "+name(id))
+			hint = " Name each task there, or delete its folder if it is left from an earlier draft."
 		}
 	}
 	if len(wrong) == 0 {
 		return ""
 	}
-	return fmt.Sprintf(`"split" in %s does not fit the tasks: %s.`, plan.DraftFile, strings.Join(wrong, "; "))
+	return fmt.Sprintf(`"split" in %s does not fit the tasks: %s.%s`, plan.DraftFile, strings.Join(wrong, "; "), hint)
 }
 
 // tryAll runs the check of each task of g as an approval would, which all has the files for.

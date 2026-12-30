@@ -156,13 +156,15 @@ func TestPlan_LargeBadDraft(t *testing.T) {
 		"split": {nil, sayLarge("large", `"page: x","log: x","log: y","web: x","Store, and more"`),
 			[]string{"it lacks task store", "log is there twice", "there is no task web", `does not begin with the name of a task and a colon: Store, and more`}, 3},
 		"split in the wrong order": {nil, sayLarge("large", `"page: x","log: x","store: x"`), []string{"page waits for store, so it comes after it."}, 3},
-		"says small":               {nil, sayLarge("small", ""), []string{"draft.json says that the goal is small, but " + webDir + "/tasks has 3 tasks."}, 3},
+		"says small":               {nil, sayLarge("small", ""), []string{"draft.json says that the goal is small, but " + webDir + "/tasks has 3 tasks: log, page, store.", "Delete all but one of these folders, or say that the size is large."}, 3},
 		"one task": {[]func(string){func(dir string) {
 			os.RemoveAll(filepath.Join(dir, webDir, "tasks/page"))
 			os.RemoveAll(filepath.Join(dir, webDir, "tasks/log"))
-		}}, sayLarge("large", `"store: x"`), []string{"A large goal has 2 to 8 tasks, and " + webDir + "/tasks has only one."}, 1},
+		}}, sayLarge("large", `"store: x"`), []string{"A large goal has 2 to 8 tasks, and " + webDir + "/tasks has only one. Why the planner wants several:\n  | Two parts.\n  | It would be split into:\n  | store: x\n"}, 1},
 		"nine tasks": {[]func(string){add(map[string]string{"t4": "", "t5": "", "t6": "", "t7": "", "t8": "", "t9": ""})}, nil,
-			[]string{"at least 9 tasks, and a plan can have at most 8"}, 0},
+			[]string{"at least 9 tasks, and a plan can have at most 8. Why the planner wants several:\n  | Two parts.\n  | It would be split into:\n  | store: Keep sessions."}, 0},
+		"a renamed task left its folder": {[]func(string){add(map[string]string{"old": ""})}, nil,
+			[]string{"it lacks task old. Name each task there, or delete its folder if it is left from an earlier draft."}, 4},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -238,7 +240,49 @@ func TestPlan_Size(t *testing.T) {
 		lacks(t, p.prompts[1], several, "\n## A large goal\n")
 		wantAll(t, p.prompts[2], "  | "+one+", and this is a large goal. Why the planner wants several:\n  | Two parts.\n  | It would be split into:\n  | store: Keep sessions.\\x1b[2J\n  | page: Show them.\n")
 		wantAll(t, out, "Size: small\n")
-		lacks(t, out, "\nTasks:\n")
+		// Nothing of the refused draft is of use, so nothing of it runs.
+		lacks(t, out, "\nTasks:\n", "\nBaseline of task ")
+	})
+	// The planner works on in the folder that has its earlier draft.
+	t.Run("small, with folders of a large draft", func(t *testing.T) {
+		t.Parallel()
+		oneLeft := func(ctx context.Context, r agent.Request) (agent.Result, error) {
+			os.RemoveAll(filepath.Join(r.Dir, webDir, "tasks/page"))
+			os.RemoveAll(filepath.Join(r.Dir, webDir, "tasks/log"))
+			return sayLarge("small", "")(ctx, r)
+		}
+		p, _, out, err := planFor(t, planRepo(t, claudeOnly), "", small, asks(), draftsWeb(t), sayLarge("small", ""), oneLeft)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, told, _ := strings.Cut(p.prompts[3], "\n## An earlier try\n")
+		wantAll(t, told, "  | "+one+", but "+webDir+"/tasks has 3 tasks: log, page, store. Delete all but one of these folders.\n")
+		lacks(t, told, "this is a large goal", "Two parts.")
+		lacks(t, out, "\nBaseline of task ")
+	})
+	t.Run("small, under another goal name", func(t *testing.T) {
+		t.Parallel()
+		root := planRepo(t, claudeOnly)
+		_, _, out, err := planFor(t, root, "", small, asks(), draftsWeb(t), drafts())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantAll(t, out, "they were left out: "+webDir+"/GOAL.md, ")
+		if _, err := os.Stat(filepath.Join(root, webDir)); err == nil {
+			t.Error("the earlier goal is written")
+		}
+	})
+	t.Run("large, under another goal name", func(t *testing.T) {
+		t.Parallel()
+		root := planRepo(t, claudeOnly)
+		_, _, out, err := planFor(t, root, "", large, asks(), drafts(), draftsWeb(t), says())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantAll(t, out, "they were left out: "+draftDir+"/GOAL.md, ")
+		if _, err := os.Stat(filepath.Join(root, draftDir)); err == nil {
+			t.Error("the earlier goal is written")
+		}
 	})
 	for name, c := range map[string]struct {
 		req   PlanRequest

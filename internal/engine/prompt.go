@@ -261,7 +261,11 @@ func draftPrompt(dogma []byte, cfg contract.Config, req PlanRequest, questions, 
 
 ## Size
 `)
-	b.WriteString("The size is `small` if one agent can do the work as one task. It is `large` if it needs several tasks. Prefer `small`.\n")
+	b.WriteString("The size is `small` if one agent can do the work as one task. It is `large` if it needs several tasks.")
+	if !req.Small && !req.Large {
+		b.WriteString(" Prefer `small`.")
+	}
+	b.WriteString("\n")
 	if req.Small {
 		b.WriteString("The person asked for one task, so the size has to be `small`. A draft with several tasks does not count.\n")
 	}
@@ -347,10 +351,11 @@ All paths are plain paths from the top of the repo, such as src/total.sh.
 - ` + "`goal`" + `: the name of the goal's folder.
 - ` + "`size`" + `: ` + "`small` or `large`" + `.
 - ` + "`why`" + `: why that size, in a sentence or two.
-- ` + "`split`" + `: an empty list for a small goal. For a large one see below.
-`)
+- ` + "`split`" + `: an empty list for a small goal.`)
 	if !req.Small {
-		b.WriteString(largeGoal)
+		b.WriteString(" For a large one see below.\n" + largeGoal)
+	} else {
+		b.WriteString("\n")
 	}
 	writeList(&b, "Goal names that are taken", taken)
 	if cfg.Setup != "" {

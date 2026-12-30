@@ -188,7 +188,11 @@ func TestDraftPrompt(t *testing.T) {
 
 	bare := draftPrompt(nil, contract.Config{}, PlanRequest{Issue: "the issue", Small: true}, nil, nil, nil)
 	wantAll(t, bare, "asked for one task")
-	lacks(t, bare, "\n## A large goal", "\n## Questions", "  | the check", "risky path", "rotected path", "install step", "are taken")
+	big := draftPrompt(nil, contract.Config{}, PlanRequest{Issue: "the issue", Large: true}, nil, nil, nil)
+	wantAll(t, big, "has to be `large`", "see below")
+	lacks(t, big, "Prefer `small`")
+	wantAll(t, aDraftPrompt("the issue"), "Prefer `small`", "see below")
+	lacks(t, bare, "Prefer `small`", "see below", "\n## A large goal", "\n## Questions", "  | the check", "risky path", "rotected path", "install step", "are taken")
 }
 
 func TestPlan_IssueIsData(t *testing.T) {
