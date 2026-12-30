@@ -43,7 +43,8 @@ func open(repo gitx.Repo, goalID string) (*store.Store, error) {
 	return store.Open(repo.Root, common, goalID)
 }
 
-// refuseLarge is for every command that loads a goal, before it does anything else.
+// refuseLarge is for every command that loads a goal and cannot take on several tasks yet,
+// before it does anything else.
 func refuseLarge(g contract.Goal) error {
 	if g.Large() {
 		return needsApproval{fmt.Errorf("goal %s has %d tasks: goals with several tasks are not supported yet", g.ID, len(g.Tasks))}
@@ -52,7 +53,8 @@ func refuseLarge(g contract.Goal) error {
 }
 
 // Approve shows a goal under root, asks on in, and on a yes commits what it
-// showed to the goal branch, once that commit has behaved as the task expects.
+// showed to the goal branch, once that commit has behaved as the task expects. Of several
+// tasks, the branch gets the proof only of those whose work it has.
 // The user's checkout is only read, apart from Draoi's own files under .draoi/.
 func Approve(ctx context.Context, root, goalID string, personal contract.Personal, in io.Reader, out io.Writer) (err error) {
 	r, err := gitx.Find(root)
@@ -64,9 +66,6 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	g, _, err := contract.Load(root, goalID)
 	if err != nil {
 		return needsApproval{err}
-	}
-	if err := refuseLarge(g); err != nil {
-		return err
 	}
 	s, err := open(r, goalID)
 	if err != nil {
@@ -119,17 +118,26 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 			return err
 		}
 	}
-	task := g.Tasks[0]
-	state, err := s.LoadTask(task.ID)
+	parts := partsOf(g)
+	for _, p := range parts {
+		if err := p.load(s, g.ReviewOff); err != nil {
+			return err
+		}
+	}
+	// Also for a goal that had several tasks before.
+	final := &part{task: contract.Task{ID: store.Final}}
+	if err := final.load(s, g.ReviewOff); err != nil {
+		return err
+	}
+	if g.Large() || final.state != (store.TaskState{Status: store.Pending}) {
+		parts = append(parts, final)
+	}
+	joined, err := s.LoadJoined()
 	if err != nil {
 		return err
 	}
 	rec, err := s.LoadRecord()
 	if err != nil {
-		return err
-	}
-	reviews, err := s.LoadReviews(task.ID)
-	if err != nil && !g.ReviewOff {
 		return err
 	}
 
@@ -163,10 +171,37 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	if err != nil {
 		return err
 	}
+	list, err := acceptedOn(r, s, g, joined, parts, old, removed)
+	if err != nil {
+		return err
+	}
+	// What the goal branch will hold.
+	view, kept := g, []string(nil)
+	var early []string // proof of open tasks that it holds now
+	if g.Large() {
+		for _, j := range list {
+			i := slices.IndexFunc(parts, func(p *part) bool { return p.task.ID == j.Task })
+			if ok, err := parts[i].unedited(r, s, goalID, j.Attempt, files, modes); err != nil {
+				return err
+			} else if ok {
+				kept = append(kept, j.Task)
+			}
+		}
+		view = g.View(kept, false)
+		if early, err = openProof(r, base, g, view); err != nil {
+			return err
+		}
+	}
 
 	var shown bytes.Buffer
 	show(&shown, g, cfg, setup, files, removed, dirty, base, from, modes)
-	shown.WriteString(missesNote(root, goalID, task.ID))
+	for _, t := range g.Tasks {
+		note := missesNote(root, goalID, t.ID)
+		if g.Large() && note != "" {
+			note = fmt.Sprintf("\nTask %s:%s", t.ID, note)
+		}
+		shown.WriteString(note)
+	}
 	moved := headNote(r, g, cfg, noted(rec, root))
 	if moved != "" {
 		fmt.Fprintf(&shown, "\nwarning: %s", moved)
@@ -176,23 +211,30 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 			return err
 		}
 	}
-	if old != "" && state.Status == store.Accepted && !g.ReviewOff && settled(reviews, old) < 0 {
-		fmt.Fprintln(&shown, "\nwarning: the accepted work has no review on record. If its check still passes, a yes accepts it without one.")
-	}
-	// The state, approval and evidence as they are before anything runs.
-	was := &run{whole: &whole{limits: standard(), repo: r, s: s, g: g, cfg: cfg, purse: newPurse(standard(), g)}, task: task, st: state, reviews: reviews}
-	was.purse.earlier(state.ElapsedSec, state.CostUSD)
-	work, why := was.finished(files, removed, old, modes)
-	if work != "" || why != "" {
-		history := "passed its check before a limit ended the run"
-		if state.Kept != "" {
-			history = "holds work kept from an earlier approval"
+	one := parts[0] // the only task, unless there are several
+	var was *run
+	var work, why string
+	if g.Large() {
+		showParts(&shown, parts, list, kept, early, g.ReviewOff)
+	} else {
+		if old != "" && one.state.Status == store.Accepted && !g.ReviewOff && settled(one.reviews, old) < 0 {
+			fmt.Fprintln(&shown, "\nwarning: the accepted work has no review on record. If its check still passes, a yes accepts it without one.")
 		}
-		fmt.Fprintf(&shown, "\nAttempt %d %s. ", state.Attempt, history)
-		if work != "" {
-			fmt.Fprintf(&shown, "A yes keeps its work, commit %s. The next run puts it through everything again, before any builder starts.\n", work)
-		} else {
-			fmt.Fprintf(&shown, "A yes does not use its work, and starts again from the approved work, because %s.\n", why)
+		// The state, approval and evidence as they are before anything runs.
+		was = &run{whole: &whole{limits: standard(), repo: r, s: s, g: g, cfg: cfg, purse: newPurse(standard(), g)}, task: one.task, st: one.state, reviews: one.reviews}
+		was.purse.earlier(one.state.ElapsedSec, one.state.CostUSD)
+		work, why = was.finished(files, removed, old, modes)
+		if work != "" || why != "" {
+			history := "passed its check before a limit ended the run"
+			if one.state.Kept != "" {
+				history = "holds work kept from an earlier approval"
+			}
+			fmt.Fprintf(&shown, "\nAttempt %d %s. ", one.state.Attempt, history)
+			if work != "" {
+				fmt.Fprintf(&shown, "A yes keeps its work, commit %s. The next run puts it through everything again, before any builder starts.\n", work)
+			} else {
+				fmt.Fprintf(&shown, "A yes does not use its work, and starts again from the approved work, because %s.\n", why)
+			}
 		}
 	}
 	if warning := unset(cfg, used...); warning != "" {
@@ -237,17 +279,19 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 			note(rec, root, at)
 		}
 		err := s.SaveRecord(rec)
-		if now, e := s.LoadTask(task.ID); e != nil || now != state {
-			err = errors.Join(err, s.SaveTask(task.ID, state))
+		for _, p := range parts {
+			err = errors.Join(err, p.restore(s, g.ReviewOff))
 		}
-		if now, e := s.LoadReviews(task.ID); !g.ReviewOff && (e != nil || !reflect.DeepEqual(now, reviews)) {
-			err = errors.Join(err, s.SaveReviews(task.ID, reviews))
+		if now, e := s.LoadJoined(); e != nil || !reflect.DeepEqual(now, joined) {
+			err = errors.Join(err, s.SaveJoined(joined))
 		}
 		return err
 	}
 	// Before anything runs: an orphan of a killed run could disturb it.
-	if err := stopLeftover(&state, (&terminal{out: out}).say); err != nil {
-		return err
+	for _, p := range parts {
+		if err := stopLeftover(&p.state, (&terminal{out: out}).say); err != nil {
+			return err
+		}
 	}
 
 	commit, err := build(r, files, removed, base, goalID)
@@ -262,56 +306,16 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		return err
 	}
 
-	// An accepted task may stay so only if its task file and proof are those of
-	// the commit that was accepted. The goal branch can hold later edits.
-	recheck := false
-	if old != "" && state.Status == store.Accepted {
-		paths := append(slices.Clone(task.Proof), ".draoi/goals/"+goalID+"/tasks/"+task.ID+"/TASK.md")
-		recheck = asAccepted(r, s, task.ID, state.Attempt, paths, files, modes)
-	}
-
-	log, err := os.CreateTemp("", "draoi-baseline-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(log.Name())
-	defer func() { log.Close() }() // it can be replaced
-	kind := "baseline"
-	if recheck {
-		kind = "task"
-	}
-	ev, checkErr := gate.Check(ctx, r, g, cfg, gate.CheckSpec{Kind: kind, Command: task.Check, Commit: commit, Timeout: g.CheckTimeout, Log: &log, OnEnd: seal.look})
-	if seal.err != nil {
-		return seal.err
-	}
-	// Through the handle: the check could have put something else at its path.
-	output, err := io.ReadAll(io.NewSectionReader(log, 0, math.MaxInt64))
-	if err != nil {
-		return errors.Join(checkErr, err)
-	}
-	heading := "Baseline output of %s:"
-	switch {
-	case checkErr != nil:
-		heading = "The check %s could not be completed. Output, from setup if setup failed:"
-	case recheck:
-		heading = "Output of the re-check of the accepted work, %s:"
-	}
-	fmt.Fprintf(out, "\n"+heading+"\n%s", name(task.Check), block(output))
-	if checkErr != nil {
-		return checkErr
-	}
-	if ev.ContractHash != hash {
-		return mismatch(errors.New("contract hash differs"))
-	}
-	// An accepted task whose work still passes stays accepted.
-	kept := recheck && ev.ExitCode == 0 && !ev.TimedOut
-	if !kept {
-		if err := gate.Baseline(ev, string(output), task); err != nil {
-			if old != "" && task.Baseline != "pass" && ev.ExitCode == 0 && !ev.TimedOut {
-				err = fmt.Errorf("%w\nbranch draoi/%s may already hold finished work; to start over, delete it with \"git branch -D draoi/%s\", which drops that branch", err, goalID, goalID)
-			}
-			return needsApproval{err}
+	all, viewHash := commit, hash
+	if g.Large() {
+		if commit, viewHash, err = partial(r, files, view, slices.Concat(removed, early), base, modes); err != nil {
+			return err
 		}
+		if err := tryAll(ctx, r, g, view, cfg, files, parts, kept, commit, viewHash, old != "", modes, seal, out); err != nil {
+			return err
+		}
+	} else if err := one.tryAlone(ctx, r, s, g, cfg, files, commit, hash, old, modes, seal, out); err != nil {
+		return err
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -319,7 +323,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	}
 	// Before the branch moves, so that no approval has a state whose commit is not there.
 	number := 0
-	if work != "" && !kept {
+	if work != "" && one.was == "" {
 		if number, work, err = was.carry(ctx, work, old, commit); err != nil {
 			if cerr := ctx.Err(); cerr != nil || gitx.Interrupted(err) {
 				return errors.Join(cerr, err)
@@ -327,41 +331,39 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 			fmt.Fprintf(out, "\nwarning: the work of attempt %d could not be kept, so the goal starts again from the approved work: %s\n", was.st.Attempt, name(err.Error()))
 		}
 	}
+	if g.Large() {
+		if err := r.PutBack(approvedRef(goalID), all); err != nil {
+			return err
+		}
+	}
 	// Approval is saved last, so a stop from here on leaves the goal unapproved.
 	if err := moveUnapproved(s, seal.want, func() error { return r.MoveRef(ref, commit, old) }); err != nil {
 		return err
 	}
-	if kept {
-		state.Settings = "" // approving accepts git's settings as they are
-		state.Unpriced = false
-		state.Uncosted = state.Uncosted && state.CostKnown // the budget is new to the agents that ran
-		err = errors.Join(s.SaveTask(task.ID, state), s.SaveEvidence(task.ID, state.Attempt, ev))
-		if !g.ReviewOff {
-			if i := settled(reviews, old); i >= 0 {
-				reviews.List[i].Commit, reviews.List[i].ContractHash = commit, hash
-			} else {
-				reviews.List = append(reviews.List, store.Review{Attempt: state.Attempt, Commit: commit, ContractHash: hash, By: "the person who approved", Done: true})
-			}
-			err = errors.Join(err, s.SaveReviews(task.ID, reviews))
+	joined = store.Joined{}
+	for _, j := range list {
+		if slices.Contains(kept, j.Task) {
+			joined.List = append(joined.List, store.Join{Task: j.Task, Attempt: j.Attempt, Commit: commit})
 		}
-	} else {
-		// A process that could not be stopped stays recorded.
-		state = store.TaskState{Status: store.Pending, Attempt: state.LastNumber(), LeftPID: state.LeftPID, LeftPIDStart: state.LeftPIDStart}
-		if number > 0 {
-			state.Status, state.Attempt, state.OverLimit = store.Verifying, number, true
-			state.Kept, state.KeptAs, state.KeptBy = work, number, was.st.MadeBy
+	}
+	err = s.SaveJoined(joined)
+	for _, p := range parts {
+		if p.was != "" {
+			err = errors.Join(err, p.keep(s, commit, viewHash, g.ReviewOff))
+			continue
+		}
+		p.reset()
+		if number > 0 && p == one {
+			p.state.Status, p.state.Attempt, p.state.OverLimit = store.Verifying, number, true
+			p.state.Kept, p.state.KeptAs, p.state.KeptBy = work, number, was.st.MadeBy
 			if was.st.KeptAs == was.st.Attempt {
-				state.KeptBy = was.st.KeptBy
+				p.state.KeptBy = was.st.KeptBy
 			}
-			if state.KeptBy == "" { // the state is from an older version
-				state.KeptBy = "not on record"
+			if p.state.KeptBy == "" { // the state is from an older version
+				p.state.KeptBy = "not on record"
 			}
 		}
-		reviews = store.Reviews{}
-		err = errors.Join(s.SaveTask(task.ID, state), s.SaveReviews(task.ID, reviews))
-		if err == nil {
-			err = replace(s.BaselineLog(task.ID), string(output))
-		}
+		err = errors.Join(err, p.saveOpen(s))
 	}
 	// What the check left in the record must not outlast a stop from here on.
 	if err = errors.Join(err, s.SaveRecord(rec)); err != nil {
@@ -381,8 +383,10 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	if err := s.SaveRecord(rec); err != nil {
 		return err
 	}
-	if kept {
-		fmt.Fprintf(out, "\nThe accepted work still passes, so task %s stays accepted.", task.ID)
+	if len(kept) > 0 {
+		fmt.Fprintf(out, "\nThe accepted work still passes, so these tasks stay accepted: %s", strings.Join(kept, ", "))
+	} else if one.was != "" {
+		fmt.Fprintf(out, "\nThe accepted work still passes, so task %s stays accepted.", one.task.ID)
 	}
 	if number > 0 {
 		fmt.Fprintf(out, "\nThe work of attempt %d is kept as attempt %d, to be judged again by the next run.", was.st.Attempt, number)
@@ -447,9 +451,14 @@ func (r *run) finished(files []file, removed []string, base string, modes bool) 
 }
 
 // edited names the files that differ from those of the approved commit in more than
-// limits, agents, what a task uses and whether there is a review. before is the goal as it was approved.
+// limits, agents, what a task uses and whether there is a review. before is the goal as it
+// was approved.
 func (r *run) edited(files []file, removed []string, modes bool) (changed []string, before contract.Goal, err error) {
 	before = r.g
+	// The goal had several tasks then, and the commit lacks the proof of open ones.
+	if slices.ContainsFunc(removed, func(p string) bool { _, ok := taskOf(r.g.ID, p); return ok }) {
+		return removed, before, nil
+	}
 	var old, now []file
 	for _, f := range files {
 		data, exec, err := r.repo.File(r.approval.BaseCommit, f.path)
@@ -628,25 +637,46 @@ func readFiles(root string, paths []string, most int) ([]file, error) {
 	return files, nil
 }
 
+// copied writes files to a private folder.
+func copied(files []file) (dir string, remove func(), err error) {
+	if dir, err = os.MkdirTemp("", "draoi-contract-*"); err != nil {
+		return "", nil, err
+	}
+	made := dir
+	remove = func() { os.RemoveAll(made) }
+	// Load refuses paths reached through a symlink, such as macOS's temp folder.
+	if dir, err = filepath.EvalSymlinks(dir); err == nil {
+		err = writeFiles(dir, files)
+	}
+	if err != nil {
+		remove()
+		return "", nil, err
+	}
+	return dir, remove, nil
+}
+
 // parse loads and hashes the contract from a private copy of files.
 func parse(files []file, goalID string) (g contract.Goal, cfg contract.Config, hash string, err error) {
-	dir, err := os.MkdirTemp("", "draoi-contract-*")
+	dir, remove, err := copied(files)
 	if err != nil {
 		return
 	}
-	defer os.RemoveAll(dir)
-	// Load refuses paths reached through a symlink, such as macOS's temp folder.
-	if dir, err = filepath.EvalSymlinks(dir); err != nil {
-		return
-	}
-	if err = writeFiles(dir, files); err != nil {
-		return
-	}
+	defer remove()
 	if g, cfg, err = contract.Load(dir, goalID); err != nil {
 		return
 	}
 	hash, err = contract.Hash(dir, g)
 	return
+}
+
+// sum is the hash that a commit with files has for view, which files need have no more than.
+func sum(files []file, view contract.Goal) (string, error) {
+	dir, remove, err := copied(files)
+	if err != nil {
+		return "", err
+	}
+	defer remove()
+	return contract.Hash(dir, view)
 }
 
 // resolve returns the agent of each role, and their hash.
@@ -720,9 +750,15 @@ func stale(r gitx.Repo, base, goalID string, files []file) ([]string, error) {
 		return nil, err
 	}
 	return slices.DeleteFunc(all, func(p string) bool {
-		task := strings.HasPrefix(p, ".draoi/goals/"+goalID+"/tasks/") && path.Base(p) == "TASK.md"
+		_, task := taskOf(goalID, p)
 		return !task && p != ".draoi/DOGMA.md" || slices.ContainsFunc(files, func(f file) bool { return f.path == p })
 	}), nil
+}
+
+// taskOf is the folder, under the goal's tasks, of a TASK.md at p.
+func taskOf(goal, p string) (id string, ok bool) {
+	id, ok = strings.CutPrefix(p, ".draoi/goals/"+goal+"/tasks/")
+	return path.Dir(id), ok && path.Base(p) == "TASK.md"
 }
 
 // build commits files on top of base, without the removed ones.
@@ -780,6 +816,45 @@ func asAccepted(r gitx.Repo, s *store.Store, task string, attempt int, paths []s
 		}
 	}
 	return true
+}
+
+// tryAlone runs the check of a goal's one task on commit, the new approval commit. p.was is
+// set if that shows that its accepted work, on the goal branch at old, stays accepted.
+func (p *part) tryAlone(ctx context.Context, r gitx.Repo, s *store.Store, g contract.Goal, cfg contract.Config, files []file, commit, hash, old string, modes bool, seal *guard, out io.Writer) error {
+	// An accepted task may stay so only if its task file and proof are those of
+	// the commit that was accepted. The goal branch can hold later edits.
+	if old != "" && p.state.Status == store.Accepted {
+		paths := append(slices.Clone(p.task.Proof), taskFile(g.ID, p.task.ID))
+		if asAccepted(r, s, p.task.ID, p.state.Attempt, paths, files, modes) {
+			p.attempt, p.was = p.state.Attempt, old
+		}
+	}
+	checkErr := p.try(ctx, r, g, cfg, commit, seal)
+	if p.output == nil {
+		return checkErr
+	}
+	heading := "Baseline output of %s:"
+	switch {
+	case checkErr != nil:
+		heading = "The check %s could not be completed. Output, from setup if setup failed:"
+	case p.was != "":
+		heading = "Output of the re-check of the accepted work, %s:"
+	}
+	fmt.Fprintf(out, "\n"+heading+"\n%s", name(p.task.Check), block(p.output))
+	if checkErr != nil {
+		return checkErr
+	}
+	if p.ev.ContractHash != hash {
+		return mismatch(errors.New("contract hash differs"))
+	}
+	if p.was != "" && p.passed() {
+		return nil
+	}
+	p.was = ""
+	if err := p.baseline(g.ID, old != ""); err != nil {
+		return needsApproval{err}
+	}
+	return nil
 }
 
 // verify requires a fresh checkout of commit to hold what was shown.
@@ -841,9 +916,15 @@ func blocks(texts []string) string {
 	return b.String()
 }
 
+const riskyUnreviewed = "WARNING: review is off in GOAL.md, so no second agent looks for what the checks miss in this risky work. Turn it on, or read every line of the change yourself before you merge it."
+
 func show(out io.Writer, g contract.Goal, cfg contract.Config, setup contract.Setup, files []file, removed, dirty []string, base, from string, modes bool) {
 	task := g.Tasks[0]
-	fmt.Fprintf(out, "Goal %s, task %s, on top of commit %s (%s)\n\nFiles to be committed to draoi/%s:\n", g.ID, task.ID, base, from, g.ID)
+	if g.Large() {
+		fmt.Fprintf(out, "Goal %s, %d tasks, on top of commit %s (%s)\n\nFiles to be committed to draoi/%s, the tests of a task together with its accepted work:\n", g.ID, len(g.Tasks), base, from, g.ID)
+	} else {
+		fmt.Fprintf(out, "Goal %s, task %s, on top of commit %s (%s)\n\nFiles to be committed to draoi/%s:\n", g.ID, task.ID, base, from, g.ID)
+	}
 	for _, f := range files {
 		mode := ""
 		if f.exec && modes {
@@ -863,8 +944,12 @@ func show(out io.Writer, g contract.Goal, cfg contract.Config, setup contract.Se
 	if cfg.Setup != "" {
 		fmt.Fprintf(out, "  setup, before every check and attempt: %s\n", name(cfg.Setup))
 	}
-	fmt.Fprintf(out, "  task check, now and after every attempt: %s\n", name(task.Check))
-	fmt.Fprintf(out, "  goal check, after the task passes: %s\n", name(g.Check))
+	if g.Large() {
+		fmt.Fprintf(out, "  the check of each task, shown with it below\n  goal check, after all tasks pass: %s\n", name(g.Check))
+	} else {
+		fmt.Fprintf(out, "  task check, now and after every attempt: %s\n", name(task.Check))
+		fmt.Fprintf(out, "  goal check, after the task passes: %s\n", name(g.Check))
+	}
 	showAgent(out, "agent", setup.Build)
 	if setup.Takeover.Name != setup.Build.Name {
 		showAgent(out, "takeover", setup.Takeover)
@@ -888,13 +973,19 @@ func show(out io.Writer, g contract.Goal, cfg contract.Config, setup contract.Se
 	if g.BudgetUSD > 0 {
 		budget = "$" + strconv.FormatFloat(g.BudgetUSD, 'f', -1, 64)
 	}
-	fmt.Fprintf(out, "\nLimits: attempts %d, then %d more for the takeover, %s per attempt, %s per check, %s for the goal, budget %s\n",
-		g.Attempts, g.Attempts, g.AttemptTimeout, g.CheckTimeout, g.GoalTimeout, budget)
+	each := ""
+	if g.Large() {
+		each = " for each task"
+	}
+	fmt.Fprintf(out, "\nLimits: attempts %d%s, then %d more for the takeover, %s per attempt, %s per check, %s for the goal, budget %s\n",
+		g.Attempts, each, g.Attempts, g.AttemptTimeout, g.CheckTimeout, g.GoalTimeout, budget)
 
-	if risky := cfg.RiskyPaths(task); len(risky) > 0 {
+	if g.Large() {
+		showTasks(out, g, cfg)
+	} else if risky := cfg.RiskyPaths(task); len(risky) > 0 {
 		fmt.Fprintf(out, "\nRISKY: task %s owns risky paths: %s\n", task.ID, names(risky))
 		if g.ReviewOff {
-			fmt.Fprintln(out, "WARNING: review is off in GOAL.md, so no second agent looks for what the checks miss in this risky work. Turn it on, or read every line of the change yourself before you merge it.")
+			fmt.Fprintln(out, riskyUnreviewed)
 		}
 	}
 

@@ -1,0 +1,420 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/jjarrett21/draoi/internal/contract"
+	"github.com/jjarrett21/draoi/internal/gate"
+	"github.com/jjarrett21/draoi/internal/gitx"
+	"github.com/jjarrett21/draoi/internal/store"
+)
+
+// approvedRef has all files that the last approval of a goal with several tasks covers, as
+// the goal branch lacks the proof of open tasks. No task can have this name. An agent can
+// move it, so what it holds counts only if its hash is Approval.Hash.
+func approvedRef(goal string) string { return "refs/draoi/" + goal + "/_approved" }
+
+// part is a task as an approval finds it, and what the approval makes of it.
+type part struct {
+	task    contract.Task
+	state   store.TaskState
+	reviews store.Reviews
+	// Of accepted work that stays so if its check still passes: the attempt, and the commit
+	// that its review is for. "" is a task that starts over.
+	attempt int
+	was     string
+	proof   store.Evidence // that it passed, as saved before anything ran
+
+	ev     store.Evidence
+	output []byte // of its check; nil if none ran
+}
+
+func (p *part) load(s *store.Store, reviewOff bool) (err error) {
+	if p.state, err = s.LoadTask(p.task.ID); err != nil {
+		return err
+	}
+	if p.reviews, err = s.LoadReviews(p.task.ID); reviewOff {
+		return nil
+	}
+	return err
+}
+
+// restore saves the task's state, reviews and what shows its work passing as p has them, if that is not what is saved.
+func (p *part) restore(s *store.Store, reviewOff bool) (err error) {
+	if now, e := s.LoadTask(p.task.ID); e != nil || now != p.state {
+		err = s.SaveTask(p.task.ID, p.state)
+	}
+	if now, e := s.LoadReviews(p.task.ID); !reviewOff && (e != nil || !reflect.DeepEqual(now, p.reviews)) {
+		err = errors.Join(err, s.SaveReviews(p.task.ID, p.reviews))
+	}
+	if p.proof.Commit != "" {
+		if now, e := s.LoadEvidence(p.task.ID, p.attempt); e != nil || now != p.proof {
+			err = errors.Join(err, s.SaveEvidence(p.task.ID, p.attempt, p.proof))
+		}
+	}
+	return err
+}
+
+// keep has the task stay accepted, now for commit under the contract that hash is of.
+func (p *part) keep(s *store.Store, commit, hash string, reviewOff bool) error {
+	if last := p.state.LastNumber(); p.state.Attempt != p.attempt {
+		p.state.Attempt, p.state.Used = p.attempt, last
+	}
+	p.state.Status = store.Accepted
+	p.state.Settings = "" // approving accepts git's settings as they are
+	p.state.Unpriced = false
+	p.state.Uncosted = p.state.Uncosted && p.state.CostKnown // the budget is new to the agents that ran
+	err := errors.Join(s.SaveTask(p.task.ID, p.state), s.SaveEvidence(p.task.ID, p.attempt, p.ev))
+	if reviewOff {
+		return err
+	}
+	if i := settled(p.reviews, p.was); i >= 0 {
+		p.reviews.List[i].Commit, p.reviews.List[i].ContractHash = commit, hash
+	} else {
+		p.reviews.List = append(p.reviews.List, store.Review{Attempt: p.attempt, Commit: commit, ContractHash: hash, By: "the person who approved", Done: true})
+	}
+	return errors.Join(err, s.SaveReviews(p.task.ID, p.reviews))
+}
+
+// reset has the task start over. A process that could not be stopped stays recorded.
+func (p *part) reset() {
+	p.state = store.TaskState{Status: store.Pending, Attempt: p.state.LastNumber(), LeftPID: p.state.LeftPID, LeftPIDStart: p.state.LeftPIDStart}
+	p.reviews = store.Reviews{}
+}
+
+func (p *part) saveOpen(s *store.Store) error {
+	err := errors.Join(s.SaveTask(p.task.ID, p.state), s.SaveReviews(p.task.ID, p.reviews))
+	if err == nil && p.output != nil {
+		err = replace(s.BaselineLog(p.task.ID), string(p.output))
+	}
+	return err
+}
+
+// try runs the task's check on commit. p.output is nil after an error that leaves nothing
+// to show.
+func (p *part) try(ctx context.Context, r gitx.Repo, view contract.Goal, cfg contract.Config, commit string, seal *guard) error {
+	log, err := os.CreateTemp("", "draoi-baseline-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(log.Name())
+	defer func() { log.Close() }() // it can be replaced
+	kind := "baseline"
+	if p.was != "" {
+		kind = "task"
+	}
+	var checkErr error
+	p.ev, checkErr = gate.Check(ctx, r, view, cfg, gate.CheckSpec{Kind: kind, Command: p.task.Check, Commit: commit, Timeout: view.CheckTimeout, Log: &log, OnEnd: seal.look})
+	if seal.err != nil {
+		return seal.err
+	}
+	// Through the handle: the check could have put something else at its path.
+	output, err := io.ReadAll(io.NewSectionReader(log, 0, math.MaxInt64))
+	if err != nil {
+		return errors.Join(checkErr, err)
+	}
+	p.output = output
+	return checkErr
+}
+
+func (p *part) passed() bool { return p.ev.ExitCode == 0 && !p.ev.TimedOut }
+
+// baseline is what is wrong with how the check of an open task went, or nil. A task that
+// waits for others only may not pass: what TASK.md says of it counts once they are done.
+func (p *part) baseline(goal string, onBranch bool) error {
+	if len(p.task.DependsOn) > 0 && (!p.passed() || p.task.Baseline == "pass") {
+		return nil
+	}
+	err := gate.Baseline(p.ev, string(p.output), p.task)
+	if err != nil && onBranch && p.task.Baseline != "pass" && p.passed() {
+		err = fmt.Errorf("%w\nbranch draoi/%s may already hold finished work; to start over, delete it with \"git branch -D draoi/%s\", which drops that branch", err, goal, goal)
+	}
+	return err
+}
+
+// acceptedOn lists the accepted work that the goal branch, at old, holds, in the order it got
+// there. It fails if a task of that work is no longer in g.
+func acceptedOn(r gitx.Repo, s *store.Store, g contract.Goal, joined store.Joined, parts []*part, old string, removed []string) ([]store.Join, error) {
+	if old == "" {
+		return nil, nil
+	}
+	list := slices.Clone(joined.List)
+	add := func(j store.Join) {
+		if !slices.ContainsFunc(list, func(o store.Join) bool { return o.Task == j.Task }) {
+			list = append(list, j)
+		}
+	}
+	if joined.Next != nil && joined.Next.Commit == old { // stopped before it was in the list
+		add(*joined.Next)
+	}
+	if g.Large() && len(list) == 0 {
+		gone, err := lone(r, s, g.ID, old, removed)
+		if err != nil {
+			return nil, err
+		}
+		if gone != "" {
+			add(store.Join{Task: gone})
+		}
+	}
+	for _, p := range parts {
+		if p.state.Status == store.Accepted && p.task.ID != store.Final {
+			add(store.Join{Task: p.task.ID, Attempt: p.state.Attempt})
+		}
+	}
+	for _, j := range list {
+		if !slices.ContainsFunc(g.Tasks, func(t contract.Task) bool { return t.ID == j.Task }) {
+			return nil, needsApproval{fmt.Errorf("task %s is no longer in the goal, but branch draoi/%s holds its accepted work: put %s back, or start over without that work: \"git branch -D draoi/%s\" drops the branch", j.Task, g.ID, taskFile(g.ID, j.Task), g.ID)}
+		}
+	}
+	return list, nil
+}
+
+// lone is the only task that the goal had, if it is among removed and its work was
+// accepted, or "". Its own state is gone with its folder, but not the goal's evidence.
+func lone(r gitx.Repo, s *store.Store, goal, old string, removed []string) (string, error) {
+	files, err := r.Files(old)
+	if err != nil {
+		return "", err
+	}
+	var tasks []string
+	for _, p := range files {
+		if id, ok := taskOf(goal, p); ok {
+			tasks = append(tasks, id)
+		}
+	}
+	if len(tasks) != 1 || !contract.ValidName(tasks[0]) || !slices.Contains(removed, taskFile(goal, tasks[0])) {
+		return "", nil
+	}
+	ev, err := s.LoadGoalEvidence()
+	if err != nil || ev.Kind != "goal" || !ev.Proves(ev.Commit, ev.ContractHash) {
+		return "", nil // nothing says that it was accepted
+	}
+	if on, err := r.Descends(old, ev.Commit); err != nil || !on {
+		return "", nil
+	}
+	return tasks[0], nil
+}
+
+// unedited reports whether the task's files are those that its accepted work passed with, and
+// notes that work if so. It checks out nothing, as nobody has been asked yet.
+func (p *part) unedited(r gitx.Repo, s *store.Store, goal string, attempt int, files []file, modes bool) (bool, error) {
+	ev, err := s.LoadEvidence(p.task.ID, attempt)
+	if err != nil || ev.Kind != "task" || !ev.Proves(ev.Commit, ev.ContractHash) {
+		return false, nil
+	}
+	for _, path := range append(slices.Clone(p.task.Proof), taskFile(goal, p.task.ID)) {
+		data, exec, err := r.File(ev.Commit, path)
+		if gitx.Interrupted(err) {
+			return false, err
+		}
+		i := slices.IndexFunc(files, func(f file) bool { return f.path == path })
+		if err != nil || i < 0 || string(contract.LF(data)) != string(contract.LF(files[i].data)) || modes && exec != files[i].exec {
+			return false, nil
+		}
+	}
+	p.attempt, p.was, p.proof = attempt, ev.Commit, ev
+	return true, nil
+}
+
+// only is what of files a commit holds for view.
+func only(files []file, view contract.Goal) []file {
+	paths := append(goalFiles(view), ownFiles...)
+	return slices.DeleteFunc(slices.Clone(files), func(f file) bool { return !slices.Contains(paths, f.path) })
+}
+
+// openProof lists the proof files of g that are in commit and not part of view.
+func openProof(r gitx.Repo, commit string, g, view contract.Goal) ([]string, error) {
+	all, err := r.Files(commit)
+	if err != nil {
+		return nil, err
+	}
+	have, want := g.ProofFiles(), append(goalFiles(view), ownFiles...)
+	return slices.DeleteFunc(all, func(p string) bool { return !slices.Contains(have, p) || slices.Contains(want, p) }), nil
+}
+
+// partial builds what a goal with several tasks has approved on its branch, on top of base:
+// files for view, without the paths in removed.
+func partial(r gitx.Repo, files []file, view contract.Goal, removed []string, base string, modes bool) (commit, hash string, err error) {
+	files = only(files, view)
+	if hash, err = sum(files, view); err != nil {
+		return "", "", err
+	}
+	if commit, err = build(r, files, removed, base, view.ID); err != nil {
+		return "", "", err
+	}
+	return commit, hash, verify(r, view, commit, hash, files, modes)
+}
+
+// tryAll runs the check of every task: of accepted work on commit, which is for view, and of
+// an open task on that and its own proof. The error names every task that is not as it
+// should be.
+func tryAll(ctx context.Context, r gitx.Repo, g, view contract.Goal, cfg contract.Config, files []file, parts []*part, kept []string, commit, hash string, onBranch, modes bool, seal *guard, out io.Writer) error {
+	type trial struct {
+		p            *part
+		view         contract.Goal
+		commit, hash string
+	}
+	var trials []trial
+	// All of them before anything runs.
+	for _, p := range parts {
+		if p.task.ID == store.Final {
+			continue
+		}
+		t := trial{p, view, commit, hash}
+		if p.was == "" {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var err error
+			t.view = g.View(append(slices.Clone(kept), p.task.ID), false)
+			if t.commit, t.hash, err = partial(r, files, t.view, nil, commit, modes); err != nil {
+				return err
+			}
+		}
+		trials = append(trials, t)
+	}
+	fmt.Fprintln(out)
+	var problems []error
+	for _, t := range trials {
+		p, id := t.p, t.p.task.ID
+		what := "Baseline of task " + id
+		if p.was != "" {
+			what = "Accepted task " + id
+		}
+		if err := p.try(ctx, r, t.view, cfg, t.commit, seal); err != nil {
+			if p.output != nil {
+				fmt.Fprintf(out, "%s: the check could not be completed. Output, from setup if setup failed:\n%s", what, block(p.output))
+			}
+			return fmt.Errorf("task %s: %w", id, err)
+		}
+		if p.ev.ContractHash != t.hash {
+			return mismatch(errors.New("contract hash differs"))
+		}
+		went := describe(p.ev, t.hash)
+		if p.was != "" {
+			if p.passed() {
+				fmt.Fprintf(out, "%s: its check still passes\n", what)
+				continue
+			}
+			fmt.Fprintf(out, "%s: %s. Its output:\n%s", what, went, block(p.output))
+			problems = append(problems, fmt.Errorf("task %s: its accepted work does not pass its check any more: the check %s: put that right on branch draoi/%s, or change %s, which opens the task again", id, went, g.ID, taskFile(g.ID, id)))
+			continue
+		}
+		err := p.baseline(g.ID, onBranch)
+		switch {
+		case err != nil:
+			fmt.Fprintf(out, "%s: not as expected. Its output:\n%s", what, block(p.output))
+			problems = append(problems, fmt.Errorf("task %s: %w", id, err))
+		case gate.Baseline(p.ev, string(p.output), p.task) != nil:
+			fmt.Fprintf(out, "%s: %s. It waits for other tasks, so TASK.md counts when it starts\n", what, went)
+		case p.passed():
+			fmt.Fprintf(out, "%s: passes, as expected\n", what)
+		default:
+			fmt.Fprintf(out, "%s: fails, as expected\n", what)
+		}
+	}
+	if len(problems) > 0 {
+		return needsApproval{errors.Join(problems...)}
+	}
+	return nil
+}
+
+// showTasks says of each task what its file means for the work, and in which order it goes.
+func showTasks(out io.Writer, g contract.Goal, cfg contract.Config) {
+	risky := false
+	for _, t := range g.Order() {
+		fmt.Fprintf(out, "\nTask %s\n  check, now and after every attempt: %s\n", t.ID, name(t.Check))
+		if len(t.DependsOn) > 0 {
+			fmt.Fprintf(out, "  waits for: %s\n", names(t.DependsOn))
+		}
+		if len(t.Uses) > 0 {
+			fmt.Fprintf(out, "  uses: %s\n", names(t.Uses))
+		}
+		fmt.Fprintf(out, "  owns: %s\n", names(t.Owns))
+		if paths := cfg.RiskyPaths(t); len(paths) > 0 {
+			risky = true
+			fmt.Fprintf(out, "  RISKY: owns risky paths: %s\n", names(paths))
+		}
+		if list := covered(g, t); len(list) > 0 {
+			fmt.Fprintln(out, "  covers:")
+			for _, q := range list {
+				fmt.Fprintf(out, "    %s\n", name(q))
+			}
+		}
+	}
+	if risky && g.ReviewOff {
+		fmt.Fprintf(out, "\n%s\n", riskyUnreviewed)
+	}
+	fmt.Fprintf(out, "\nOrder of the work: %s\nAt most %d tasks at the same time (parallel). They share the goal's time and money.\n", inWords(g), g.Parallel)
+}
+
+// inWords groups the tasks of g by what they wait for.
+func inWords(g contract.Goal) string {
+	var groups []string
+	members := map[string][]string{}
+	for _, t := range g.Order() {
+		slices.Sort(t.DependsOn) // of a copy
+		after := "first"
+		if len(t.DependsOn) > 0 {
+			after = "after " + strings.Join(slices.Compact(t.DependsOn), ", ")
+		}
+		if members[after] == nil {
+			groups = append(groups, after)
+		}
+		members[after] = append(members[after], t.ID)
+	}
+	for i, after := range groups {
+		groups[i] = after + ": " + strings.Join(members[after], ", ")
+	}
+	return strings.Join(groups, "; ")
+}
+
+// showParts says what a yes does with the work that there is already. list is the accepted.
+func showParts(out io.Writer, parts []*part, list []store.Join, kept, open []string, reviewOff bool) {
+	line := func(text string, what []string) {
+		if len(what) > 0 {
+			fmt.Fprintf(out, "\n"+text+": %s\n", strings.Join(what, ", "))
+		}
+	}
+	var changed, again, unreviewed []string
+	for _, p := range parts {
+		switch id := p.task.ID; {
+		case id == store.Final:
+		case p.was != "":
+			if !reviewOff && settled(p.reviews, p.was) < 0 {
+				unreviewed = append(unreviewed, id)
+			}
+		case slices.ContainsFunc(list, func(j store.Join) bool { return j.Task == id }):
+			changed = append(changed, id)
+		case p.state.LastNumber() > 0:
+			again = append(again, fmt.Sprintf("%s (%d attempts so far)", id, p.state.LastNumber()))
+		}
+	}
+	line("Accepted already, and stays so if its check passes on the new commit", kept)
+	line("warning: a yes keeps work that was accepted without a review on record", unreviewed)
+	line("Accepted before, but open again, as TASK.md or its tests changed or its evidence is gone", changed)
+	line("A yes starts these tasks over from the goal branch", again)
+	if len(open) > 0 {
+		fmt.Fprintln(out, "\nTests that leave the goal branch until the work they are for is accepted:")
+		for _, p := range open {
+			fmt.Fprintf(out, "  %s\n", name(p))
+		}
+	}
+}
+
+// partsOf lists the tasks of g in the order of the work.
+func partsOf(g contract.Goal) []*part {
+	var parts []*part
+	for _, t := range g.Order() {
+		parts = append(parts, &part{task: t})
+	}
+	return parts
+}

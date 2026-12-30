@@ -112,7 +112,7 @@ func compare(r gitx.Repo, from, to string) (map[string]string, error) {
 }
 
 // split makes a line of each change, apart for those that the scope check would
-// refuse.
+// refuse for every task.
 func split(changes map[string]string, g contract.Goal, cfg contract.Config) (outside, owned []string) {
 	paths := make([]string, 0, len(changes))
 	for p := range changes {
@@ -121,7 +121,7 @@ func split(changes map[string]string, g contract.Goal, cfg contract.Config) (out
 	slices.Sort(paths)
 	for _, p := range paths {
 		line := "  " + changes[p] + ": " + name(p) + "\n"
-		if gate.Scope([]string{p}, g, g.Tasks[0], cfg) != nil {
+		if !slices.ContainsFunc(g.Tasks, func(t contract.Task) bool { return gate.Scope([]string{p}, g, t, cfg) == nil }) {
 			outside = append(outside, line)
 		} else {
 			owned = append(owned, line)
@@ -204,11 +204,15 @@ func showBranch(out io.Writer, r gitx.Repo, g contract.Goal, cfg contract.Config
 		}
 	}
 	outside, owned := split(changes, g, cfg)
+	no, the := "the task does not own", "the task owns"
+	if g.Large() {
+		no, the = "no task owns", "the tasks own"
+	}
 	if len(outside) > 0 {
-		fmt.Fprintf(out, "\nWARNING: %s that the task does not own. No scope check has covered them:\n%s", also, strings.Join(outside, ""))
+		fmt.Fprintf(out, "\nWARNING: %s that %s. No scope check has covered them:\n%s", also, no, strings.Join(outside, ""))
 	}
 	if len(owned) > 0 {
-		fmt.Fprintf(out, "\nFiles it changes that the task owns:\n%s", strings.Join(owned, ""))
+		fmt.Fprintf(out, "\nFiles it changes that %s:\n%s", the, strings.Join(owned, ""))
 	}
 	if len(changes) == 0 && !recorded {
 		fmt.Fprintf(out, "No other file differs from your HEAD. That says nothing if your HEAD was moved too: look at \"git log draoi/%s\".\n", g.ID)
@@ -223,7 +227,7 @@ func showBranch(out io.Writer, r gitx.Repo, g contract.Goal, cfg contract.Config
 	}
 	fmt.Fprintf(out, "%s\n  git branch -D draoi/%s\n", start, g.ID)
 	if len(outside) > 0 { // again, since a long list can have pushed the first one off the screen
-		fmt.Fprintf(out, "\nWARNING: files outside what the task owns: %d. They are listed above. Read them before you say yes.\n", len(outside))
+		fmt.Fprintf(out, "\nWARNING: files outside what %s: %d. They are listed above. Read them before you say yes.\n", the, len(outside))
 	}
 	if !recorded {
 		fmt.Fprintln(out, "\nWARNING: Draoi cannot tell which commits on this branch are its own. Read the changes before you say yes.")

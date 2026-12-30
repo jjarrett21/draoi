@@ -1678,7 +1678,6 @@ func TestLargeGoalIsRefused(t *testing.T) {
 	var out strings.Builder
 	yes := func() *strings.Reader { return strings.NewReader("y\n") }
 	commands := map[string]func(root string) error{
-		"approve": func(root string) error { return Approve(ctx, root, "g", contract.Personal{}, yes(), &out) },
 		"run": func(root string) error {
 			_, err := Run(ctx, root, "g", noPersonal, use(&spy{}), &out)
 			return err
