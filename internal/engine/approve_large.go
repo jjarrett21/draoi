@@ -513,7 +513,7 @@ func tryAll(ctx context.Context, r gitx.Repo, g, view contract.Goal, cfg contrac
 				continue
 			}
 			fmt.Fprintf(out, "%s: %s. Its output:\n%s", what, went, block(p.output))
-			problems = append(problems, fmt.Errorf("task %s: its accepted work does not pass its check any more: the check %s: put that right on branch draoi/%s, or change %s, which opens the task again", id, went, g.ID, taskFile(g.ID, id)))
+			problems = append(problems, fmt.Errorf("task %s: its accepted work does not pass its check any more: the check %s. If a tool or this computer is why, repair that and approve again. If not, put it right on branch draoi/%s, or change %s or its tests, which opens the task again, and approve again", id, went, g.ID, taskFile(g.ID, id)))
 			continue
 		}
 		err := p.baseline(g.ID, onBranch)

@@ -83,20 +83,25 @@ func (t *team) proceed(ctx context.Context) (Outcome, error) {
 	if err := t.load(); err != nil {
 		return "", err
 	}
-	var err error
-	if t.settings, err = t.repo.SettingsFingerprint(); err != nil {
-		return "", err
-	}
-	if t.modes, err = t.repo.FileMode(); err != nil {
-		return "", err
-	}
-	killed := slices.ContainsFunc(t.lanes, func(r *run) bool { return r.st.Settings != "" })
-	for _, r := range t.lanes {
-		if killed && r.landedAt == "" {
+	// Before the settings are known, as with them close takes the mark of the kill off.
+	if slices.ContainsFunc(t.lanes, func(r *run) bool { return r.st.Settings != "" }) {
+		for _, r := range t.lanes {
+			if r.landedAt != "" {
+				continue
+			}
 			if err := r.disbelieve(); err != nil {
 				return "", err
 			}
 		}
+	}
+	var err error
+	if t.modes, err = t.repo.FileMode(); err != nil {
+		return "", err
+	}
+	if t.settings, err = t.repo.SettingsFingerprint(); err != nil {
+		return "", err
+	}
+	for _, r := range t.lanes {
 		if err := r.asBefore(); err != nil {
 			return "", err
 		}
@@ -321,8 +326,8 @@ func (t *team) holds(ctx context.Context) error {
 			output, err = tail(v.log)
 			v.log.Close()
 		}
-		return errors.Join(fmt.Errorf("%w: task %s is done, but on branch draoi/%s, commit %s, %s. The command of that check: %s. It passed there before, so something on this computer changed. Its output:\n%s",
-			gate.ErrEnvironment, r.task.ID, t.g.ID, at, v.why, name(r.task.Check), block([]byte(output))), err)
+		return errors.Join(fmt.Errorf("%w: task %s is done, but on branch draoi/%s, commit %s, %s. The command of that check: %s. Draoi's saved state says that it passed there. So look at what changed on this computer, and at branch draoi/%s. If a tool or the computer is why, repair that and run \"draoi run %s\" again. If not, change %s or its tests and run \"draoi approve %s\", which opens the task again. The output of the check:\n%s",
+			gate.ErrEnvironment, r.task.ID, t.g.ID, at, v.why, name(r.task.Check), t.g.ID, t.g.ID, taskFile(t.g.ID, r.task.ID), t.g.ID, block([]byte(output))), err)
 	}
 	return nil
 }
@@ -359,7 +364,7 @@ func (t *team) work(ctx context.Context) (Outcome, error) {
 		}
 		return 1
 	})
-	limit, _ := t.purse.spent()
+	limit, why := t.purse.spent()
 	for _, r := range t.lanes {
 		if t.fates[r.task.ID] == stuck {
 			t.blocked(r)
@@ -396,10 +401,13 @@ func (t *team) work(ctx context.Context) (Outcome, error) {
 				}
 				if !said[r.task.ID] {
 					said[r.task.ID] = true
-					if len(missing) == 0 {
-						r.say("Waiting for a free place")
-					} else {
+					switch {
+					case len(missing) > 0:
 						r.say("Waiting for %s", names(missing))
+					case limit != "":
+						r.say("Waiting until finished work has joined: %s", why)
+					default:
+						r.say("Waiting for a free place")
 					}
 				}
 			}
@@ -504,19 +512,20 @@ func (r *run) cutShort() bool {
 // earlier run, on the base of that. Work that passed is judged again. Neither an outcome nor
 // an error means that an attempt is due.
 func (r *run) goOn(ctx context.Context) (Outcome, error) {
-	n, had, ours := r.st.Attempt, len(r.commits) > 0, false
+	n, had := r.st.Attempt, len(r.commits) > 0
 	last := r.commits[r.st.LastCounted]
-	if had {
-		var err error
-		if ours, err = r.regain(); err != nil {
-			return "", err
-		}
+	ours, err := r.regain()
+	if err != nil {
+		return "", err
 	}
-	if !ours {
-		tip, done := r.team.now()
+	// Without work, what the branch has now is the better start.
+	if tip, done := r.team.now(); !ours || !had && r.tip != tip {
 		if err := r.found(tip, done); err != nil {
 			return "", err
 		}
+	}
+	if !ours && !had && r.st.Base != "" {
+		r.say("The commit that is saved as its start does not fit branch draoi/%s, so it starts from what the branch has", r.g.ID)
 	}
 	lost := had && !ours
 	if commit := r.commits[n]; r.cutShort() && commit != "" {
@@ -548,7 +557,7 @@ func (r *run) goOn(ctx context.Context) (Outcome, error) {
 		}
 	}
 	if lost {
-		r.say("What is saved about its work does not fit branch draoi/%s, so it starts again from what the branch has. That work is not used, but its failed attempts still count: %d", r.g.ID, r.st.Counted)
+		r.say("What is saved about its work does not fit branch draoi/%s, so it starts again without that work. Its failed attempts still count: %d", r.g.ID, r.st.Counted)
 	}
 	r.st.Base = r.base
 	if err := r.save(); err != nil {

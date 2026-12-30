@@ -283,14 +283,20 @@ func (r *run) endClean() error {
 // keep writes back from memory what agents and checks can have changed: the refs of
 // attempts and, for work that passed its check, the evidence that resume needs.
 func (r *run) keep() error {
+	var err error
+	if r.proven {
+		err = r.s.SaveEvidence(r.task.ID, r.st.Attempt, r.taskEv)
+		if r.goalEv.Proves(r.taskEv.Commit, r.hash) {
+			err = errors.Join(err, r.s.SaveGoalEvidence(r.goalEv))
+		}
+	}
+	if r.team != nil { // a join can have failed halfway: in its order, for a kill in here
+		r.limits.step()
+		err = errors.Join(err, r.save())
+		r.limits.step()
+	}
 	r.keepRefs()
-	if !r.proven {
-		return nil
-	}
-	err := r.s.SaveEvidence(r.task.ID, r.st.Attempt, r.taskEv)
-	if r.goalEv.Proves(r.taskEv.Commit, r.hash) {
-		err = errors.Join(err, r.s.SaveGoalEvidence(r.goalEv))
-	}
+	r.limits.step()
 	return err
 }
 

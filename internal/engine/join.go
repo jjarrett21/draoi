@@ -46,6 +46,7 @@ func (r *run) join(ctx context.Context, n int, commit, tree string) (Outcome, er
 				return "", err
 			}
 			r.commits[n] = work
+			t.limits.step()
 		}
 		r.proven, r.st.Base = false, r.base
 		return r.fail(v, tree, false)

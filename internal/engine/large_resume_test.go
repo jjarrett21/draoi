@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -87,27 +88,19 @@ func TestLarge_KilledInJoin(t *testing.T) {
 	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
 	endsAs(t, outcome, Unchecked, err)
 	list := sound(t, root, "a", "b", "c")
-	if n != 3*len(steps) || len(at) != len(steps) {
+	if n < 3*len(steps) || len(at) != len(steps) {
 		t.Fatalf("%d steps, %d copies", n, len(at))
 	}
 	rs, err := opened(root).LoadReviews("b")
 	if err != nil || rs.List[len(rs.List)-1].From == "" {
 		t.Fatalf("b was not replayed: %+v, %v", rs, err)
 	}
-	before, joined := rs.List[len(rs.List)-1].From, list[1].Commit
-
-	// A join that fails puts the ref at the joined commit first, and then saves the rest.
-	failed := copyOf(t, at[0])
-	git(t, failed, "update-ref", "refs/draoi/g/b/1", joined)
-	g := mustLoad(t, failed)
-	if err := opened(failed).SaveEvidence("b", 1, store.Evidence{Kind: "task", Commit: before, ContractHash: hashAt(t, failed, before, g.View([]string{"b"}, false))}); err != nil {
-		t.Fatal(err)
-	}
-	for i, root := range append(at, failed) {
-		name := append(steps, "failed join")[i]
+	joined := list[1].Commit
+	for i, root := range at {
+		name := steps[i]
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			moved := i >= 5 && i < len(steps)
+			moved := i >= 5
 			if (tip(t, root) == joined) != moved || taskState(t, root, "b").Settings == "" {
 				t.Fatalf("not the state after %s: %+v", name, taskState(t, root, "b"))
 			}
@@ -251,7 +244,9 @@ func TestLarge_InterruptThenRun(t *testing.T) {
 		if !errors.Is(err, gate.ErrEnvironment) || errors.Is(err, ErrNeedsApproval) || strings.Contains(out, "] Starting") || tip(t, root) != at {
 			t.Errorf("%v\n%s", err, out)
 		}
-		wantAll(t, err.Error(), "task a is done", "sh a_test.sh", "  | the tool is broken\n")
+		wantAll(t, err.Error(), "task a is done", "sh a_test.sh", "  | the tool is broken\n", "Draoi's saved state says that it passed there",
+			"look at what changed on this computer, and at branch draoi/g", "run \"draoi run g\" again", "change "+taskFile("g", "a")+" or its tests and run \"draoi approve g\"")
+		lacks(t, err.Error(), "so something on this computer changed")
 		wantAll(t, report(t, root), "fix the problem below, then run \"draoi run g\"")
 		if err := os.Remove(filepath.Join(root, ".git/broken")); err != nil {
 			t.Fatal(err)
@@ -264,9 +259,11 @@ func TestLarge_InterruptThenRun(t *testing.T) {
 	// rounding left is nothing.
 	goes("the money is spent", func(t *testing.T, root string) {
 		changes(t, root, "c", func(st *store.TaskState) { st.CostUSD, st.CostKnown, st.ElapsedSec = 10-1e-9, true, 5000 })
-		outcome, _, err := runLarge(t, context.Background(), root, t.TempDir(), &squad{})
+		outcome, out, err := runLarge(t, context.Background(), root, t.TempDir(), &squad{})
 		endsAs(t, outcome, OutOfBudget, err)
 		sound(t, root, "a", "b") // finished work costs nothing
+		wantAll(t, out, "[c] Waiting until finished work has joined: the money limit budget_usd ($10.00) was reached\n")
+		lacks(t, out, "free place")
 		if all := taskState(t, root, store.Final); all.CostUSD != 10 || all.ElapsedSec < 5000 {
 			t.Errorf("saved for the goal: %+v", all)
 		}
@@ -463,4 +460,147 @@ func TestLarge_ApproveAgain(t *testing.T) {
 	if now := sound(t, root, "a", "b"); now[0].Attempt != list[0].Attempt || now[1].Attempt != 2 {
 		t.Errorf("joined: %+v", now)
 	}
+}
+
+// Draoi cannot save the reviews of b's join, and is gone while it ends for that.
+func TestLarge_KilledAfterAFailedLand(t *testing.T) {
+	t.Parallel()
+	skipRoot(t)
+	root, dir := large(t, map[string]string{"a": "", "b": ""}, "review: on\n", nil)
+	folder := filepath.Join(root, ".draoi/goals/g/tasks/b")
+	t.Cleanup(func() { os.Chmod(folder, 0o755) })
+	var at []string
+	n := 0
+	setLimits(root, func(l *limits) {
+		l.step = func() {
+			switch n++; {
+			case n == 9: // b's evidence is saved, for the commit on top of a's work
+				os.Chmod(folder, 0o555)
+			case n > 9: // the run ends
+				os.Chmod(folder, 0o755)
+				at = append(at, copyOf(t, root))
+			}
+		}
+	})
+	c := &squad{scripts: map[string][]string{
+		"a": {makes("a")}, "b": {"wait_for " + dir + "/a-Done\n" + makes("b")}, "a review": {finds(t)}, "b review": {finds(t)},
+	}}
+	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
+	endsAs(t, outcome, "", err)
+	sound(t, root, "a")
+	if len(at) == 0 {
+		t.Fatal("nothing was saved at the end")
+	}
+	for i, root := range at {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			outcome, out, err := runLarge(t, context.Background(), root, t.TempDir(), &squad{scripts: map[string][]string{"b review": {finds(t)}}})
+			endsAs(t, outcome, Unchecked, err)
+			if list := sound(t, root, "a", "b"); list[1].Attempt != 1 {
+				t.Errorf("joined: %+v", list)
+			}
+			lacks(t, out, "does not fit")
+		})
+	}
+}
+
+// b breaks a, and Draoi is gone once the ref of its attempt has the joined commit.
+func TestLarge_KilledInAFailedJoin(t *testing.T) {
+	t.Parallel()
+	root, dir := large(t, map[string]string{"a": "", "b": ""}, "", pickyA(t))
+	at, n := "", 0
+	setLimits(root, func(l *limits) {
+		l.step = func() {
+			if n++; n == 9 {
+				at = copyOf(t, root)
+			}
+		}
+	})
+	c := &squad{scripts: map[string][]string{"a": {makes("a")}, "b": {"wait_for " + dir + "/a-Done\n" + makes("b") + "touch b/bad\n", "rm b/bad"}}}
+	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
+	endsAs(t, outcome, Unchecked, err)
+	sound(t, root, "a", "b")
+	if ev, err := opened(at).LoadEvidence("b", 1); err != nil || ev.Commit == attemptAt(t, at, "b", "1") || taskState(t, at, "b").Status != store.Verifying {
+		t.Fatalf("not in the middle of a failed join: %+v, %v, %+v", ev, err, taskState(t, at, "b"))
+	}
+	c = &squad{scripts: map[string][]string{"b": {"test -f b/bad || exit 8\nrm b/bad"}}}
+	outcome, out, err := runLarge(t, context.Background(), at, t.TempDir(), c)
+	endsAs(t, outcome, Unchecked, err)
+	sound(t, at, "a", "b")
+	wantAll(t, out, "[b] Attempt 1 cannot join: with it, the check of task a does not pass")
+	if st := taskState(t, at, "b"); st.Attempt != 2 || st.Counted != 1 {
+		t.Errorf("b: %+v", st)
+	}
+}
+
+// The program is killed while it checks once more what has joined.
+func TestLarge_KilledInJoinedChecks(t *testing.T) {
+	t.Parallel()
+	root, _ := largeRepo(t, map[string]string{"a": "", "b": afterA})
+	dir := t.TempDir()
+	hold := filepath.Join(dir, "hold")
+	write(t, filepath.Join(root, "a_test.sh"), proofOf("a")+"if test -e "+hold+"; then\n"+stays(dir, "check")+"fi\n")
+	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":["test -d a || { mkdir a; touch a/done; exit; }; test -e `+dir+`/go || exit 7; mkdir b; touch b/done"]}`)
+	mustApprove(t, root)
+	wantExit(t, draoi(t, root, "run", "g"), 3)
+	joined := sound(t, root, "a")
+	write(t, hold, "")
+	cmd := draoi(t, root, "run", "g")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, filepath.Join(dir, "check-pid"))
+	st := taskState(t, root, "a")
+	t.Cleanup(func() { proc.KillGroup(st.PID, st.PIDStart) })
+	cmd.Process.Kill()
+	cmd.Wait()
+	if st.Status != store.Accepted || !alive(st.PID) {
+		t.Fatalf("a: %+v", st)
+	}
+	if err := os.Remove(hold); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "go"), "")
+	wantExit(t, draoi(t, root, "run", "g"), 1, "[a] Checking that it still passes\n")
+	hasStopped(t, st.PID)
+	if list := sound(t, root, "a", "b"); list[0] != joined[0] {
+		t.Errorf("joined: %+v", list)
+	}
+}
+
+// After a kill nothing saved about open work counts as a review, also if the next run is
+// stopped before it has done anything.
+func TestLarge_InterruptAfterAKill(t *testing.T) {
+	t.Parallel()
+	root, _ := large(t, map[string]string{"a": "", "b": ""}, "review: on\n", nil)
+	settings, err := mustFind(t, root).SettingsFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes(t, root, "b", func(st *store.TaskState) { st.Settings = settings })
+	forged := store.Reviews{List: []store.Review{{Attempt: 1, Commit: tip(t, root), ContractHash: "forged", Done: true}}}
+	if err := opened(root).SaveReviews("b", forged); err != nil {
+		t.Fatal(err)
+	}
+	cmd := draoi(t, root, "run", "g")
+	badGit(t, cmd, "core.filemode", "kill -INT $PPID; exec sleep 60")
+	wantExit(t, cmd, 130)
+	rs, err := opened(root).LoadReviews("b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if taskState(t, root, "b").Settings == "" && rs.List[0].ContractHash != "" {
+		t.Error("the next run would believe a forged review")
+	}
+}
+
+func TestLarge_BaseWithoutWork(t *testing.T) {
+	t.Parallel()
+	root, dir := large(t, map[string]string{"a": "", "b": ""}, "", nil)
+	changes(t, root, "a", func(st *store.TaskState) { st.Base = git(t, root, "rev-parse", "main") })
+	outcome, out, err := runLarge(t, context.Background(), root, dir, &squad{scripts: map[string][]string{"a": {makes("a")}, "b": {makes("b")}}})
+	endsAs(t, outcome, Unchecked, err)
+	sound(t, root, "a", "b")
+	wantAll(t, out, "[a] The commit that is saved as its start does not fit branch draoi/g, so it starts from what the branch has\n")
+	lacks(t, out, "[b] The commit")
 }

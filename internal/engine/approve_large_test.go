@@ -657,7 +657,7 @@ func TestApproveLarge_KeepsAccepted(t *testing.T) {
 		commitOnBranch(t, root, func(dir string) { os.Remove(filepath.Join(dir, "a/done")) })
 		before := snapshot(t, root)
 		out, err := approve(root, "y\n")
-		wantError(t, err, "task a: its accepted work does not pass its check any more: the check failed with exit code 1")
+		wantError(t, err, "task a: its accepted work does not pass its check any more: the check failed with exit code 1", "If a tool or this computer is why, repair that and approve again", "change "+taskFile("g", "a")+" or its tests")
 		if strings.Contains(err.Error(), "task b") || !errors.Is(err, ErrNeedsApproval) {
 			t.Error(err)
 		}
