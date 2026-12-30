@@ -1664,3 +1664,15 @@ func TestWorktree_SeveralAtOnce(t *testing.T) {
 	}
 	all.Wait()
 }
+
+func TestUntracked(t *testing.T) {
+	r := newRepo(t)
+	for _, path := range []string{"new", "sub/new \u00e9", "staged", "x.ignored", ".gitignore"} {
+		write(t, filepath.Join(r.Root, path), "*.ignored\n")
+	}
+	git(t, r.Root, "add", "staged", ".gitignore")
+	got, err := r.Untracked()
+	if slices.Sort(got); err != nil || !slices.Equal(got, []string{"new", "sub/new \u00e9"}) {
+		t.Errorf("%q, %v", got, err)
+	}
+}

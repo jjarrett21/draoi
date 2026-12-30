@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -926,20 +927,12 @@ func TestGoal_Order(t *testing.T) {
 	}
 }
 
-// The marker's text can be an agent's, so only plain paths of it are repeated.
 func TestLoad_PlanCutShort(t *testing.T) {
 	t.Parallel()
-	for name, c := range map[string]struct{ text, want string }{
-		"names them": {".draoi/goals/g/tasks/c\nc test.sh\n", `: ".draoi/goals/g/tasks/c", "c test.sh". `},
-		"empty":      {"", ": the new task folders and the new tests. "},
-		"outside":    {"c_test.sh\n../../x\n", ": the new task folders and the new tests. "},
-		"too long":   {strings.Repeat("a/b\n", 20<<10), ": the new task folders and the new tests. "},
-	} {
-		root := repo(t)
-		write(t, root, ".draoi/goals/g/tasks/"+CutShort, c.text)
-		_, _, err := Load(root, "g")
-		if err == nil || !strings.Contains(err.Error(), "a plan for goal g was cut short") || !strings.Contains(err.Error(), c.want) {
-			t.Errorf("%s: %v", name, err)
-		}
+	root := repo(t)
+	write(t, root, ".draoi/goals/g/tasks/"+CutShort, "base.txt\n")
+	_, _, err := Load(root, "g")
+	if !errors.Is(err, ErrCutShort) || strings.Contains(err.Error(), "base.txt") {
+		t.Error(err)
 	}
 }

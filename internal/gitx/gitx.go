@@ -963,6 +963,16 @@ func (r Repo) dirty(dir string, env, at []string, ignoreSubmodules string) ([]st
 	return files, nil
 }
 
+// Untracked lists the files of the main worktree that git neither has nor ignores. No filter
+// runs for it.
+func (r Repo) Untracked() ([]string, error) {
+	out, err := r.git("ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return nil, err
+	}
+	return nulList(out), nil
+}
+
 // WorktreeHead returns the commit that HEAD of dir, a worktree from AddWorktree, is at.
 func (r Repo) WorktreeHead(dir string) (string, error) {
 	dir, _, at, env, err := r.at(dir)

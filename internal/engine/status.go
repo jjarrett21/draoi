@@ -27,7 +27,7 @@ func statusWithin(l limits, root, goalID string, personal contract.Personal, out
 		return err
 	}
 	repo = repo.Offline()
-	g, _, err := contract.Load(repo.Root, goalID)
+	g, _, err := loadGoal(repo, goalID)
 	if err != nil {
 		return needsApproval{err}
 	}

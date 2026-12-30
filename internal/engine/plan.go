@@ -152,8 +152,8 @@ func planWithin(ctx context.Context, l limits, root string, req PlanRequest, per
 		if err := x.load(r, own, l, personal, req.Large); err != nil {
 			return errors.Join(ctx.Err(), err)
 		}
-		restore, err := remember(r, x.s, x.goal, true)
-		if err != nil {
+		var restore func() error
+		if restore, err = remember(r, x.s, x.goal, true); err != nil { // no new err: leave sets the result
 			return err
 		}
 		defer func() { err = x.leave(err, restore) }()

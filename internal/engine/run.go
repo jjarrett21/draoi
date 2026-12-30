@@ -115,7 +115,7 @@ func runWithin(ctx context.Context, l limits, root, goalID string, personal func
 	}
 	// Validates goalID before it is used in a path. What it reads is not yet
 	// verified: do adopts the contract.
-	g, cfg, err := contract.Load(repo.Root, goalID)
+	g, cfg, err := loadGoal(repo, goalID)
 	if err != nil {
 		if serr := stopRecorded(repo, goalID, out); serr != nil {
 			return "", errors.Join(serr, err)

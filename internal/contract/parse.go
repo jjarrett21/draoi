@@ -129,25 +129,19 @@ func LoadGoal(root, goalID string, cfg Config) (Goal, error) {
 }
 
 // CutShort is a file among the tasks of a goal while a plan puts more of them there. A line of
-// it is a path that the plan adds.
-const CutShort = "PLAN-WAS-CUT-SHORT"
+// it is a path that the plan adds. Git ignores it, as all that begins with .draoi-tmp-.
+const CutShort = ".draoi-tmp-PLAN-WAS-CUT-SHORT"
 
-// WasCutShort returns an error that says what to do if the goal has the file CutShort.
+var ErrCutShort = errors.New("cut short")
+
+// WasCutShort returns ErrCutShort if the goal has the file CutShort. It says nothing of what is
+// in it: an agent can have written it, and only git knows what is new.
 func WasCutShort(root, goalID string) error {
 	marker := path.Join(".draoi/goals", goalID, "tasks", CutShort)
 	if _, err := os.Lstat(filepath.Join(root, marker)); err != nil {
 		return nil // whatever else is wrong shows when the tasks are read
 	}
-	what := "the new task folders and the new tests"
-	b, err := readRegular(root, marker)
-	// An agent can write the file too.
-	if lines := strings.Split(strings.TrimSpace(string(b)), "\n"); err == nil && len(b) < 64<<10 && lines[0] != "" && len(validatePaths("", lines)) == 0 {
-		for i, line := range lines {
-			lines[i] = strconv.Quote(line)
-		}
-		what = strings.Join(lines, ", ")
-	}
-	return fmt.Errorf("a plan for goal %s was cut short while it put its files here. Look at what it added and delete it: %s. If GOAL.md has new requirements that only those tasks cover, take them out too. Then delete %q and plan again", goalID, what, marker)
+	return fmt.Errorf("a plan for goal %s was %w while it put its files here: take out what it added, then delete %s and plan again", goalID, ErrCutShort, marker)
 }
 
 // ListedProof is the proof that the files of a goal and of tasks list, whether or not it is

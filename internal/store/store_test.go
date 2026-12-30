@@ -911,3 +911,50 @@ func TestLoadTask_Base(t *testing.T) {
 		}
 	}
 }
+
+func TestKeepTasks_FollowsNoLink(t *testing.T) {
+	t.Parallel()
+	for _, link := range []string{"attempts", "attempts/1", "attempts/5", ""} { // of task a
+		root := t.TempDir()
+		dir := filepath.Join(root, ".draoi/goals/g/tasks/a")
+		other := filepath.Join(root, ".draoi/goals/h/tasks/a")
+		write(t, filepath.Join(dir, "attempts/1/evidence.json"), "g")
+		write(t, filepath.Join(dir, "state.json"), "g")
+		for _, file := range []string{"attempts/1/evidence.json", "attempts/5/evidence.json", "state.json"} {
+			write(t, filepath.Join(other, file), "h")
+		}
+		before := files(t, other)
+		s := open(root)
+		restore := s.KeepTasks("a")
+		at := filepath.Join(dir, link)
+		if err := errors.Join(os.RemoveAll(at), os.Symlink(filepath.Join(other, link), at)); err != nil {
+			t.Fatal(err)
+		}
+		if err := restore(); err == nil || !strings.Contains(err.Error(), at+" is not a folder") {
+			t.Errorf("%q: %v", link, err)
+		}
+		if after := files(t, other); !slices.Equal(after, before) {
+			t.Errorf("%q: %v, was %v", link, after, before)
+		}
+		for _, file := range before {
+			if got := read(t, filepath.Join(other, file)); got != "h" {
+				t.Errorf("%q: %s has %q", link, file, got)
+			}
+		}
+	}
+}
+
+// What is no attempt is not looked at, also if it is new: Finder adds .DS_Store at any time.
+func TestKeepTasks_StrayFiles(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	attempts := filepath.Join(root, ".draoi/goals/g/tasks/a/attempts")
+	write(t, filepath.Join(attempts, "1/evidence.json"), "g")
+	write(t, filepath.Join(attempts, ".DS_Store"), "")
+	restore := open(root).KeepTasks("a")
+	write(t, filepath.Join(attempts, "01"), "")
+	write(t, filepath.Join(attempts, "notes"), "")
+	if err := restore(); err != nil {
+		t.Error(err)
+	}
+}

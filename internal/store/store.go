@@ -311,33 +311,73 @@ func checkStatus(path string, st Status) error {
 	return fmt.Errorf("%s: unknown status %q", path, st)
 }
 
-// evidenceFiles lists where evidence of the task's attempts is or could be.
-func (s *Store) evidenceFiles(task string) (paths []string, err error) {
+// evidenceFiles lists where evidence of the task's attempts is or could be, and odd what has
+// the number of an attempt but is no folder.
+func (s *Store) evidenceFiles(task string) (paths, odd []string, err error) {
 	dir := filepath.Join(s.taskDir(task), "attempts")
 	entries, err := safefile.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		err = nil
 	}
 	for _, e := range entries {
-		paths = append(paths, filepath.Join(dir, e.Name(), "evidence.json"))
+		path := filepath.Join(dir, e.Name())
+		if n, err := strconv.Atoi(e.Name()); err != nil || strconv.Itoa(n) != e.Name() {
+			continue // the last checks keep a log in others
+		}
+		if e.IsDir() {
+			paths = append(paths, filepath.Join(path, "evidence.json"))
+		} else {
+			odd = append(odd, path)
+		}
 	}
-	return paths, err
+	return paths, odd, err
+}
+
+// real fails if anything on the way to path, below the checkout, is no folder but a link, say,
+// which can lead to what is not this goal's.
+func (s *Store) real(path string) error {
+	for dir := filepath.Dir(path); len(dir) > len(s.root); dir = filepath.Dir(dir) {
+		info, err := os.Lstat(dir)
+		switch {
+		case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR): // see what it is in
+		case err != nil:
+			return err
+		case !info.IsDir():
+			return notFolder(dir)
+		}
+	}
+	return nil
+}
+
+func notFolder(path string) error {
+	return fmt.Errorf("%s is not a folder: look at it, then delete it", path)
 }
 
 // KeepTasks returns a function that puts back, byte for byte as it is now, what is saved about
 // tasks and the goal as a whole, and removes what was not there. That is also what only a goal
-// with several tasks has, as a goal with one can get more.
+// with several tasks has, as a goal with one can get more. It never writes or removes anything
+// through a link, which is an error.
 func (s *Store) KeepTasks(tasks ...string) func() error {
 	var back []func() error
 	paths := []string{s.joinedFile(), s.goalEvidenceFile()}
 	for _, task := range append([]string{Final}, tasks...) {
-		evidence, err := s.evidenceFiles(task)
+		evidence, odd, err := s.evidenceFiles(task)
 		paths = append(append(paths, s.stateFile(task), s.reviewsFile(task), filepath.Join(s.taskDir(task), "misses.json")), evidence...)
 		back = append(back, func() error {
-			now, nowErr := s.evidenceFiles(task)
+			now, nowOdd, nowErr := s.evidenceFiles(task)
 			for _, path := range now {
-				if !slices.Contains(evidence, path) {
-					nowErr = errors.Join(nowErr, os.RemoveAll(path))
+				if slices.Contains(evidence, path) {
+					continue
+				}
+				e := s.real(path)
+				if e == nil {
+					e = os.RemoveAll(path)
+				}
+				nowErr = errors.Join(nowErr, e)
+			}
+			for _, path := range nowOdd {
+				if !slices.Contains(odd, path) {
+					nowErr = errors.Join(nowErr, notFolder(path))
 				}
 			}
 			return errors.Join(err, nowErr)
@@ -346,6 +386,9 @@ func (s *Store) KeepTasks(tasks ...string) func() error {
 	for _, path := range paths {
 		was, err := safefile.ReadFile(path, syscall.O_NOFOLLOW)
 		back = append(back, func() error {
+			if err := s.real(path); err != nil {
+				return err
+			}
 			now, nowErr := safefile.ReadFile(path, syscall.O_NOFOLLOW)
 			switch {
 			case errors.Is(err, fs.ErrNotExist) && errors.Is(nowErr, fs.ErrNotExist):

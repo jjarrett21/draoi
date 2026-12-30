@@ -52,7 +52,7 @@ func extend(ctx context.Context, r gitx.Repo, id string) (_ context.Context, x *
 		return ctx, nil, nil, needsApproval{err}
 	}
 	if err := contract.WasCutShort(r.Root, id); err != nil {
-		return ctx, nil, nil, needsApproval{err}
+		return ctx, nil, nil, needsApproval{sayAdded(r, id, err)}
 	}
 	x = &extended{id: id}
 	if x.s, err = open(r, id); err != nil {
@@ -87,16 +87,86 @@ func extend(ctx context.Context, r gitx.Repo, id string) (_ context.Context, x *
 	return ctx, x, locked, nil
 }
 
-// lastApproved reads what the last approval of a goal covers. at is the commit that it made,
-// or one on top of it. If there are several tasks that commit lacks the proof of open ones,
-// but approvedRef leads to one with all files.
-func lastApproved(r gitx.Repo, at, id string) (g contract.Goal, files []file, hash string, err error) {
-	tasks, err := tasksAt(r, at, id)
+// loadGoal is contract.Load for the checkout.
+func loadGoal(r gitx.Repo, id string) (contract.Goal, contract.Config, error) {
+	g, cfg, err := contract.Load(r.Root, id)
+	if errors.Is(err, contract.ErrCutShort) {
+		err = sayAdded(r, id, err)
+	}
+	return g, cfg, err
+}
+
+// sayAdded adds to err, a contract.ErrCutShort, what the plan added. It checks out nothing, as
+// nobody may have been asked yet.
+func sayAdded(r gitx.Repo, id string, err error) error {
+	what := "Which files those are is not known: keep all that you or an approved task had before"
+	if list := addedBy(r.Offline(), id); len(list) > 0 {
+		what = "This is new: " + names(list)
+	}
+	return fmt.Errorf("%w. %s. An agent may have written that file, so look at each before you delete it. If GOAL.md has new requirements that only the new tasks cover, take them out too", err, what)
+}
+
+// addedBy lists what contract.CutShort names, as far as a plan can have added it: git does not
+// have it, and the last approval does not cover it. It is empty if that cannot be told.
+func addedBy(r gitx.Repo, id string) (list []string) {
+	tasks := ".draoi/goals/" + id + "/tasks/"
+	marker, err := readFile(r.Root, tasks+contract.CutShort)
+	if err != nil || len(marker.data) > 64<<10 {
+		return nil
+	}
+	s, err := open(r, id)
+	if err != nil {
+		return nil
+	}
+	rec, recErr := s.LoadRecord()
+	approval, err := s.LoadApproval()
+	at := cmp.Or(approval.BaseCommit, rec.Tip)
+	if recErr != nil || err != nil && !errors.Is(err, store.ErrNotApproved) || at == "" {
+		return nil
+	}
+	if at, _, err = approvedAt(r, at, id); err != nil {
+		return nil
+	}
+	approved, err := r.Files(at)
+	untracked, newErr := r.Untracked()
+	if err != nil || newErr != nil {
+		return nil
+	}
+	lines := strings.Split(string(marker.data), "\n")
+	slices.Sort(lines)
+	for _, path := range slices.Compact(lines) {
+		file := path
+		if task, ok := strings.CutPrefix(path, tasks); ok && contract.ValidName(task) {
+			file = taskFile(id, task)
+		}
+		staged, _ := filepath.Match(tasks+".draoi-tmp-[0-9]*", path) // git ignores it
+		if staged {
+			_, err := os.Lstat(filepath.Join(r.Root, path))
+			staged = err == nil
+		}
+		if staged || slices.Contains(untracked, file) && !slices.Contains(approved, file) {
+			list = append(list, path)
+		}
+	}
+	return list
+}
+
+// approvedAt finds the commit that has all files of the last approval of a goal, and its tasks.
+// at is the commit that it made, or one on top of it. If there are several tasks that commit
+// lacks the proof of open ones, but approvedRef leads to one with all files.
+func approvedAt(r gitx.Repo, at, id string) (commit string, tasks []string, err error) {
+	tasks, err = tasksAt(r, at, id)
 	if err == nil && len(tasks) > 1 {
 		if at, err = r.CommitAt(approvedRef(id)); err == nil {
 			tasks, err = tasksAt(r, at, id)
 		}
 	}
+	return at, tasks, err
+}
+
+// lastApproved reads what the last approval of a goal covers. at is as in approvedAt.
+func lastApproved(r gitx.Repo, at, id string) (g contract.Goal, files []file, hash string, err error) {
+	at, tasks, err := approvedAt(r, at, id)
 	if err != nil {
 		return g, nil, "", err
 	}
@@ -219,6 +289,10 @@ func (x *extended) same(root string, modes bool) (files []file, err error) {
 			other = append(other, dir+"/"+e.Name())
 		}
 	}
+	// There was none when the plan began.
+	if _, err := os.Lstat(filepath.Join(root, dir, contract.CutShort)); err == nil {
+		return nil, fmt.Errorf("%w: %s/%s appeared meanwhile: the planner may have planted it. Do not go by what it says. Delete it, then plan again", ErrNotPlanned, dir, contract.CutShort)
+	}
 	if len(other) > 0 {
 		return nil, fmt.Errorf("%w: in your checkout, these are not as goal %[2]s was last approved: %[3]s. Put them back, or if you want them as they are, run \"draoi approve %[2]s\" first. Then plan again", ErrNotPlanned, x.id, names(other))
 	}
@@ -320,19 +394,26 @@ func (x *extended) rules() string {
 	if len(x.goal.Requirements) > 0 {
 		requirements = "You may only add lines to its list `requirements`, below those that are there, each with a number that is not taken. Everything else in it has to stay as it is, to the byte. Add one only for something new that must be true at the end: it needs a new task that covers it. A new task can also cover requirements that are there, and one that repairs something usually does."
 	}
+	size := fmt.Sprintf("`size` and `split` are about the new tasks only: `small` is one new task, `large` is %d", minTasks)
+	switch most := min(maxTasks, contract.MaxTasks-len(x.goal.Tasks)); {
+	case most < minTasks:
+		size = "`size` is about the new tasks only, and always `small`: the goal has room for one more task"
+	case most > minTasks:
+		size += fmt.Sprintf(" to %d", most)
+	}
 	return fmt.Sprintf(`
 ## What to write for this goal
 Where the text above says something else, this section wins.
-- In draft.json, `+"`goal`"+` is %[1]s. `+"`size` and `split`"+` are about the new tasks only: `+"`small`"+` is one new task, `+"`large`"+` is %[2]d to %[3]d.
+- In draft.json, `+"`goal`"+` is %[1]s. %[2]s.
 - Each new task is a new folder `+"`.draoi/goals/%[1]s/tasks/<task>/`"+` with its TASK.md. No task that is listed above can have that name.
 - Change no TASK.md that is there, whether or not its task is done, no test that a task or GOAL.md lists, and nothing else under .draoi/.
-- GOAL.md is there. %[4]s
+- GOAL.md is there. %[3]s
 - `+"`proof`"+`: write the tests of a new task to new files, which no commit and no task has yet. Besides them, it may list a test that a task or GOAL.md lists already, as it is.
 - `+"`depends_on`"+` in TASK.md is a list of the tasks, old or new, that have to be done before this one. A new task that owns a path which another task owns too, or a folder around it, has to depend on that task, also if that is done.
 - `+"`owns`"+` can never have a test that any task or GOAL.md lists.
 - The check of a new task has to fail now, on top of the work that is done, and for the stated reason. Only if it depends on a task that is not done may it fail for another reason until then.
 - Say what you assumed in the new TASK.md, below its text, under the heading `+"`## Assumptions`"+`.
-`, x.id, minTasks, min(maxTasks, contract.MaxTasks-len(x.goal.Tasks)), requirements)
+`, x.id, size, requirements)
 }
 
 // added is what the draft adds to g: g with only the new tasks. For a new goal it is all of g.

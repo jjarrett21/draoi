@@ -22,7 +22,7 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 	if err != nil {
 		return false, err
 	}
-	g, _, err := contract.Load(repo.Root, goalID)
+	g, _, err := loadGoal(repo, goalID)
 	if err != nil {
 		return false, needsApproval{err}
 	}

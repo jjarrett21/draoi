@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gitx"
 	"github.com/jjarrett21/draoi/internal/store"
 )
@@ -30,7 +29,7 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 	}
 	online := repo
 	repo = repo.Offline() // until the answer
-	g, _, err := contract.Load(repo.Root, goalID)
+	g, _, err := loadGoal(repo, goalID)
 	if err != nil {
 		return needsApproval{err}
 	}

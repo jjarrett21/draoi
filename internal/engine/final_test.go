@@ -703,6 +703,9 @@ func TestVerify_Large(t *testing.T) {
 	for _, task := range []string{"a", "b", store.Final} {
 		before[task] = taskState(t, root, task)
 	}
+	for _, stray := range []string{".DS_Store", "notes", "01"} { // no attempts
+		write(t, filepath.Join(root, ".draoi/goals/g/tasks/a/attempts", stray), "")
+	}
 	was := savedState(t, root)
 	os.Remove(ran)
 	verify := func(want bool) string {

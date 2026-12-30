@@ -56,7 +56,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	online := r
 	r = r.Offline() // until the yes
 	// Validates the goal against the checkout and finds its proof files.
-	g, _, err := contract.Load(root, goalID)
+	g, _, err := loadGoal(r, goalID)
 	if err != nil {
 		return needsApproval{err}
 	}
