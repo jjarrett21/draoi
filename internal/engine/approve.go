@@ -156,6 +156,18 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	if gitx.Interrupted(err) {
 		return err
 	}
+	canSave := func() error {
+		if !g.Large() {
+			return nil
+		}
+		if err := r.CanPutBack(approvedRef(goalID)); err != nil {
+			return fmt.Errorf("the approved files cannot be saved in git: %w; then approve again", err)
+		}
+		return nil
+	}
+	if err := canSave(); err != nil {
+		return err
+	}
 	base, from := old, "branch draoi/"+goalID
 	if base == "" {
 		from = "your HEAD"
@@ -163,7 +175,12 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 			return err
 		}
 	}
-	dirty, err := r.Dirty(root)
+	var dirty []string
+	if g.Large() {
+		dirty, err = r.DirtyUnfiltered()
+	} else {
+		dirty, err = r.Dirty(root)
+	}
 	if err != nil {
 		return err
 	}
@@ -341,6 +358,10 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 			}
 			fmt.Fprintf(out, "\nwarning: the work of attempt %d could not be kept, so the goal starts again from the approved work: %s\n", was.st.Attempt, name(err.Error()))
 		}
+	}
+	// Again, as a check can have put something there: the old approval is removed next.
+	if err := canSave(); err != nil {
+		return err
 	}
 	// Approval is saved last, so a stop from here on leaves the goal unapproved.
 	if err := moveUnapproved(s, seal.want, func() error { return r.MoveRef(ref, commit, old) }); err != nil {

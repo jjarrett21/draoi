@@ -282,7 +282,7 @@ func earlierProof(r gitx.Repo, s *store.Store, g, view contract.Goal, files []fi
 		// to be one that an agent committed on the way.
 		if len(tasks) < 2 && !passes(r, s, g, list, old) {
 			e.from = left
-			if before, err = proofAt(r, old, g.ID); err != nil {
+			if before, err = proofAt(r, old, g.ID, tasks); err != nil {
 				return e, err
 			}
 		}
@@ -332,12 +332,24 @@ func earlierProof(r gitx.Repo, s *store.Store, g, view contract.Goal, files []fi
 		if err != nil && !noFile(err) {
 			return e, err
 		}
-		if err != nil {
-			e.gone = append(e.gone, name(p)+": is taken off the goal branch")
-		} else if now, _, err := r.File(base, p); err == nil && sameText(now, data) {
+		none := err != nil
+		now, nowExec, err := r.File(base, p)
+		if err != nil && !noFile(err) {
+			return e, err
+		}
+		if !none && err == nil && sameText(now, data) {
 			continue
+		}
+		note := ""
+		if approval, aerr := s.LoadApproval(); aerr != nil {
+			note = ", and no approval is left to compare it with"
+		} else if was, wasExec, aerr := r.File(approval.BaseCommit, p); aerr != nil || err != nil || !bytes.Equal(was, now) || wasExec != nowExec {
+			note = ", and is not as approved there now" // showBranch leaves it out
+		}
+		if none {
+			e.gone = append(e.gone, name(p)+": is taken off the goal branch"+note)
 		} else {
-			e.gone = append(e.gone, name(p)+": goes back to the version of commit "+left)
+			e.gone = append(e.gone, name(p)+": goes back to the version of commit "+left+note)
 			e.put = append(e.put, file{p, data, exec})
 		}
 		e.clear = append(e.clear, p)
@@ -347,18 +359,37 @@ func earlierProof(r gitx.Repo, s *store.Store, g, view contract.Goal, files []fi
 
 func noFile(err error) bool { return errors.Is(err, gitx.ErrNoRef) || errors.Is(err, gitx.ErrNotFile) }
 
-// proofAt lists the proof that a goal has at commit, or nothing if the goal is not valid there.
-func proofAt(r gitx.Repo, commit, goal string) ([]string, error) {
-	dir, remove, err := checkout(r, commit)
+// proofAt lists the proof that a goal, with these tasks, has at commit, or nothing if its
+// files are not valid there. It checks out nothing, as nobody has been asked yet.
+func proofAt(r gitx.Repo, commit, goal string, tasks []string) ([]string, error) {
+	paths := []string{".draoi/goals/" + goal + "/GOAL.md"}
+	for _, id := range tasks {
+		if !contract.ValidName(id) {
+			return nil, nil
+		}
+		paths = append(paths, taskFile(goal, id))
+	}
+	var files []file
+	for _, p := range paths {
+		data, _, err := r.File(commit, p)
+		if noFile(err) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, file{path: p, data: data})
+	}
+	dir, remove, err := copied(files)
 	if err != nil {
 		return nil, err
 	}
 	defer remove()
-	g, _, err := contract.Load(dir, goal)
+	proof, err := contract.ListedProof(dir, goal, tasks)
 	if err != nil {
 		return nil, nil
 	}
-	return g.ProofFiles(), nil
+	return proof, nil
 }
 
 func sameText(a, b []byte) bool { return bytes.Equal(contract.LF(a), contract.LF(b)) }

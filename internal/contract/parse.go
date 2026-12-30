@@ -125,6 +125,19 @@ func LoadGoal(root, goalID string, cfg Config) (Goal, error) {
 	return g, nil
 }
 
+// ListedProof is the proof that the files of a goal and of tasks list, whether or not it is
+// under root.
+func ListedProof(root, goalID string, tasks []string) ([]string, error) {
+	g, err := loadGoal(root, goalID, "true") // the default is in the config, and does not matter
+	errs := []error{err}
+	for _, id := range tasks {
+		t, err := loadTask(root, goalID, id)
+		errs = append(errs, err)
+		g.Tasks = append(g.Tasks, t)
+	}
+	return g.ProofFiles(), errors.Join(errs...)
+}
+
 // LoadConfig parses and validates the repo's config. root holds .draoi/.
 func LoadConfig(root string) (Config, error) {
 	var c Config

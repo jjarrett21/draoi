@@ -413,6 +413,34 @@ func TestApproveLarge_OlderProof(t *testing.T) {
 			t.Error("new_test.sh is still on the branch")
 		}
 	})
+	for name, c := range map[string]struct{ change, want string }{
+		"and changed":     {"echo '# more' >> new_test.sh", ", and is not as approved there now"},
+		"and gone":        {"rm new_test.sh && ln -s a_test.sh new_test.sh", ", and is not as approved there now"},
+		"and no approval": {"", ", and no approval is left to compare it with"},
+	} {
+		t.Run("split into others, "+name, func(t *testing.T) {
+			t.Parallel()
+			root := setup(t, "a")
+			edit(t, taskFile("g", "a"), "  - a_test.sh\n", "  - a_test.sh\n  - new_test.sh\n")(root)
+			write(t, filepath.Join(root, "new_test.sh"), "exit 1\n")
+			left := git(t, root, "rev-parse", "HEAD")
+			mustApprove(t, root)
+			first := c.want
+			if c.change == "" {
+				if err := opened(root).RemoveApproval(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				first = ""
+				commitOnBranch(t, root, func(dir string) { shellOut(t, dir, c.change) })
+			}
+			dropTask(t, root, "a")
+			addTask(t, root, "b", "")
+			addTask(t, root, "c", "")
+			out, _ := approve(root, "n\n")
+			wantAll(t, out, "\n  a_test.sh: goes back to the version of commit "+left+first+"\n  new_test.sh: is taken off the goal branch"+c.want+"\n")
+		})
+	}
 	t.Run("a link", func(t *testing.T) {
 		t.Parallel()
 		root := setup(t, "a", "c")
@@ -875,6 +903,98 @@ func TestApproveLarge_FailsAfterTheChecks(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Nothing that git is set to run may run before the yes: an agent can have set it.
+func TestApproveLarge_RunsNothingBeforeTheYes(t *testing.T) {
+	t.Parallel()
+	for name, grown := range map[string]bool{"grown": true, "several before": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, _ := largeRepo(t, map[string]string{"a": ""})
+			write(t, filepath.Join(root, "text.txt"), "text\n")
+			git(t, root, "add", "text.txt")
+			git(t, root, "commit", "-qm", "text")
+			if !grown {
+				addTask(t, root, "b", "")
+			}
+			mustApprove(t, root)
+			if !grown {
+				joins(t, root, "a", 2)
+			}
+			addTask(t, root, "c", "")
+			write(t, filepath.Join(root, "text.txt"), "changed\n")
+			ran := filepath.Join(t.TempDir(), "ran")
+			for key, value := range map[string]string{
+				"filter.x=y.smudge": "tee -a '" + ran + "'", "filter.x=y.clean": "tee -a '" + ran + "'", "filter.x=y.required": "true",
+				"filter.z.process": "echo >> '" + ran + "'", "core.fsmonitor": "echo >> '" + ran + "'",
+				"diff.external": "echo >> '" + ran + "'", "diff.d.textconv": "echo >> '" + ran + "'; cat",
+			} {
+				git(t, root, "config", key, value)
+			}
+			hook := filepath.Join(root, ".git/hooks/post-index-change")
+			write(t, hook, "#!/bin/sh\necho >> '"+ran+"'\n")
+			if err := os.Chmod(hook, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(root, ".git/info/attributes"), "* filter=x=y diff=d\n*_test.sh filter=z\n")
+			out, err := approve(root, "n\n")
+			if !errors.Is(err, ErrDeclined) {
+				t.Fatalf("err = %v\n%s", err, out)
+			}
+			wantAll(t, out, "Uncommitted files that will not be included:\n  text.txt\n")
+			if _, err := os.Stat(ran); err == nil {
+				t.Errorf("ran before the yes: %q", read(t, ran))
+			}
+		})
+	}
+}
+
+// A ref in the way of _approved must not cost the approval in force.
+func TestApproveLarge_RefInTheWay(t *testing.T) {
+	t.Parallel()
+	const plant = "git for-each-ref --format='delete %(refname)' refs/draoi/g/ | git update-ref --stdin && git update-ref refs/draoi/g HEAD"
+	const advice = `git update-ref --no-deref -d refs/draoi/g"`
+	ready := func(t *testing.T) (root, marker, approval, at string) {
+		root, marker = largeRepo(t, map[string]string{"a": "", "b": ""})
+		mustApprove(t, root)
+		return root, marker, read(t, filepath.Join(root, ".draoi/goals/g/approval.json")), tip(t, root)
+	}
+	same := func(t *testing.T, root, approval, at string) {
+		t.Helper()
+		if read(t, filepath.Join(root, ".draoi/goals/g/approval.json")) != approval || tip(t, root) != at {
+			t.Error("the approval or the branch changed")
+		}
+	}
+	t.Run("before", func(t *testing.T) {
+		t.Parallel()
+		root, _, approval, at := ready(t)
+		shellOut(t, root, plant)
+		out, err := approve(root, "y\n")
+		wantError(t, err, "refs/draoi/g is a ref that Draoi did not make", advice, "approve again")
+		if strings.Contains(out, "[y/N]") {
+			t.Error("asked all the same")
+		}
+		same(t, root, approval, at)
+		shellOut(t, root, "git update-ref --no-deref -d refs/draoi/g")
+		mustApprove(t, root)
+	})
+	t.Run("from a check", func(t *testing.T) {
+		t.Parallel()
+		root, _, approval, at := ready(t)
+		write(t, filepath.Join(root, "b_test.sh"), "(cd '"+root+"' && "+plant+")\n"+proofOf("b"))
+		_, err := approve(root, "y\n")
+		wantError(t, err, advice)
+		same(t, root, approval, at)
+	})
+	// What PutBack repairs is no reason to refuse.
+	t.Run("repaired", func(t *testing.T) {
+		t.Parallel()
+		root, _, _, _ := ready(t)
+		write(t, filepath.Join(root, ".git/refs/draoi/g/_approved"), "junk\n")
+		mustApprove(t, root)
+		git(t, root, "rev-parse", "--verify", "refs/draoi/g/_approved^{commit}")
+	})
 }
 
 func TestOrderInWords(t *testing.T) {

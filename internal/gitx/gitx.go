@@ -757,6 +757,18 @@ func (r Repo) PutBack(ref, commit string) error {
 	return err
 }
 
+// CanPutBack returns an error if something that PutBack leaves alone is in the way of ref.
+func (r Repo) CanPutBack(ref string) error {
+	common, err := r.CommonDir()
+	if err != nil {
+		return err
+	}
+	if err := r.above(ref); err != nil {
+		return err
+	}
+	return realFolders(filepath.Dir(filepath.Join(common, filepath.FromSlash(ref))))
+}
+
 // CheckedOut returns the folder of a worktree that has ref checked out, or "".
 func (r Repo) CheckedOut(ref string) (string, error) {
 	worktrees, err := r.worktrees()
@@ -778,8 +790,34 @@ func (r Repo) Dirty(dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return dirty(dir, env, at, "none")
+}
+
+// DirtyUnfiltered is Dirty for the main worktree without running any filter, which can be an
+// agent's. So a file that only a filter makes the same as in HEAD can be listed, and edits
+// inside a submodule, which has filters of its own, are not.
+func (r Repo) DirtyUnfiltered() ([]string, error) {
+	out, err := r.git("config", "--includes", "--name-only", "-z", "--get-regexp", `^filter\.`)
+	var exit *exec.ExitError
+	if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 1) { // 1: there are none
+		return nil, err
+	}
+	// Not with -c, which cannot name a filter that has a = in its name.
+	var env []string
+	n := 0
+	for _, key := range nulList(out) {
+		filter := key[:strings.LastIndex(key, ".")]
+		for _, set := range [][2]string{{"clean", ""}, {"process", ""}, {"required", "false"}} {
+			env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s.%s", n, filter, set[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", n, set[1]))
+			n++
+		}
+	}
+	return dirty(r.Root, append(env, fmt.Sprintf("GIT_CONFIG_COUNT=%d", n)), nil, "dirty")
+}
+
+func dirty(dir string, env, at []string, ignoreSubmodules string) ([]string, error) {
 	out, err := run(dir, env, append(at, "status", "--porcelain", "-z", "--no-renames",
-		"--untracked-files=all", "--ignore-submodules=none")...)
+		"--untracked-files=all", "--ignore-submodules="+ignoreSubmodules)...)
 	if err != nil {
 		return nil, err
 	}
