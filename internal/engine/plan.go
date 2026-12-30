@@ -113,7 +113,10 @@ func planWithin(ctx context.Context, l limits, root string, req PlanRequest, per
 	if err := usablePS(); err != nil {
 		return err
 	}
-	head, err := r.Head()
+	head, err := r.Offline().Head() // before the consent
+	if errors.Is(err, gitx.ErrNotHere) {
+		return err
+	}
 	if err != nil {
 		return fmt.Errorf("%w: make a first commit: Draoi works from commits", err)
 	}

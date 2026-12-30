@@ -226,7 +226,7 @@ func (p *part) unedited(r gitx.Repo, s *store.Store, goal string, attempt int, f
 	}
 	for _, path := range append(slices.Clone(p.task.Proof), taskFile(goal, p.task.ID)) {
 		data, exec, err := r.File(ev.Commit, path)
-		if gitx.Interrupted(err) {
+		if gitx.Interrupted(err) || errors.Is(err, gitx.ErrNotHere) {
 			return false, err
 		}
 		i := slices.IndexFunc(files, func(f file) bool { return f.path == path })

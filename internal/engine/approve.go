@@ -62,6 +62,8 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		return err
 	}
 	root = r.Root
+	online := r
+	r = r.Offline() // until the yes
 	// Validates the goal against the checkout and finds its proof files.
 	g, _, err := contract.Load(root, goalID)
 	if err != nil {
@@ -175,12 +177,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 			return err
 		}
 	}
-	var dirty []string
-	if g.Large() {
-		dirty, err = r.DirtyUnfiltered()
-	} else {
-		dirty, err = r.Dirty(root)
-	}
+	dirty, err := r.DirtyUnfiltered()
 	if err != nil {
 		return err
 	}
@@ -264,6 +261,10 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	}
 	if err := ask(ctx, bufio.NewReader(in), out, shown.Bytes(), "Approve and run these commands?"); err != nil {
 		return err
+	}
+	r = online
+	if was != nil {
+		was.repo = r
 	}
 	now, err := readContract(root, g)
 	if err != nil {

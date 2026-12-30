@@ -28,7 +28,7 @@ func consent(ctx context.Context, repo gitx.Repo, cfg contract.Config, agents []
 	if err != nil {
 		return err
 	}
-	common, err := repo.CommonDir()
+	common, err := repo.Offline().CommonDir()
 	if err != nil {
 		return err
 	}

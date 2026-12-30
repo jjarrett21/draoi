@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -906,9 +907,10 @@ func TestApproveLarge_FailsAfterTheChecks(t *testing.T) {
 }
 
 // Nothing that git is set to run may run before the yes: an agent can have set it.
-func TestApproveLarge_RunsNothingBeforeTheYes(t *testing.T) {
+func TestApprove_RunsNothingBeforeTheYes(t *testing.T) {
 	t.Parallel()
-	for name, grown := range map[string]bool{"grown": true, "several before": false} {
+	for _, name := range []string{"one task", "grown", "several before"} {
+		grown := name != "several before"
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			root, _ := largeRepo(t, map[string]string{"a": ""})
@@ -922,7 +924,9 @@ func TestApproveLarge_RunsNothingBeforeTheYes(t *testing.T) {
 			if !grown {
 				joins(t, root, "a", 2)
 			}
-			addTask(t, root, "c", "")
+			if name != "one task" {
+				addTask(t, root, "c", "")
+			}
 			write(t, filepath.Join(root, "text.txt"), "changed\n")
 			ran := filepath.Join(t.TempDir(), "ran")
 			for key, value := range map[string]string{
@@ -947,6 +951,109 @@ func TestApproveLarge_RunsNothingBeforeTheYes(t *testing.T) {
 				t.Errorf("ran before the yes: %q", read(t, ran))
 			}
 		})
+	}
+}
+
+// planted has git, in an ordinary repo, run a program for each object that is missing, and
+// returns the file which that program makes. missing is a hash of no object.
+const missing = "1234567890123456789012345678901234567890"
+
+func planted(t *testing.T, root string) (ran string) {
+	t.Helper()
+	ran = filepath.Join(t.TempDir(), "ran")
+	script := filepath.Join(t.TempDir(), "helper.sh")
+	write(t, script, "echo >> '"+ran+"'\n")
+	git(t, root, "config", "remote.x.promisor", "true")
+	git(t, root, "config", "remote.x.url", "ext::sh "+script)
+	git(t, root, "config", "protocol.ext.allow", "always")
+	return ran
+}
+
+func TestApprove_FetchesNothingBeforeTheYes(t *testing.T) {
+	t.Parallel()
+	for name, tasks := range map[string]map[string]string{"one task": {"a": ""}, "several": {"a": "", "b": ""}} {
+		for ref, refused := range map[string]bool{"refs/draoi/g/_approved": false, goalBranch: true} {
+			t.Run(name+", "+filepath.Base(ref), func(t *testing.T) {
+				t.Parallel()
+				root, _ := largeRepo(t, tasks)
+				mustApprove(t, root)
+				ran := planted(t, root)
+				write(t, filepath.Join(root, ".git", ref), missing+"\n")
+				before := snapshot(t, root)
+				os.Remove(ran) // of the snapshot's own git
+				out, err := approve(root, "n\n")
+				if _, serr := os.Stat(ran); serr == nil {
+					t.Error("git ran a program before the yes")
+				}
+				if refused {
+					wantError(t, err, "git has no object "+missing, "would have to download it", `"git cat-file -t `+missing+`"`, `"git config --get-regexp ^remote"`)
+					if strings.Contains(out, "[y/N]") {
+						t.Error("asked all the same")
+					}
+				} else if !errors.Is(err, ErrDeclined) {
+					t.Errorf("err = %v\n%s", err, out)
+				}
+				unchanged(t, root, before)
+				if !refused { // and the ref is repaired as ever
+					mustApprove(t, root)
+				}
+			})
+		}
+	}
+}
+
+// The other commands that ask read git before that too.
+func TestOthersFetchNothingBeforeTheYes(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]func(root string) error{
+		"init": func(root string) error {
+			os.Remove(filepath.Join(root, ".draoi/config.json"))
+			return Init(context.Background(), root, strings.NewReader(""), &strings.Builder{})
+		},
+		"plan": func(root string) error {
+			return Plan(context.Background(), root, PlanRequest{Issue: "x"}, contract.Personal{}, nil, &console{Reader: strings.NewReader("n\n")}, &strings.Builder{})
+		},
+		"doctor": func(root string) error {
+			return Doctor(context.Background(), root, contract.Personal{}, strings.NewReader("n\n"), &strings.Builder{})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, _ := newRepo(t)
+			ran := planted(t, root)
+			write(t, filepath.Join(root, ".git/refs/heads/main"), missing+"\n")
+			if err := c(root); err == nil {
+				t.Error("no error")
+			}
+			if _, err := os.Stat(ran); err == nil {
+				t.Error("git ran a program before the yes")
+			}
+		})
+	}
+}
+
+// After the yes a partial clone downloads what it lacks.
+func TestApprove_PartialClone(t *testing.T) {
+	t.Parallel()
+	from, _ := newRepo(t)
+	write(t, filepath.Join(from, "old.txt"), "old\n")
+	git(t, from, "add", "-A")
+	git(t, from, "commit", "-qm", "goal")
+	git(t, from, "config", "uploadpack.allowFilter", "true")
+	git(t, from, "config", "uploadpack.allowAnySHA1InWant", "true")
+	root := filepath.Join(filepath.Dir(from), "clone")
+	git(t, from, "clone", "-q", "--filter=blob:none", "file://"+from, root)
+	blob := git(t, root, "rev-parse", "HEAD:old.txt")
+	git(t, root, "config", "user.name", "T")
+	git(t, root, "config", "user.email", "t@example.com")
+	// As if it had never been checked out.
+	shellOut(t, root, "for p in .git/objects/pack/*.promisor; do b=${p%.promisor}; if git verify-pack -v $b.idx | grep -q '^"+blob+"'; then rm -f $b.*; fi; done")
+	if err := exec.Command("git", "-C", root, "--no-lazy-fetch", "cat-file", "-e", blob).Run(); err == nil {
+		t.Skip("the blob is there")
+	}
+	mustApprove(t, root)
+	if got := git(t, root, "show", goalBranch+":old.txt"); got != "old" {
+		t.Error(got)
 	}
 }
 
@@ -986,6 +1093,35 @@ func TestApproveLarge_RefInTheWay(t *testing.T) {
 		_, err := approve(root, "y\n")
 		wantError(t, err, advice)
 		same(t, root, approval, at)
+	})
+	for _, file := range []string{"packed-refs.lock", "packed-refs.new"} {
+		t.Run(file, func(t *testing.T) {
+			t.Parallel()
+			root, _, approval, at := ready(t)
+			shellOut(t, root, "git update-ref -d refs/draoi/g/_approved && git update-ref refs/draoi/g/_approved/x HEAD && git pack-refs --all && touch .git/"+file)
+			out, err := approve(root, "y\n")
+			wantError(t, err, filepath.Join(root, ".git", file), "remove it", "approve again")
+			if strings.Contains(out, "[y/N]") {
+				t.Error("asked all the same")
+			}
+			same(t, root, approval, at)
+		})
+	}
+	t.Run("logs", func(t *testing.T) {
+		t.Parallel()
+		root, _, approval, at := ready(t)
+		write(t, filepath.Join(root, ".git/logs/refs/draoi/g"), "")
+		_, err := approve(root, "y\n")
+		wantError(t, err, ".git/logs/refs/draoi/g is not a folder; remove it", "approve again")
+		same(t, root, approval, at)
+	})
+	t.Run("repaired lock", func(t *testing.T) {
+		t.Parallel()
+		root, _, _, _ := ready(t)
+		write(t, filepath.Join(root, ".git/refs/draoi/g/_approved.lock/x/y"), "")
+		write(t, filepath.Join(root, ".git/logs/refs/draoi/g/_approved/x/y"), "")
+		git(t, root, "config", "core.logAllRefUpdates", "always")
+		mustApprove(t, root)
 	})
 	// What PutBack repairs is no reason to refuse.
 	t.Run("repaired", func(t *testing.T) {

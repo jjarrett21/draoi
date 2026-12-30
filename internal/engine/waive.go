@@ -28,6 +28,8 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 	if err != nil {
 		return err
 	}
+	online := repo
+	repo = repo.Offline() // until the answer
 	g, _, err := contract.Load(repo.Root, goalID)
 	if err != nil {
 		return needsApproval{err}
@@ -106,6 +108,7 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 	if reason == "" {
 		return ErrDeclined
 	}
+	r.repo = online
 
 	r.reviews.Waived[f.ID] = store.Waiver{Reason: reason, At: time.Now()}
 	// The waiver first: after a kill between the two, settle finds that the state lacks it.

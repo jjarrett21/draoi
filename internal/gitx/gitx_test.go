@@ -1591,3 +1591,48 @@ func TestReplay(t *testing.T) {
 		t.Errorf("a conflict gave %s", got)
 	}
 }
+
+// Either of the two settings alone keeps git from running what a remote names, whatever
+// that is. For the one of older versions of git, a remote could name a value that is known.
+func TestOffline(t *testing.T) {
+	const missing = "1234567890123456789012345678901234567890"
+	r := newRepo(t)
+	ran := filepath.Join(t.TempDir(), "ran")
+	script := filepath.Join(t.TempDir(), "helper.sh")
+	write(t, script, "echo >> '"+ran+"'\n")
+	git(t, r.Root, "config", "remote.x.promisor", "true")
+	git(t, r.Root, "config", "protocol.ext.allow", "always")
+	git(t, r.Root, "config", "protocol.allow", "always")
+	git(t, r.Root, "config", "alias.remote-", "!sh "+script)
+	git(t, r.Root, "config", "alias.remote-none", "!sh "+script)
+	all := noFetch
+	defer func() { noFetch = all }()
+	for _, url := range []string{"ext::sh " + script, "::x", "none::x"} {
+		git(t, r.Root, "config", "remote.x.url", url)
+		attack := func(r Repo) (runs bool, err error) {
+			os.Remove(ran)
+			_, err = r.Files(missing)
+			_, serr := os.Stat(ran)
+			return serr == nil, err
+		}
+		if url == "ext::sh "+script {
+			if runs, _ := attack(r); !runs {
+				t.Fatal("the attack does nothing")
+			}
+		}
+		for _, one := range all {
+			noFetch = []string{one}
+			if runs, err := attack(r.Offline()); runs || !errors.Is(err, ErrNotHere) {
+				t.Errorf("%s, with only %s: ran %v, %v", url, one, runs, err)
+			}
+		}
+	}
+	noFetch = all
+	if _, err := r.Offline().Resolve("refs/heads/none"); !errors.Is(err, ErrNoRef) {
+		t.Errorf("no such ref: %v", err)
+	}
+	write(t, filepath.Join(r.Root, ".git/refs/heads/gone"), missing+"\n")
+	if _, err := r.Offline().Resolve("refs/heads/gone"); !errors.Is(err, ErrNotHere) || errors.Is(err, ErrNoRef) {
+		t.Errorf("a ref to a missing commit: %v", err)
+	}
+}

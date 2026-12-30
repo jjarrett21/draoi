@@ -78,8 +78,10 @@ func doctorWithin(ctx context.Context, l limits, root string, personal contract.
 	if err != nil {
 		return err
 	}
-	head, err := r.Head()
-	if err != nil {
+	head, err := r.Offline().Head() // before the consent
+	if errors.Is(err, gitx.ErrNotHere) {
+		d.problem("first commit: "+err.Error(), "look at the remotes in .git/config first")
+	} else if err != nil {
 		d.problem("first commit: "+err.Error(), "make a first commit: Draoi works from commits")
 	} else {
 		d.say("ok", "first commit: there is one")

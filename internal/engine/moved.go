@@ -165,7 +165,7 @@ func showBranch(out io.Writer, r gitx.Repo, g contract.Goal, cfg contract.Config
 	if recorded && known != old {
 		at, err := r.Resolve(known)
 		switch {
-		case errors.Is(err, gitx.ErrNoRef):
+		case errors.Is(err, gitx.ErrNoRef), errors.Is(err, gitx.ErrNotHere):
 			recorded = false
 			fmt.Fprintf(out, "WARNING: Draoi's record has it at %s, a commit that is no longer there, so what changed since cannot be listed. It is now at %s.\n", name(known), old)
 		case err != nil:

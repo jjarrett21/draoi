@@ -32,6 +32,7 @@ func Init(ctx context.Context, root string, in io.Reader, out io.Writer) error {
 		return err
 	}
 	root = r.Root
+	r = r.Offline() // to the end: nothing here needs a download
 	const config = ".draoi/config.json"
 	free := func() error {
 		_, err := lstat(root, config)

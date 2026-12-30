@@ -10,6 +10,7 @@ package gitx
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -31,13 +33,20 @@ import (
 )
 
 // Repo is a working tree of the user's repo. Root comes from Find.
-type Repo struct{ Root string }
+type Repo struct {
+	Root    string
+	offline bool
+}
 
 var ErrNoRef = errors.New("no such ref")
 
 // ErrNotFile means that a commit has a link, a folder or a submodule where a file was
 // asked for.
 var ErrNotFile = errors.New("not a regular file")
+
+// ErrNotHere means that git lacks an object and would have to download it, which a Repo from
+// Offline does not let it do. Its text says how a person can.
+var ErrNotHere = errors.New("would have to download it")
 
 // ErrRefAbove means that a ref has the name of a folder above the ref asked for, so git
 // can keep no ref there. Its text says how to delete it.
@@ -66,6 +75,12 @@ var (
 		"GIT_AUTHOR_NAME=Draoi", "GIT_AUTHOR_EMAIL=draoi@localhost",
 		"GIT_COMMITTER_NAME=Draoi", "GIT_COMMITTER_EMAIL=draoi@localhost",
 	}
+	// noFetch keeps git from downloading an object that it lacks: a remote in .git/config can
+	// name any program for that, in any repo. The second is for git before 2.44, and allows
+	// only a transport that nothing can name: with a known name, even "", a remote could
+	// have it, and git would run git-remote-<name>, which an alias can be.
+	noFetch  = []string{"GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=" + unknown()}
+	anyHash  = regexp.MustCompile(`\b([0-9a-f]{64}|[0-9a-f]{40})\b`)
 	fullHash = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 )
 
@@ -162,11 +177,67 @@ func Interrupted(err error) bool {
 	return ws.Signaled() && slices.Contains([]syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP}, ws.Signal())
 }
 
-func (r Repo) git(args ...string) (string, error) { return run(r.Root, nil, args...) }
+func unknown() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+// Offline is r for as long as the person has not said yes: git downloads nothing.
+func (r Repo) Offline() Repo {
+	r.offline = true
+	return r
+}
+
+func (r Repo) git(args ...string) (string, error) { return r.run(r.Root, nil, args...) }
+
+func (r Repo) run(dir string, env []string, args ...string) (string, error) {
+	if !r.offline {
+		return run(dir, env, args...)
+	}
+	out, err := run(dir, slices.Concat(env, noFetch), args...)
+	return out, r.explained(err)
+}
+
+func (r Repo) runTo(out io.Writer, dir string, env []string, args ...string) error {
+	if !r.offline {
+		return runTo(out, dir, env, args...)
+	}
+	return r.explained(runTo(out, dir, slices.Concat(env, noFetch), args...))
+}
+
+// explained is ErrNotHere instead of err if err is about an object that git would download.
+func (r Repo) explained(err error) error {
+	if err == nil || Interrupted(err) {
+		return err
+	}
+	if away := r.away(anyHash.FindAllString(err.Error(), -1)); away != nil {
+		return away
+	}
+	return err
+}
+
+// away returns ErrNotHere if git lacks one of hashes and knows where to download it.
+func (r Repo) away(hashes []string) error {
+	if len(hashes) == 0 {
+		return nil
+	}
+	if _, err := run(r.Root, noFetch, "config", "--includes", "--get-regexp", `^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone)$`); err != nil {
+		return nil
+	}
+	for _, hash := range hashes {
+		if _, err := run(r.Root, noFetch, "cat-file", "-e", hash); err != nil && !Interrupted(err) {
+			return fmt.Errorf("git has no object %s and %w, which can run any program that .git/config names, so Draoi does not let it before you say yes. Look at \"git config --get-regexp ^remote\": if this is a partial clone of yours and all is as you set it up, run \"git cat-file -t %s\" to download it, then try again. If not, something else changed .git/config or a ref", hash, ErrNotHere, hash)
+		}
+	}
+	return nil
+}
 
 // Find returns the working tree holding dir, with symlinks resolved.
 func Find(dir string) (Repo, error) {
-	out, err := run(dir, nil, "rev-parse", "--show-toplevel")
+	out, err := run(dir, noFetch, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return Repo{}, fmt.Errorf("%s is not in a git working tree: %w", dir, err)
 	}
@@ -272,6 +343,14 @@ func (r Repo) verify(rev string) (string, error) {
 	out, err := r.git("rev-parse", "--verify", "--quiet", "--end-of-options", rev)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		if r.offline { // a ref can be there, and only what it names not
+			ref, _, _ := strings.Cut(rev, "^{")
+			if hash, err := run(r.Root, noFetch, "rev-parse", "--verify", "--quiet", "--end-of-options", ref); err == nil {
+				if err := r.away([]string{hash}); err != nil {
+					return "", err
+				}
+			}
+		}
 		return "", fmt.Errorf("%w: %s", ErrNoRef, rev)
 	}
 	if err == nil && !fullHash.MatchString(out) {
@@ -352,7 +431,7 @@ func (r Repo) CommitAll(dir, base, message string) (string, error) {
 		return "", fmt.Errorf("%s is not a Draoi worktree", dir)
 	}
 	git := func(env []string, args ...string) (string, error) {
-		return run(dir, env, append(slices.Clip(at), args...)...)
+		return r.run(dir, env, append(slices.Clip(at), args...)...)
 	}
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
 		return "", fmt.Errorf("worktree %s is no longer a folder", dir) // a link would commit files from elsewhere
@@ -406,7 +485,7 @@ func (r Repo) CommitAll(dir, base, message string) (string, error) {
 			}
 		case err == nil && info.IsDir():
 			// --git-dir stops the lookup falling through to the outer repo.
-			if _, err := run(full, nil, "--git-dir=.git", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err == nil {
+			if _, err := r.run(full, nil, "--git-dir=.git", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err == nil {
 				if _, err := git(fresh, "update-index", "--", path); err != nil {
 					return "", err
 				}
@@ -574,7 +653,7 @@ func (r Repo) Descends(commit, ancestor string) (bool, error) {
 // MergeBase returns the commit where a and b parted, or "" if they share none.
 func (r Repo) MergeBase(a, b string) (string, error) {
 	// An agent can write both: a graft or a commit-graph that gives a other parents.
-	out, err := run(r.Root, []string{"GIT_GRAFT_FILE=/dev/null"}, "-c", "core.commitGraph=false", "merge-base", a, b)
+	out, err := r.run(r.Root, []string{"GIT_GRAFT_FILE=/dev/null"}, "-c", "core.commitGraph=false", "merge-base", a, b)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
 		return "", nil
@@ -612,7 +691,7 @@ func (r Repo) Diff(from, to string, out io.Writer) error {
 		return err
 	}
 	// --text: an attribute can call a file binary, which would hide what is in it.
-	return runTo(out, r.Root, nil, "diff-tree", "-r", "-p", "--text", "--no-color", "--no-renames",
+	return r.runTo(out, r.Root, nil, "diff-tree", "-r", "-p", "--text", "--no-color", "--no-renames",
 		"--no-ext-diff", "--no-textconv", "--ignore-submodules=none", a, b)
 }
 
@@ -651,11 +730,12 @@ func (r Repo) File(commit, path string) (data []byte, exec bool, err error) {
 	if len(fields) != 4 || !strings.HasPrefix(fields[0], "100") {
 		return nil, false, fmt.Errorf("%s in %s is %w", path, commit, ErrNotFile)
 	}
-	if size, err := strconv.Atoi(fields[3]); err != nil || size > safefile.MaxFile {
+	// No number if the object is missing: cat-file says so.
+	if size, err := strconv.Atoi(fields[3]); err == nil && size > safefile.MaxFile {
 		return nil, false, fmt.Errorf("%s in %s is too large", path, commit)
 	}
 	var b bytes.Buffer
-	err = runTo(&b, r.Root, nil, "cat-file", "blob", fields[2])
+	err = r.runTo(&b, r.Root, nil, "cat-file", "blob", fields[2])
 	return b.Bytes(), fields[0] == "100755", err
 }
 
@@ -668,14 +748,14 @@ func (r Repo) Replay(commit, from, onto, message string) (string, error) {
 	}
 	defer os.RemoveAll(tmp)
 	env := append(slices.Clip(identity), "GIT_INDEX_FILE="+filepath.Join(tmp, "index"))
-	if _, err := run(r.Root, env, "read-tree", "-i", "-m", "--aggressive", from, onto, commit); err != nil {
+	if _, err := r.run(r.Root, env, "read-tree", "-i", "-m", "--aggressive", from, onto, commit); err != nil {
 		return "", err
 	}
-	tree, err := run(r.Root, env, "write-tree") // fails on a path that did not merge
+	tree, err := r.run(r.Root, env, "write-tree") // fails on a path that did not merge
 	if err != nil {
 		return "", err
 	}
-	return run(r.Root, env, "commit-tree", tree, "-p", onto, "-m", message)
+	return r.run(r.Root, env, "commit-tree", tree, "-p", onto, "-m", message)
 }
 
 // FileMode reports core.fileMode: whether git records the executable bit.
@@ -741,7 +821,7 @@ func (r Repo) PutBack(ref, commit string) error {
 	if err := RemoveAll(path); err != nil {
 		return err
 	}
-	if err := os.Remove(path + ".lock"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := RemoveAll(path + ".lock"); err != nil {
 		return err
 	}
 	below, err := r.Refs(ref + "/")
@@ -753,7 +833,8 @@ func (r Repo) PutBack(ref, commit string) error {
 			return err
 		}
 	}
-	_, err = r.git("update-ref", "--no-deref", ref, commit)
+	// Without a log, which something can be in the way of too.
+	_, err = r.git("-c", "core.logAllRefUpdates=false", "update-ref", "--no-deref", ref, commit)
 	return err
 }
 
@@ -766,7 +847,24 @@ func (r Repo) CanPutBack(ref string) error {
 	if err := r.above(ref); err != nil {
 		return err
 	}
-	return realFolders(filepath.Dir(filepath.Join(common, filepath.FromSlash(ref))))
+	parent := filepath.FromSlash(path.Dir(ref))
+	if err := realFolders(filepath.Join(common, parent), filepath.Join(common, "logs", parent)); err != nil {
+		return err
+	}
+	below, err := r.Refs(ref + "/")
+	if err != nil || len(below) == 0 {
+		return err
+	}
+	// To delete a packed ref, git makes these two files, and fails if they are there.
+	for _, name := range []string{"packed-refs.lock", "packed-refs.new"} {
+		file := filepath.Join(common, name)
+		if _, err := os.Lstat(file); err == nil {
+			return fmt.Errorf("%s is in the way, which a git that was stopped can leave behind: if no other git is at work in this repo, remove it", file)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 // CheckedOut returns the folder of a worktree that has ref checked out, or "".
@@ -790,7 +888,7 @@ func (r Repo) Dirty(dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return dirty(dir, env, at, "none")
+	return r.dirty(dir, env, at, "none")
 }
 
 // DirtyUnfiltered is Dirty for the main worktree without running any filter, which can be an
@@ -812,11 +910,11 @@ func (r Repo) DirtyUnfiltered() ([]string, error) {
 			n++
 		}
 	}
-	return dirty(r.Root, append(env, fmt.Sprintf("GIT_CONFIG_COUNT=%d", n)), nil, "dirty")
+	return r.dirty(r.Root, append(env, fmt.Sprintf("GIT_CONFIG_COUNT=%d", n)), nil, "dirty")
 }
 
-func dirty(dir string, env, at []string, ignoreSubmodules string) ([]string, error) {
-	out, err := run(dir, env, append(at, "status", "--porcelain", "-z", "--no-renames",
+func (r Repo) dirty(dir string, env, at []string, ignoreSubmodules string) ([]string, error) {
+	out, err := r.run(dir, env, append(at, "status", "--porcelain", "-z", "--no-renames",
 		"--untracked-files=all", "--ignore-submodules="+ignoreSubmodules)...)
 	if err != nil {
 		return nil, err
@@ -835,7 +933,7 @@ func (r Repo) WorktreeHead(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return run(dir, env, append(at, "rev-parse", "--verify", "HEAD^{commit}")...)
+	return r.run(dir, env, append(at, "rev-parse", "--verify", "HEAD^{commit}")...)
 }
 
 // CheckoutConflicts lists the paths of commit that dir, a fresh checkout of it,
@@ -854,7 +952,7 @@ func (r Repo) CheckoutConflicts(dir, commit string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	index, err := run(dir, env, append(at, "ls-files", "-t", "-z")...)
+	index, err := r.run(dir, env, append(at, "ls-files", "-t", "-z")...)
 	if err != nil {
 		return nil, err
 	}
