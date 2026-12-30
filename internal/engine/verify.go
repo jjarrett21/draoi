@@ -43,7 +43,7 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 		}
 		defer unlock()
 	}
-	restore, err := remember(s, g, held)
+	restore, err := remember(repo, s, g, held)
 	if err != nil {
 		return false, err
 	}
@@ -122,21 +122,23 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 	return passed, nil
 }
 
-// remember returns a function that puts the saved state, reviews and record back as they
-// are now, under the goal's locks, which held says are taken already: there is an approval.
-// Without one there is nothing for the record to protect, so one that cannot be read is an
-// error only when it has to be put back.
-func remember(s *store.Store, g contract.Goal, held bool) (func() error, error) {
+// remember returns a function that puts all that is saved about the goal but its approval, and
+// the refs of its attempts and approved files, back as they are now. It does so under the
+// goal's locks, which held says are taken already: there is an approval. Without one there is
+// nothing for the record and the refs to protect, so what cannot be read of them is an error
+// only when it has to be put back.
+func remember(repo gitx.Repo, s *store.Store, g contract.Goal, held bool) (func() error, error) {
 	rec, recErr := s.LoadRecord()
 	if recErr != nil && held {
 		return nil, recErr
 	}
+	refs, refsErr := repo.Refs("refs/draoi/" + g.ID + "/")
+	if refsErr != nil && held {
+		return nil, refsErr
+	}
 	var tasks []string
 	for _, task := range g.Tasks {
 		tasks = append(tasks, task.ID)
-	}
-	if g.Large() {
-		tasks = append(tasks, store.Final)
 	}
 	back := s.KeepTasks(tasks...)
 	return func() error {
@@ -148,9 +150,14 @@ func remember(s *store.Store, g contract.Goal, held bool) (func() error, error) 
 			}
 		}
 		if err == nil {
-			err = errors.Join(recErr, back())
+			err = errors.Join(recErr, refsErr, back())
 			if recErr == nil {
 				err = errors.Join(err, s.SaveRecord(rec))
+			}
+			for ref, commit := range refs { // one that is new is harmless: no attempt takes its number
+				if now, e := repo.CommitAt(ref); e != nil || now != commit {
+					err = errors.Join(err, repo.PutBack(ref, commit))
+				}
 			}
 		}
 		if err != nil {

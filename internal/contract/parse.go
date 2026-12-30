@@ -87,6 +87,9 @@ func LoadGoal(root, goalID string, cfg Config) (Goal, error) {
 	if !validName(goalID) {
 		return Goal{}, fmt.Errorf("goal name %q: use only a-z, 0-9 and -", goalID)
 	}
+	if err := WasCutShort(root, goalID); err != nil {
+		return Goal{}, err
+	}
 	var errs []error
 	g, err := loadGoal(root, goalID, cfg.Check)
 	errs = append(errs, err)
@@ -114,7 +117,7 @@ func LoadGoal(root, goalID string, cfg Config) (Goal, error) {
 	errs = append(errs, inFile(dir, validateNames(g)), validateOrder(g))
 	// Not for a file that may say which task comes first where that was not understood, nor
 	// for more tasks than allowed: it takes the cube of their number.
-	if !broken && len(g.Tasks) <= maxTasks {
+	if !broken && len(g.Tasks) <= MaxTasks {
 		errs = append(errs, validateOverlap(g))
 	}
 	errs = append(errs, validateCovers(g), validateRisky(cfg, g), validateProof(root, g), validateOnDisk(root, cfg, g))
@@ -123,6 +126,28 @@ func LoadGoal(root, goalID string, cfg Config) (Goal, error) {
 		return Goal{}, err
 	}
 	return g, nil
+}
+
+// CutShort is a file among the tasks of a goal while a plan puts more of them there. A line of
+// it is a path that the plan adds.
+const CutShort = "PLAN-WAS-CUT-SHORT"
+
+// WasCutShort returns an error that says what to do if the goal has the file CutShort.
+func WasCutShort(root, goalID string) error {
+	marker := path.Join(".draoi/goals", goalID, "tasks", CutShort)
+	if _, err := os.Lstat(filepath.Join(root, marker)); err != nil {
+		return nil // whatever else is wrong shows when the tasks are read
+	}
+	what := "the new task folders and the new tests"
+	b, err := readRegular(root, marker)
+	// An agent can write the file too.
+	if lines := strings.Split(strings.TrimSpace(string(b)), "\n"); err == nil && len(b) < 64<<10 && lines[0] != "" && len(validatePaths("", lines)) == 0 {
+		for i, line := range lines {
+			lines[i] = strconv.Quote(line)
+		}
+		what = strings.Join(lines, ", ")
+	}
+	return fmt.Errorf("a plan for goal %s was cut short while it put its files here. Look at what it added and delete it: %s. If GOAL.md has new requirements that only those tasks cover, take them out too. Then delete %q and plan again", goalID, what, marker)
 }
 
 // ListedProof is the proof that the files of a goal and of tasks list, whether or not it is

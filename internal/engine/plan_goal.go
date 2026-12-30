@@ -51,6 +51,9 @@ func extend(ctx context.Context, r gitx.Repo, id string) (_ context.Context, x *
 	} else if err != nil {
 		return ctx, nil, nil, needsApproval{err}
 	}
+	if err := contract.WasCutShort(r.Root, id); err != nil {
+		return ctx, nil, nil, needsApproval{err}
+	}
 	x = &extended{id: id}
 	if x.s, err = open(r, id); err != nil {
 		return ctx, nil, nil, err
@@ -120,7 +123,7 @@ func lastApproved(r gitx.Repo, at, id string) (g contract.Goal, files []file, ha
 
 // load finds how far the goal is. The checkout has to have the files of the last approval, and
 // no other task. own is the repo's part of the contract, as it is now.
-func (x *extended) load(r gitx.Repo, own []file, l limits, personal contract.Personal) (err error) {
+func (x *extended) load(r gitx.Repo, own []file, l limits, personal contract.Personal, large bool) (err error) {
 	modes, err := r.FileMode()
 	if err != nil {
 		return err
@@ -137,6 +140,9 @@ func (x *extended) load(r gitx.Repo, own []file, l limits, personal contract.Per
 	}
 	if err != nil {
 		return needsApproval{fmt.Errorf("the last approved files of goal %s cannot be read: %w: %s", x.id, err, again)}
+	}
+	if err := x.full(large); err != nil {
+		return err
 	}
 	if x.files, err = x.same(r.Root, modes); err != nil {
 		return err
@@ -175,6 +181,21 @@ func (x *extended) load(r gitx.Repo, own []file, l limits, personal contract.Per
 	x.about = x.describe(parts, status.String(), report)
 	x.head, err = build(r, all, removed, x.tip, "draoi: plan more of goal "+x.id)
 	return err
+}
+
+// full fails if the goal can never have the tasks that a plan adds.
+func (x *extended) full(large bool) error {
+	more := 1
+	if large {
+		more = minTasks
+	}
+	if n := len(x.goal.Tasks); n+more > contract.MaxTasks {
+		return needsApproval{fmt.Errorf("goal %s has %d tasks, and with %d more it would have over %d, which is the most that a goal can have: plan a new goal instead", x.id, n, more, contract.MaxTasks)}
+	}
+	if x.goal.Tasks[0].ID == "final" { // only a goal with one task can have it
+		return needsApproval{fmt.Errorf("goal %s cannot get another task, as its task is named \"final\", which none of several can be: plan a new goal instead", x.id)}
+	}
+	return nil
 }
 
 // same returns the goal's files as root has them. It fails if one is not what it is in
@@ -311,7 +332,7 @@ Where the text above says something else, this section wins.
 - `+"`owns`"+` can never have a test that any task or GOAL.md lists.
 - The check of a new task has to fail now, on top of the work that is done, and for the stated reason. Only if it depends on a task that is not done may it fail for another reason until then.
 - Say what you assumed in the new TASK.md, below its text, under the heading `+"`## Assumptions`"+`.
-`, x.id, minTasks, maxTasks, requirements)
+`, x.id, minTasks, min(maxTasks, contract.MaxTasks-len(x.goal.Tasks)), requirements)
 }
 
 // added is what the draft adds to g: g with only the new tasks. For a new goal it is all of g.
@@ -426,60 +447,64 @@ func (x *extended) fresh(files []file) []file {
 	return slices.DeleteFunc(slices.Clone(files), func(f file) bool { return slices.ContainsFunc(x.files, f.equal) })
 }
 
-// cutShort is a folder that is among the tasks while several are put there. LoadGoal takes no
-// such name, so that a kill in between leaves no goal that looks complete.
-const cutShort = "PLAN-WAS-CUT-SHORT"
+// adding is what contract.CutShort says: all that was not there before, of which staged is a
+// folder and written the files.
+func (p *planner) adding(staged string, written []string) string {
+	tasks := ".draoi/goals/" + p.goal.ID + "/tasks/"
+	list := []string{tasks + filepath.Base(staged)}
+	for _, t := range p.added(p.goal).Tasks {
+		list = append(list, tasks+t.ID)
+	}
+	for _, path := range written {
+		if !strings.HasPrefix(path, tasks) && path != goalFile(p.goal.ID) {
+			list = append(list, path)
+		}
+	}
+	return strings.Join(list, "\n") + "\n"
+}
 
 // reveal has the goal consist of the new tasks too, whose folders are in staged, a folder that
-// LoadGoal skips. GOAL.md is there as well if it changes. It comes last: until then a task that
-// covers an added requirement keeps the goal from loading. undo gets what takes each step back.
+// LoadGoal skips. GOAL.md is there as well if it changes, and is replaced last. The goal does
+// not load until contract.CutShort is gone. undo gets what takes each step back.
 func (p *planner) reveal(staged string, undo func(func() error)) error {
 	x, tasks := p.req.adds, filepath.Dir(staged)
-	move := func(from, to string) error {
+	for _, t := range p.added(p.goal).Tasks {
+		from, to := filepath.Join(staged, t.ID), filepath.Join(tasks, t.ID)
 		if err := os.Rename(from, to); err != nil {
 			return err
 		}
 		undo(func() error { return os.Rename(to, from) })
 		p.limits.step()
-		return nil
 	}
-	list, marker := p.added(p.goal).Tasks, filepath.Join(tasks, cutShort)
-	if len(list) > 1 {
-		if err := os.Mkdir(marker, 0o755); err != nil {
-			return err
-		}
-		undo(func() error { return os.RemoveAll(marker) })
-	}
-	for _, t := range list {
-		if err := move(filepath.Join(staged, t.ID), filepath.Join(tasks, t.ID)); err != nil {
-			return err
-		}
-	}
-	if len(list) > 1 {
-		if err := os.Remove(marker); err != nil {
-			return err
-		}
-		p.limits.step()
-	}
-	approved, _ := x.file(goalFile(x.id))
 	next := filepath.Join(staged, "GOAL.md")
-	if _, err := os.Lstat(next); errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	now, err := readFile(p.repo.Root, approved.path)
-	if err != nil || !now.equal(approved) {
-		return errors.Join(fmt.Errorf("%w: %s was changed just now", ErrNotPlanned, approved.path), err)
-	}
-	full := filepath.Join(p.repo.Root, approved.path)
-	info, err := os.Lstat(full)
-	if err == nil {
-		err = os.Chmod(next, info.Mode().Perm()) // it keeps who may read and write it
-	}
-	if err == nil {
-		err = os.Rename(next, full)
-	}
-	if err == nil {
+	if _, err := os.Lstat(next); err == nil {
+		approved, _ := x.file(goalFile(x.id))
+		now, err := readFile(p.repo.Root, approved.path)
+		if err != nil || !now.equal(approved) {
+			return errors.Join(fmt.Errorf("%w: %s was changed just now", ErrNotPlanned, approved.path), err)
+		}
+		full := filepath.Join(p.repo.Root, approved.path)
+		info, err := os.Lstat(full)
+		if err != nil {
+			return err
+		}
+		mode := info.Mode().Perm() // it keeps who may read and write it
+		if err := os.Chmod(next, mode); err != nil {
+			return err
+		}
+		if err := os.Rename(next, full); err != nil {
+			return err
+		}
+		undo(func() error {
+			return errors.Join(os.Rename(full, next), safefile.WriteNew(full, approved.data, mode), os.Chmod(full, mode))
+		})
 		p.limits.step()
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
-	return err
+	if err := os.Remove(filepath.Join(tasks, contract.CutShort)); err != nil {
+		return err
+	}
+	p.limits.step()
+	return nil
 }

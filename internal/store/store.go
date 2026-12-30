@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -310,16 +311,37 @@ func checkStatus(path string, st Status) error {
 	return fmt.Errorf("%s: unknown status %q", path, st)
 }
 
-// KeepTasks returns a function that puts the saved state and reviews of tasks back, byte
-// for byte as they are now, and with several tasks also what has joined.
+// evidenceFiles lists where evidence of the task's attempts is or could be.
+func (s *Store) evidenceFiles(task string) (paths []string, err error) {
+	dir := filepath.Join(s.taskDir(task), "attempts")
+	entries, err := safefile.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
+	for _, e := range entries {
+		paths = append(paths, filepath.Join(dir, e.Name(), "evidence.json"))
+	}
+	return paths, err
+}
+
+// KeepTasks returns a function that puts back, byte for byte as it is now, what is saved about
+// tasks and the goal as a whole, and removes what was not there. That is also what only a goal
+// with several tasks has, as a goal with one can get more.
 func (s *Store) KeepTasks(tasks ...string) func() error {
 	var back []func() error
-	var paths []string
-	for _, task := range tasks {
-		paths = append(paths, s.stateFile(task), s.reviewsFile(task))
-	}
-	if len(tasks) > 1 {
-		paths = append(paths, s.joinedFile())
+	paths := []string{s.joinedFile(), s.goalEvidenceFile()}
+	for _, task := range append([]string{Final}, tasks...) {
+		evidence, err := s.evidenceFiles(task)
+		paths = append(append(paths, s.stateFile(task), s.reviewsFile(task), filepath.Join(s.taskDir(task), "misses.json")), evidence...)
+		back = append(back, func() error {
+			now, nowErr := s.evidenceFiles(task)
+			for _, path := range now {
+				if !slices.Contains(evidence, path) {
+					nowErr = errors.Join(nowErr, os.RemoveAll(path))
+				}
+			}
+			return errors.Join(err, nowErr)
+		})
 	}
 	for _, path := range paths {
 		was, err := safefile.ReadFile(path, syscall.O_NOFOLLOW)

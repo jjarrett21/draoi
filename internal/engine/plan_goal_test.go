@@ -3,7 +3,10 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -306,8 +309,12 @@ func TestPlanGoal_UncommittedButApproved(t *testing.T) {
 			root := copyOf(t, base)
 			c.change(root)
 			if c.names == nil {
-				if _, _, _, err := planFor(t, root, "", intoG, asks(), extends(t, one)); err != nil {
+				_, _, out, err := planFor(t, root, "", intoG, asks(), extends(t, one))
+				if err != nil {
 					t.Error(err)
+				}
+				if warned := strings.Contains(out, "warning: the approval of goal g has ended, so nothing vouches for its last approved files"); warned != (name == "approval ended") {
+					t.Errorf("warned: %v", warned)
 				}
 				return
 			}
@@ -428,16 +435,23 @@ func TestPlanGoal_HalfWritten(t *testing.T) {
 		t.Run("killed, "+name, func(t *testing.T) {
 			t.Parallel()
 			root := copyOf(t, base)
+			before := snapshot(t, root)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			var was []string // after each step: the number of tasks, or "-" if the goal does not load
 			l := standard()
+			dead := filepath.Join(t.TempDir(), "r") // as a kill right before the last step leaves it
 			l.step = func() {
 				cancel() // Ctrl-C from the first file on: it is all or nothing
 				g, _, err := contract.Load(root, "g")
 				switch {
 				case err != nil:
 					was = append(was, "-")
+					wantAll(t, err.Error(), "a plan for goal g was cut short", `"c_test.sh"`, `".draoi/goals/g/tasks/c"`, `/`+contract.CutShort+`"`)
+					os.RemoveAll(dead)
+					if out, err := exec.Command("cp", "-Rp", root, dead).CombinedOutput(); err != nil {
+						t.Errorf("%v\n%s", err, out)
+					}
 				case len(g.Tasks) == 2 && len(g.Requirements) == 1:
 					was = append(was, "old")
 				case len(g.Tasks) == 2+len(c.tasks) && len(g.Requirements) == 1+len(c.change):
@@ -449,14 +463,54 @@ func TestPlanGoal_HalfWritten(t *testing.T) {
 			if err := planWithin(ctx, l, root, req, contract.Personal{}, use(&planAgent{steps: draft}), &console{Reader: strings.NewReader("y\n")}, &strings.Builder{}); err != nil {
 				t.Fatal(err)
 			}
-			if steps := slices.Compact(slices.Clone(was)); steps[0] != "old" || steps[len(steps)-1] != "new" || slices.Contains(was, "part") || slices.Index(was, "new") != len(was)-1 {
+			if steps := slices.Compact(slices.Clone(was)); !slices.Equal(steps, []string{"-", "new"}) {
 				t.Errorf("the goal is: %v", was)
 			}
 			if left, err := filepath.Glob(filepath.Join(root, ".draoi/goals/g/tasks/.draoi-tmp-*")); err != nil || len(left) > 0 {
 				t.Errorf("left: %v, %v", left, err)
 			}
+
+			// The marker says what to delete, and then the goal is the old one again.
+			const says = "a plan for goal g was cut short"
+			_, _, _, err := planFor(t, dead, "", intoG)
+			wantError(t, err, says)
+			_, err = approve(dead, "y\n")
+			wantError(t, err, says)
+			wantError(t, statusWithin(standard(), dead, "g", contract.Personal{}, io.Discard), says)
+			for _, path := range strings.Split(strings.TrimSpace(read(t, filepath.Join(dead, ".draoi/goals/g/tasks", contract.CutShort))), "\n") {
+				if err := os.RemoveAll(filepath.Join(dead, path)); err != nil {
+					t.Error(err)
+				}
+			}
+			if err := os.Remove(filepath.Join(dead, ".draoi/goals/g/tasks", contract.CutShort)); err != nil {
+				t.Fatal(err)
+			}
+			if c.change != nil {
+				edit(t, goalPath, "  - R2: the second\n", "")(dead)
+			}
+			if now := snapshot(t, dead); now != before {
+				t.Errorf("after the cleaning:\n%s\nit was:\n%s", now, before)
+			}
 		})
 	}
+
+	// GOAL.md is back too if the very last step fails.
+	t.Run("the marker is gone", func(t *testing.T) {
+		t.Parallel()
+		root := copyOf(t, base)
+		before := snapshot(t, root)
+		l := standard()
+		l.step = func() {
+			if strings.Contains(read(t, filepath.Join(root, goalPath)), "R2") {
+				os.Remove(filepath.Join(root, ".draoi/goals/g/tasks", contract.CutShort))
+			}
+		}
+		p := &planAgent{steps: []step{asks(), extends(t, map[string]string{"c": "covers:\n  - R2\n"}, addsR2(t))}}
+		err := planWithin(context.Background(), l, root, intoG, contract.Personal{}, use(p), &console{Reader: strings.NewReader("y\n")}, &strings.Builder{})
+		wantError(t, err, contract.CutShort)
+		unchanged(t, root, before)
+		kept(t, err)
+	})
 
 	// The last thing to be written is changed right before.
 	t.Run("GOAL.md is changed", func(t *testing.T) {
@@ -477,50 +531,155 @@ func TestPlanGoal_HalfWritten(t *testing.T) {
 	})
 }
 
+// savedState is all that Draoi saved about goal g, but for the approval.
+func savedState(t *testing.T, root string) string {
+	t.Helper()
+	var b strings.Builder
+	for _, pattern := range []string{"joined.json", "evidence.json", "tasks/*/state.json", "tasks/*/review.json", "tasks/*/misses.json", "tasks/*/attempts/*/evidence.json"} {
+		paths, err := filepath.Glob(filepath.Join(root, ".draoi/goals/g", pattern))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range paths {
+			b.WriteString(strings.TrimPrefix(path, root) + "\n" + read(t, path))
+		}
+	}
+	return b.String() + "tip " + recordedTip(t, root) + "\n" + git(t, root, "for-each-ref", "--format=%(refname) %(objectname)", "refs/draoi/g")
+}
+
+// wreck writes to what is saved about goal g, as if task had joined, and others too.
+func wreck(t *testing.T, root, task string) {
+	t.Helper()
+	s, at := opened(root), tip(t, root)
+	paths, err := filepath.Glob(filepath.Join(root, ".draoi/goals/g/tasks", task, "attempts/*/evidence.json"))
+	for _, path := range paths {
+		err = errors.Join(err, os.Remove(path))
+	}
+	forged := store.Evidence{Command: "true", Commit: at, ContractHash: "h", Kind: "task"}
+	if err := errors.Join(err,
+		s.SaveTask(task, store.TaskState{Status: store.Pending}),
+		s.SaveTask(store.Final, store.TaskState{Status: store.Blocked, Attempt: 1}),
+		s.SaveRecord(store.Record{Tip: strings.Repeat("0", 40)}),
+		s.SaveJoined(store.Joined{List: []store.Join{{Task: task, Attempt: 1, Commit: at}, {Task: "zzz", Attempt: 1, Commit: at}}}),
+		s.SaveEvidence(task, 1, forged), s.SaveEvidence(task, 7, forged), s.SaveEvidence(store.Final, 1, forged),
+	); err != nil {
+		t.Error(err)
+	}
+	write(t, filepath.Join(root, ".draoi/goals/g/evidence.json"), "{}")
+	write(t, filepath.Join(root, missesPath("g", task)), `{"misses":["None."]}`)
+	for _, ref := range strings.Fields(git(t, root, "for-each-ref", "--format=%(refname)", "refs/draoi/g")) {
+		git(t, root, "update-ref", "-d", ref)
+	}
+}
+
 // The planner runs as the person, and can write to the goal that it adds to.
 func TestPlanGoal_ChangedMeanwhile(t *testing.T) {
 	t.Parallel()
 	base := begun(t)
+	git(t, base, "update-ref", "refs/draoi/g/a/1", "draoi/g")
+	alone, _, _ := accepted(t)
+	open := approved(t, goal{}, "true")
 	for name, c := range map[string]struct {
+		root   string
+		task   string // the one whose state is changed as well
 		change func(root string)
-		want   string
+		want   string // "" if the plan goes on
 		is     error
+		stay   string // the tasks that are still accepted then
 	}{
-		"the approval": {func(root string) {
+		"the approval": {base, "a", func(root string) {
 			s := opened(root)
 			a, err := s.LoadApproval()
 			if a.Hash = strings.Repeat("0", 64); err != nil || s.SaveApproval(a) != nil {
 				t.Error(err)
 			}
-		}, "so the approval was removed", ErrVoided},
-		"the branch": {func(root string) { git(t, root, "branch", "-f", "draoi/g", "HEAD") }, "branch draoi/g moved from ", ErrNotPlanned},
-		"a TASK.md":  {func(root string) { edit(t, taskFile("g", "b"), "Make b.", "Make more.")(root) }, taskFile("g", "b"), ErrNotPlanned},
-		"a new test": {func(root string) { write(t, filepath.Join(root, "c_test.sh"), "mine") }, "not committed: c_test.sh", ErrNotPlanned},
+		}, "so the approval was removed", ErrVoided, ""},
+		"the branch":          {base, "a", func(root string) { git(t, root, "branch", "-f", "draoi/g", "HEAD") }, "branch draoi/g moved from ", ErrNotPlanned, ""},
+		"a TASK.md":           {base, "a", func(root string) { edit(t, taskFile("g", "b"), "Make b.", "Make more.")(root) }, taskFile("g", "b"), ErrNotPlanned, ""},
+		"a new test":          {base, "a", func(root string) { write(t, filepath.Join(root, "c_test.sh"), "mine") }, "not committed: c_test.sh", ErrNotPlanned, ""},
+		"a stop":              {base, "a", nil, "", context.Canceled, ""},
+		"what is saved":       {base, "a", nil, "", nil, "a"},
+		"of an accepted task": {alone, "t", nil, "", nil, "t"},
+		"of an open task":     {open, "t", nil, "", nil, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			root := copyOf(t, base)
-			state, record := taskState(t, root, "a"), recordedTip(t, root)
-			p := &planAgent{steps: []step{asks(), extends(t, one)}}
+			root := copyOf(t, c.root)
+			was := savedState(t, root)
+			ctx, stop := context.WithCancel(context.Background())
+			defer stop()
+			new := map[string]string{"c": "depends_on:\n  - " + c.task + "\n"}
+			p := &planAgent{steps: []step{asks(), extends(t, new)}}
 			out := &on{text: "Baseline of task c", fn: func() {
-				c.change(root)
-				if err := opened(root).SaveTask("a", store.TaskState{Status: store.Pending}); err != nil {
-					t.Error(err)
+				wreck(t, root, c.task)
+				if c.change != nil {
+					c.change(root)
 				}
-				if err := opened(root).SaveRecord(store.Record{Tip: strings.Repeat("0", 40)}); err != nil {
-					t.Error(err)
+				if c.is == context.Canceled {
+					stop()
 				}
 			}}
-			err := planWithin(context.Background(), standard(), root, intoG, contract.Personal{}, use(p), &console{Reader: strings.NewReader("y\n")}, out)
+			err := planWithin(ctx, standard(), root, intoG, contract.Personal{}, use(p), &console{Reader: strings.NewReader("y\n")}, out)
+			if now := savedState(t, root); now != was {
+				t.Errorf("what is saved about the goal is not put back:\n%s\nit was:\n%s", now, was)
+			}
+			if c.is == nil {
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, stay, _ := strings.Cut(mustApprove(t, root), "these tasks stay accepted: ")
+				if stay, _, _ = strings.Cut(stay, "\n"); stay != c.stay {
+					t.Errorf("stay accepted: %q", stay)
+				}
+				return
+			}
 			if wantError(t, err, c.want); !errors.Is(err, c.is) || errors.Is(err, gate.ErrEnvironment) {
 				t.Error(err)
 			}
 			if _, err := os.Lstat(filepath.Join(root, taskFile("g", "c"))); err == nil {
 				t.Error("the draft is written")
 			}
-			if taskState(t, root, "a") != state || recordedTip(t, root) != record {
-				t.Error("what is saved about the goal is not put back")
-			}
 		})
+	}
+}
+
+// What cannot get another task is refused before any agent starts.
+func TestPlanGoal_Full(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		tasks int
+		large bool
+		full  bool
+	}{{18, true, false}, {19, false, false}, {19, true, true}, {20, false, true}} {
+		x := extended{id: "g"}
+		for i := range c.tasks {
+			x.goal.Tasks = append(x.goal.Tasks, contract.Task{ID: fmt.Sprint("t", i)})
+		}
+		if err := x.full(c.large); (err != nil) != c.full {
+			t.Errorf("%+v: %v", c, err)
+		}
+	}
+	root, _ := newRepo(t)
+	dropTask(t, root, "t")
+	addTask(t, root, "final", "")
+	mustApprove(t, root)
+	p, _, _, err := planFor(t, root, "", intoG)
+	wantError(t, err, `task is named "final"`)
+	if !errors.Is(err, ErrNeedsApproval) || len(p.prompts) > 0 {
+		t.Errorf("%v after %d starts", err, len(p.prompts))
+	}
+}
+
+// Only what is in memory counts of a file that was approved, whatever the draft made of it.
+func TestExtended_Drafted(t *testing.T) {
+	t.Parallel()
+	x := extended{id: "g", files: []file{{goalPath, []byte("goal"), false}, {"a_test.sh", []byte("a"), true}}, text: []byte("goal, and more")}
+	got := x.drafted([]file{{goalPath, []byte("other"), true}, {"a_test.sh", []byte("true"), false}, {"c_test.sh", []byte("c"), false}})
+	want := []file{{goalPath, []byte("goal, and more"), false}, {"a_test.sh", []byte("a"), true}, {"c_test.sh", []byte("c"), false}}
+	if !slices.EqualFunc(got, want, file.equal) {
+		t.Errorf("%+v", got)
+	}
+	if string(x.files[0].data) != "goal" {
+		t.Error("the approved GOAL.md is changed")
 	}
 }

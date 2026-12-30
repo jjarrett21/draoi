@@ -690,9 +690,9 @@ func TestStatus_Large(t *testing.T) {
 
 func TestVerify_Large(t *testing.T) {
 	t.Parallel()
-	ran := filepath.Join(t.TempDir(), "ran")
+	ran, evil := filepath.Join(t.TempDir(), "ran"), filepath.Join(t.TempDir(), "evil.sh")
 	root, dir := large(t, map[string]string{"a": "depends_on:\n  - b\n", "b": ""}, "", func(root string) {
-		goalSays(t, root, "check: echo goal >> "+ran+"; ! ls */bad\n")
+		goalSays(t, root, "check: echo goal >> "+ran+"; if test -e "+evil+"; then sh "+evil+"; fi; ! ls */bad\n")
 	})
 	c := ab(nil)
 	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
@@ -703,7 +703,7 @@ func TestVerify_Large(t *testing.T) {
 	for _, task := range []string{"a", "b", store.Final} {
 		before[task] = taskState(t, root, task)
 	}
-	joined := read(t, filepath.Join(root, ".draoi/goals/g/joined.json"))
+	was := savedState(t, root)
 	os.Remove(ran)
 	verify := func(want bool) string {
 		t.Helper()
@@ -725,22 +725,16 @@ func TestVerify_Large(t *testing.T) {
 	git(t, root, "rm", "-q", "a/done")
 	git(t, root, "add", "b/bad")
 	git(t, root, "commit", "-qm", "bad")
-	evil := filepath.Join(t.TempDir(), "evil.sh")
-	write(t, evil, "for f in "+goals+"/tasks/*/state.json "+goals+"/tasks/.final/state.json "+goals+"/joined.json; do echo '{}' > $f; done\n")
+	write(t, evil, "for f in "+goals+"/tasks/*/state.json "+goals+"/tasks/.final/state.json "+goals+"/joined.json; do echo '{}' > $f; done\nrm -f "+goals+"/tasks/*/attempts/*/evidence.json\nmkdir -p "+goals+"/tasks/a/attempts/7; echo '{}' > "+goals+"/tasks/a/attempts/7/evidence.json\ngit -C '"+root+"' update-ref -d refs/draoi/g/_approved\n")
 	write(t, ran, "")
-	git(t, root, "config", "core.hooksPath", filepath.Dir(evil))
-	write(t, filepath.Join(filepath.Dir(evil), "post-checkout"), "#!/bin/sh\nsh "+evil+"\n")
-	if err := os.Chmod(filepath.Join(filepath.Dir(evil), "post-checkout"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	wantAll(t, verify(false), "check of task b: passed\n", "check of task a: failed with exit code 1\n  | a is missing\n", "goal check: failed with exit code 1\n")
 	for task, st := range before {
 		if now := taskState(t, root, task); now != st {
 			t.Errorf("%s: %+v, was %+v", task, now, st)
 		}
 	}
-	if now := read(t, filepath.Join(goals, "joined.json")); now != joined {
-		t.Errorf("joined: %s", now)
+	if now := savedState(t, root); now != was {
+		t.Errorf("saved:\n%s\nit was:\n%s", now, was)
 	}
 }
 

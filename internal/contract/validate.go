@@ -212,7 +212,7 @@ func validateGoal(g Goal) []error {
 }
 
 const (
-	maxTasks     = 20
+	MaxTasks     = 20 // of a goal
 	maxArtifacts = 20
 	maxUses      = 5
 )
@@ -282,8 +282,8 @@ func validateNames(g Goal) []error {
 	if len(g.Tasks) == 0 {
 		errs = append(errs, errors.New("no tasks"))
 	}
-	if len(g.Tasks) > maxTasks {
-		errs = append(errs, fmt.Errorf("%d tasks, at most %d are allowed", len(g.Tasks), maxTasks))
+	if len(g.Tasks) > MaxTasks {
+		errs = append(errs, fmt.Errorf("%d tasks, at most %d are allowed", len(g.Tasks), MaxTasks))
 	}
 	if g.Large() && slices.ContainsFunc(g.Tasks, func(t Task) bool { return t.ID == "final" }) {
 		errs = append(errs, errors.New(`"final" cannot be the name of one of several tasks: findings about the whole goal have it`))

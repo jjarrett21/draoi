@@ -149,16 +149,19 @@ func planWithin(ctx context.Context, l limits, root string, req PlanRequest, per
 		return err
 	}
 	if x := req.adds; x != nil {
-		if err := x.load(r, own, l, personal); err != nil {
+		if err := x.load(r, own, l, personal, req.Large); err != nil {
 			return errors.Join(ctx.Err(), err)
 		}
-		restore, err := remember(x.s, x.goal, true)
+		restore, err := remember(r, x.s, x.goal, true)
 		if err != nil {
 			return err
 		}
 		defer func() { err = x.leave(err, restore) }()
 		head = x.head
 		fmt.Fprintf(out, "The planner works from branch draoi/%s, at commit %s. Done there: %s\n", x.id, x.tip, cmp.Or(names(x.kept), "no task"))
+		if x.approval.BaseCommit == "" {
+			fmt.Fprintf(out, "warning: the approval of goal %[1]s has ended, so nothing vouches for its last approved files. Read all that \"draoi approve %[1]s\" shows\n", x.id)
+		}
 		if x.rec.Tip != x.tip {
 			fmt.Fprintf(out, "warning: Draoi has no record of putting that branch there. Look at what it holds before you approve\n")
 		}
@@ -1105,6 +1108,12 @@ func (p *planner) copyIn(ctx context.Context) (written []string, err error) {
 			return nil, err
 		}
 		undo, aside = append(undo, func() error { return os.Remove(staged) }), append(aside, staged)
+		marker := filepath.Join(root, tasks, contract.CutShort)
+		if err := safefile.WriteNew(marker, []byte(p.adding(staged, written)), 0o644); err != nil {
+			return nil, err
+		}
+		undo = append(undo, func() error { return os.RemoveAll(marker) })
+		p.limits.step()
 		for i, f := range files {
 			hidden := tasks + filepath.Base(staged) + "/"
 			if below, ok := strings.CutPrefix(f.path, tasks); ok {
