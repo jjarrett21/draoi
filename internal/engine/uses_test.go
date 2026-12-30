@@ -175,7 +175,8 @@ func ambush(dir string) string {
 const arms = "test -e DIR/held || touch DIR/arm; "
 
 // waitEnds runs g with an ambush set, or that something in the run sets, and has the wait for
-// name end. rerun says whether the goal then needs no more time. Then it runs g again with the name free, and requires that this accepts it.
+// name end. rerun says whether the goal then needs no more time. Then it runs g again with the
+// name free, and requires that this accepts it.
 func waitEnds(t *testing.T, root, dir, name string, interrupt, rerun bool, c *squad, look func()) (again *squad) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -476,6 +477,22 @@ func TestUses_FinishedWorkAtTheLimit(t *testing.T) {
 		again(t, root, Accepted)
 		sound(t, root, "a", "b", "c")
 	})
+}
+
+// All tasks have joined, and only the last checks are left, when the first check of a run
+// has to wait for a name.
+func TestUses_LastChecksAtTheLimit(t *testing.T) {
+	t.Parallel()
+	root, dir := large(t, map[string]string{"a": usesLine("last-taken"), "b": ""}, "review: on\n", nil)
+	outcome, _, err := runLarge(t, context.Background(), root, dir, ab(nil))
+	endsAs(t, outcome, Accepted, err)
+	changes(t, root, store.Final, func(st *store.TaskState) { st.Status = store.Verifying }) // as if stopped
+	setLimits(root, func(l *limits) { l.goal = always(0) })
+	free := holdsName(t, "last-taken")
+	again(t, root, OutOfBudget)
+	wantAll(t, report(t, root), "Next: run \"draoi run g\" again once last-taken is free\n")
+	free()
+	again(t, root, Accepted)
 }
 
 // approve and verify have no limit, so only Ctrl-C ends their wait.

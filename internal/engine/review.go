@@ -138,7 +138,13 @@ func (r *run) lets(commit string) bool {
 // person waived all that blocked in it, or -1. It is of commit, or of another with the
 // same files. That one's tree can be read this late: git checks what it reads of a commit
 // against its hash. If git cannot read one, it spares nothing.
+//
+// One of several tasks can have to wait to join after its review, also for the next run. So any
+// review that lets commit join spares it another. After a kill there is none: see disbelieve.
 func (r *run) spares(commit string) int {
+	if r.team != nil && !r.g.ReviewOff && r.lets(commit) {
+		return settled(r.reviews, commit)
+	}
 	waived := func(commit string) int {
 		i := settled(r.reviews, commit)
 		if i >= 0 && r.reviews.List[i].ContractHash == r.hash && slices.ContainsFunc(r.reviews.List[i].Findings, store.Finding.Blocking) {

@@ -66,13 +66,22 @@ func (t *team) total() store.TaskState {
 	return st
 }
 
-// mark takes the work that is saved as joined for done, for a command that only shows it.
+// mark takes the work that is saved as joined for done, and that of an attempt which passed for
+// passing, for a command that only shows it.
 func (t *team) mark() {
 	for _, j := range t.joined.List {
 		for _, r := range t.lanes {
 			if r.task.ID == j.Task {
 				r.landedAt = j.Commit
 			}
+		}
+	}
+	if t.killed() && !t.g.ReviewOff {
+		return // the next run believes no review: see disbelieve
+	}
+	for _, r := range t.lanes {
+		if r.landedAt == "" && r.remember() == nil { // what cannot be read is for a run to say
+			r.believe()
 		}
 	}
 }
@@ -100,7 +109,8 @@ func (t *team) do(ctx context.Context) (Outcome, error) {
 	outcome, err := t.proceed(ctx)
 	if over, ok := waited(err); ok { // before any lane started, else the lane says so
 		t.limit, t.why = "goal_minutes", over.why
-		if t.final.st.Status == store.Accepted || slices.ContainsFunc(t.lanes, func(r *run) bool { return r.landedAt == "" && r.proven }) {
+		last := len(t.joined.List) == len(t.lanes) && t.final.lets(t.final.st.Base) // as standing has it
+		if last || t.final.st.Status == store.Accepted || slices.ContainsFunc(t.lanes, (*run).joinable) {
 			t.busy = over.name
 		}
 		t.out.say("%s", over.why)
@@ -329,12 +339,28 @@ func (r *run) recollect() error {
 	if err := r.remember(); err != nil {
 		return err
 	}
+	r.believe()
+	return nil
+}
+
+// believe takes the work of an attempt that was cut short for passing if the saved evidence
+// says so. After remember.
+func (r *run) believe() {
 	if r.cutShort() && r.commits[r.st.Attempt] != "" {
 		if ev, err := r.s.LoadEvidence(r.task.ID, r.st.Attempt); err == nil && r.passing(ev) {
 			r.taskEv, r.proven = ev, true
 		}
 	}
-	return nil
+}
+
+// joinable reports whether the task's work lacks nothing but to join, which needs no agent, so
+// that a run has it join also once a limit is reached.
+func (r *run) joinable() bool {
+	if !r.proven || r.landedAt != "" || r.isFinal() {
+		return false
+	}
+	i := settled(r.reviews, r.commits[r.st.Attempt])
+	return r.g.ReviewOff || i >= 0 && r.reviews.List[i].ContractHash == r.taskEv.ContractHash
 }
 
 // holds requires the goal branch to have only the work of the tasks that have joined, with
@@ -930,6 +956,15 @@ func (r *run) short() bool {
 
 // raise is what to do once a limit of GOAL.md is reached.
 func (t *team) raise(limit string) string {
+	var finished []string
+	for _, r := range t.lanes {
+		if r.joinable() {
+			finished = append(finished, r.task.ID)
+		}
+	}
+	if len(finished) > 0 {
+		return fmt.Sprintf("run \"draoi run %[1]s\" again first: the work of these tasks is finished, but not on branch draoi/%[1]s yet, and approving now would drop it: %[2]s. After that, raise %[3]s in GOAL.md if the goal needs more", t.g.ID, names(finished), limit)
+	}
 	return fmt.Sprintf("raise %s in GOAL.md, then %s", limit, t.anew())
 }
 

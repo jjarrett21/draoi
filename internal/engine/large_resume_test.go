@@ -617,3 +617,58 @@ func TestLarge_BaseWithoutWork(t *testing.T) {
 	wantAll(t, out, "[a] The commit that is saved as its start does not fit branch draoi/g, so it starts from what the branch has\n")
 	lacks(t, out, "[b] The commit")
 }
+
+// The time is up while a, which is finished, joins. Approving now would drop its work, and a
+// run needs no agent to join it.
+func TestLarge_FinishedAtTheLimit(t *testing.T) {
+	t.Parallel()
+	for _, review := range []string{"off", "on"} {
+		t.Run("review "+review, func(t *testing.T) {
+			t.Parallel()
+			var dir string
+			root, _ := large(t, map[string]string{"a": "", "b": "", "c": ""}, "review: "+review+"\n", func(root string) {
+				dir = t.TempDir()
+				write(t, filepath.Join(root, "a_test.sh"), proofOf("a")+"if test -f b/done && ! test -f "+dir+"/free; then\n"+stays(dir, "check")+"fi\n")
+			})
+			setLimits(root, func(l *limits) { l.goal = until(dir + "/late") })
+			late := "wait_for " + dir + "/check-pid\ntouch " + dir + "/late\n"
+			one, two := aBug("one", ""), aBug("two", "")
+			one.File, two.File = "c/done", "c/done"
+			c := ab(map[string][]string{
+				"a":        {"wait_for " + dir + "/b-Done\n" + makes("a")},
+				"b":        {"wait_for " + dir + "/a-Attempt\n" + makes("b")},
+				"c":        {makes("c")},
+				"c review": {late + finds(t, one, two)},
+			})
+			if review == "off" {
+				c.scripts["c"] = []string{late}
+			}
+			outcome, _, err := runLarge(t, context.Background(), root, dir, c)
+			endsAs(t, outcome, OutOfBudget, err)
+			sound(t, root, "b")
+			next := "Next: run \"draoi run g\" again first: the work of these tasks is finished, but not on branch draoi/g yet, and approving now would drop it: a. "
+			wantAll(t, report(t, root), next)
+			wantAll(t, status(t, root), "out of budget: goal_minutes is reached\n", next)
+			if review == "on" {
+				// It uses the limits of GOAL.md.
+				changes(t, root, store.Final, func(st *store.TaskState) { st.ElapsedSec = 1e6 })
+				wantAll(t, mustWaive(t, root, "c/1-1"), next)
+				// A killed run has not said which reviews are true, so a needs another one.
+				killed := copyOf(t, root)
+				setLimits(killed, func(l *limits) { l.goal = always(0) })
+				settings, err := mustFind(t, killed).SettingsFingerprint()
+				if err != nil {
+					t.Fatal(err)
+				}
+				changes(t, killed, "a", func(st *store.TaskState) { st.Settings = settings })
+				lacks(t, status(t, killed), "again first")
+			}
+			write(t, filepath.Join(dir, "free"), "")
+			again(t, root, OutOfBudget)
+			sound(t, root, "a", "b")
+			for _, text := range []string{report(t, root), status(t, root)} {
+				wantAll(t, text, "Next: raise goal_minutes in GOAL.md", "What is done stays done: a, b. What starts again from nothing: c")
+			}
+		})
+	}
+}
