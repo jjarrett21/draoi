@@ -447,7 +447,7 @@ func (r *run) finished(files []file, removed []string, base string, modes bool) 
 }
 
 // edited names the files that differ from those of the approved commit in more than
-// limits, agents and whether there is a review. before is the goal as it was approved.
+// limits, agents, what a task uses and whether there is a review. before is the goal as it was approved.
 func (r *run) edited(files []file, removed []string, modes bool) (changed []string, before contract.Goal, err error) {
 	before = r.g
 	var old, now []file
@@ -472,6 +472,10 @@ func (r *run) edited(files []file, removed []string, modes bool) (changed []stri
 		return nil, before, errors.Join(errors.New("they are not the ones that were approved"), err)
 	}
 	before = g
+	was, is := g.Tasks[0], r.g.Tasks[0]
+	if was.Uses, is.Uses = nil, nil; reflect.DeepEqual(was, is) {
+		changed = slices.DeleteFunc(changed, func(p string) bool { return p == taskFile(g.ID, is.ID) })
+	}
 	if !reflect.DeepEqual(lasting(g), lasting(r.g)) {
 		changed = append(changed, goal)
 	}
@@ -484,7 +488,7 @@ func (r *run) edited(files []file, removed []string, modes bool) (changed []stri
 // lasting is what GOAL.md says besides its limits and whether there is a review.
 func lasting(g contract.Goal) contract.Goal {
 	g.Tasks = nil
-	g.Attempts, g.AttemptTimeout, g.CheckTimeout, g.GoalTimeout, g.BudgetUSD, g.ReviewOff = 0, 0, 0, 0, 0, false
+	g.Attempts, g.AttemptTimeout, g.CheckTimeout, g.GoalTimeout, g.BudgetUSD, g.Parallel, g.ReviewOff = 0, 0, 0, 0, 0, 0, false
 	return g
 }
 
@@ -587,9 +591,13 @@ func goalFiles(g contract.Goal) []string {
 	dir := ".draoi/goals/" + g.ID
 	paths := append(g.ProofFiles(), dir+"/GOAL.md")
 	for _, t := range g.Tasks {
-		paths = append(paths, dir+"/tasks/"+t.ID+"/TASK.md")
+		paths = append(paths, taskFile(g.ID, t.ID))
 	}
 	return paths
+}
+
+func taskFile(goal, task string) string {
+	return ".draoi/goals/" + goal + "/tasks/" + task + "/TASK.md"
 }
 
 // readContract reads every file an approval of g commits, sorted by path.

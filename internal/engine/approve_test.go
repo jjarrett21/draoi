@@ -1409,6 +1409,13 @@ func TestApprove_AfterLimit(t *testing.T) {
 		git(t, root, "update-ref", "refs/draoi/g/t/3", kept)
 		wantRun(t, root, Accepted, 0, 0, 0)
 	})
+	t.Run("parallel and uses changed", func(t *testing.T) {
+		t.Parallel()
+		root, _, _ := limited(t, finds(t))
+		edit(t, goalPath, "check: true\n", "check: true\nparallel: 1\n")(root)
+		edit(t, taskPath, "owns:\n", "uses:\n  - emulator\nowns:\n")(root)
+		wantAll(t, mustApprove(t, root), keeps, "The work of attempt 1 is kept as attempt 2")
+	})
 	t.Run("a standing finding", func(t *testing.T) {
 		t.Parallel()
 		root, _, _ := limited(t, finds(t, aBug("it is empty", "")), finds(t, aBug("it is empty", "")), finds(t))
