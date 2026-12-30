@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"reflect"
@@ -401,6 +402,10 @@ func (e *earlier) putBack(r gitx.Repo, s *store.Store, g contract.Goal, old, app
 	if err != nil {
 		return err
 	}
+	maps.DeleteFunc(changes, func(p, what string) bool { return what != "removed" || slices.Contains(g.ProofFiles(), p) })
+	if len(changes) == 0 {
+		return nil
+	}
 	last := contract.Goal{ID: g.ID}
 	tasks, err := tasksAt(r, approved, g.ID)
 	if err != nil {
@@ -414,7 +419,7 @@ func (e *earlier) putBack(r gitx.Repo, s *store.Store, g contract.Goal, old, app
 	}
 	var files []file
 	for _, p := range last.ProofFiles() {
-		if changes[p] != "removed" || slices.Contains(g.ProofFiles(), p) {
+		if changes[p] == "" {
 			continue
 		}
 		if _, _, err := r.File(head, p); errors.Is(err, gitx.ErrNoRef) {
