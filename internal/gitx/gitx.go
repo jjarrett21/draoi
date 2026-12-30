@@ -35,6 +35,7 @@ import (
 // Repo is a working tree of the user's repo. Root comes from Find.
 type Repo struct {
 	Root    string
+	common  string // what CommonDir said when Find found it, or ""
 	offline bool
 }
 
@@ -242,7 +243,11 @@ func Find(dir string) (Repo, error) {
 		return Repo{}, fmt.Errorf("%s is not in a git working tree: %w", dir, err)
 	}
 	root, err := filepath.EvalSymlinks(out)
-	return Repo{Root: root}, err
+	r := Repo{Root: root}
+	if err == nil {
+		r.common, _ = r.Offline().commonDir() // CommonDir asks again, and says what is wrong
+	}
+	return r, err
 }
 
 // Version returns the version of git, such as "2.50.1 (Apple Git-155)".
@@ -361,6 +366,13 @@ func (r Repo) verify(rev string) (string, error) {
 
 // CommonDir returns the git folder that all worktrees of the repo share.
 func (r Repo) CommonDir() (string, error) {
+	if info, err := os.Stat(r.common); err == nil && info.IsDir() { // else the repo was moved
+		return r.common, nil
+	}
+	return r.commonDir()
+}
+
+func (r Repo) commonDir() (string, error) {
 	return r.git("rev-parse", "--path-format=absolute", "--git-common-dir")
 }
 
@@ -1059,7 +1071,10 @@ func (r Repo) SettingsFingerprint() (string, error) {
 	}
 	h := sha256.New()
 	fields := nulList(out) // scope, then "key\nvalue"
+	set := map[string]bool{}
 	for i := 0; i+1 < len(fields); i += 2 {
+		key, _, _ := strings.Cut(fields[i+1], "\n")
+		set[key] = true
 		section, _, _ := strings.Cut(fields[i+1], ".")
 		switch section {
 		case "filter", "core", "include", "includeif", "diff", "merge", "extensions", "submodule":
@@ -1069,20 +1084,23 @@ func (r Repo) SettingsFingerprint() (string, error) {
 		}
 	}
 
-	common, err := r.CommonDir()
+	// Not CommonDir: what runs in the repo can have git take another folder.
+	common, err := r.commonDir()
 	if err != nil {
 		return "", err
 	}
 	files := []string{filepath.Join(common, "info", "attributes"), filepath.Join(common, "info", "exclude")}
 	for _, key := range []string{"core.excludesfile", "core.attributesfile"} {
-		path, err := r.git("config", "--type=path", "--get", key)
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 {
-			path = "" // not set
-		} else if err != nil {
-			return "", err
-		} else if path != "" && !filepath.IsAbs(path) {
-			path = filepath.Join(r.Root, path)
+		path := ""
+		if set[key] { // git knows best which value counts, and what "~" is in it
+			var exit *exec.ExitError
+			if path, err = r.git("config", "--type=path", "--get", key); errors.As(err, &exit) && exit.ExitCode() == 1 {
+				path = "" // not set any more
+			} else if err != nil {
+				return "", err
+			} else if path != "" && !filepath.IsAbs(path) {
+				path = filepath.Join(r.Root, path)
+			}
 		}
 		files = append(files, path)
 	}

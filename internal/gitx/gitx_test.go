@@ -619,6 +619,53 @@ func TestSettingsFingerprint(t *testing.T) {
 	}
 }
 
+// .git/commondir has git read the attributes of another folder.
+func TestSettingsFingerprint_OtherCommonDir(t *testing.T) {
+	r := newRepo(t)
+	other := filepath.Join(t.TempDir(), "other")
+	if out, err := exec.Command("cp", "-R", filepath.Join(r.Root, ".git"), other).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	write(t, filepath.Join(other, "info", "attributes"), "* ident\n")
+	was, err := r.SettingsFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(r.Root, ".git", "commondir"), other+"\n")
+	if now, err := r.SettingsFingerprint(); err == nil && now == was {
+		t.Error("not noticed")
+	}
+}
+
+func TestCommonDir(t *testing.T) {
+	r := newRepo(t)
+	linked, moved := filepath.Join(t.TempDir(), "linked"), filepath.Join(t.TempDir(), "moved")
+	git(t, r.Root, "worktree", "add", "-q", "--detach", linked)
+	l, err := Find(linked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := func(r Repo, want string) {
+		t.Helper()
+		if want != "" {
+			want = git(t, want, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		}
+		if got, err := r.CommonDir(); got != want || (err != nil) != (want == "") {
+			t.Errorf("%q, %v; want %q", got, err, want)
+		}
+	}
+	want(r, r.Root)
+	want(l, r.Root)
+	want(Repo{Root: linked}, r.Root)
+	if err := os.Rename(r.Root, moved); err != nil {
+		t.Fatal(err)
+	}
+	want(r, "")
+	want(l, "")
+	git(t, moved, "worktree", "repair", linked)
+	want(l, moved)
+}
+
 func TestChangedFiles_RunsNoDiffPrograms(t *testing.T) {
 	r := newRepo(t)
 	from := head(t, r)
