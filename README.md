@@ -568,6 +568,7 @@ Built-in support for Cursor.
 **Trust**
 
 - Draoi runs the repo's own shell commands. Running it on a repo you do not trust runs that repo's code. `verify` runs them without asking. At your `HEAD` that code can be an agent's earlier work. `doctor` does not watch saved approvals, so it would not notice if that code forged one. `plan` only warns if the approval or branch of another goal changed. It also runs the checks and tests that the planner wrote before you have read them.
+- A saved [yes](#what-you-agree-to) is a file that any program running as you can write, so an agent could change a command in `config.json` and forge the yes for it.
 - The reviewer's scripts run on your computer with your rights, as the checks do. `approve` says that they can come, but nobody is asked about each one.
 - Draoi does not sandbox agents. They run as you, with your files, ports, databases and network. Codex's own [sandbox](#codex) stops some writes and network use, but do not count on it to keep your files from being read. The worktrees of agents and checks share a parent folder. So a file that an agent writes next to its worktree can be read during a check by a tool that looks in parent folders for its settings.
 - Draoi detects changes to the repo's settings that can alter what git checks out or commits, to the goal branch and saved approval during a run, and to the proof files. It does not detect every write elsewhere.
