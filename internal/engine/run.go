@@ -591,7 +591,10 @@ func (r *run) recall() (used []contract.Agent, err error) {
 // work runs attempts until one decides the outcome. If it is stopped before one passed its
 // checks, the task is pending again.
 func (r *run) work(ctx context.Context) (Outcome, error) {
-	outcome, err := r.attempts(ctx)
+	return r.ended(r.attempts(ctx))
+}
+
+func (r *run) ended(outcome Outcome, err error) (Outcome, error) {
 	if err != nil && !r.moved && !r.proven {
 		// Nothing is counted against the task for a run that stopped. A PID is
 		// still recorded only if its processes may be alive.
@@ -833,8 +836,8 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if end.timedOut > 0 {
 		return r.fail(verdict{why: fmt.Sprintf("the agent timed out after %s", end.timedOut)}, tree, true)
 	}
-	if end.used > 0 { // reads alike each time, as a timeout does
-		return r.fail(verdict{why: fmt.Sprintf("the agent used up its share ($%.2f) of budget_usd before it was done", end.used)}, tree, true)
+	if end.used > 0 {
+		return r.fail(verdict{why: fmt.Sprintf("the agent used up its share ($%.2f) of budget_usd before it was done", end.used), cut: true}, tree, false)
 	}
 	r.st.Status = store.Verifying
 	if err := r.save(); err != nil {
@@ -871,14 +874,13 @@ func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log
 	if err != nil {
 		return agentEnd{}, err
 	}
-	budget, ok, err := r.purse.claim(ctx)
+	budget, part, ok, err := r.purse.claim(ctx)
 	if err != nil {
 		return agentEnd{}, err
 	}
 	if !ok { // to the agent, no money left would read as no limit
 		return agentEnd{limit: "budget_usd", why: fmt.Sprintf("the money limit budget_usd ($%.2f) leaves nothing for %s", r.g.BudgetUSD, what)}, nil
 	}
-	part := budget > 0 && r.purse.shared()
 	watched, onStart, onEnd, done := r.watch(ctx, r.st.Status)
 	limit := r.limits.attempt(r.g)
 	left := r.limits.goal(r.g) - time.Duration(r.purse.elapsed()*float64(time.Second))
@@ -938,6 +940,7 @@ type verdict struct {
 	log      *os.File // the last check's, for the caller to close, or nil
 	clean    bool     // the next attempt must not build on the commit
 	findings string   // as TaskState.LastFindings
+	cut      bool     // an agent's share of the money ended it, which says nothing of the work
 }
 
 // gates puts attempt n's commit, whose tree is tree, through everything that it has
@@ -1014,6 +1017,11 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 		return verdict{}, r.record(rv)
 	}
 	rv, err := r.review(ctx, n, commit)
+	var cut cutOff
+	if errors.As(err, &cut) {
+		r.proven = false
+		return verdict{why: cut.why + ", also when it was tried once more", cut: true}, nil
+	}
 	if err != nil {
 		return verdict{}, err
 	}
@@ -1183,7 +1191,8 @@ func common(a, b string) bool {
 
 // fail counts a failed attempt. When an agent's attempts are used up, or two in a
 // row got nowhere, the takeover agent gets the task, and if it had it, the task is
-// blocked. Timeouts all read alike, so only their trees are compared.
+// blocked. Timeouts all read alike, so only their trees are compared. An attempt that a share
+// of the money cut off is compared with none, before or after it.
 func (r *run) fail(v verdict, tree string, timedOut bool) (Outcome, error) {
 	r.keepRefs() // before the state says that the next attempt starts from one
 	reason, log := Visible(v.why), v.log
@@ -1206,7 +1215,10 @@ func (r *run) fail(v verdict, tree string, timedOut bool) (Outcome, error) {
 			return "", err
 		}
 	}
-	same := r.st.Counted > 0 && (tree != "" && tree == r.st.LastTree || sum != "" && sum == r.st.LastFailureHash || common(r.st.LastFindings, v.findings))
+	if v.cut {
+		sum, tree = "", ""
+	}
+	same := !v.cut && r.st.Counted > 0 && (tree != "" && tree == r.st.LastTree || sum != "" && sum == r.st.LastFailureHash || common(r.st.LastFindings, v.findings))
 	reason = head(reason, reasonBytes)
 	text := reason
 	if output != "" {
@@ -1264,6 +1276,12 @@ func (r *run) save() error {
 	err := r.s.SaveTask(r.task.ID, r.st)
 	r.recMu.Lock()
 	defer r.recMu.Unlock()
+	if t := r.team; t != nil {
+		// Read under the lock, so that no lane saves an older total over a newer one.
+		t.final.ElapsedSec, t.final.CostUSD = r.purse.total()
+		t.final.CostKnown = t.final.CostUSD > 0
+		err = errors.Join(err, t.s.SaveTask(store.Final, t.final))
+	}
 	return errors.Join(err, r.s.SaveRecord(r.rec))
 }
 

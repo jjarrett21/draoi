@@ -28,7 +28,8 @@ import (
 //  4. gitx has one for the list of the repo's worktrees, held while git adds or removes one.
 //
 // Nothing else is locked while one of these is held: purse.mu for time and money, looks.mu
-// for what was seen of git's settings, recMu for rec, terminal.mu for the output.
+// for what was seen of git's settings, terminal.mu for the output, and recMu for rec and
+// team.final. Only recMu can have purse.mu taken under it.
 type whole struct {
 	limits limits
 	repo   gitx.Repo
@@ -201,6 +202,7 @@ type purse struct {
 	reserved float64       // dollars that agents which still run may spend
 	holding  int           // how many agents those are
 	places   int           // how many can run at once; 0 is 1
+	most     int           // the most that places was
 	settled  chan struct{} // closed when one of them ends, if something waits for that
 }
 
@@ -230,6 +232,14 @@ func (p *purse) elapsed() float64 {
 	return p.before + time.Since(p.began).Seconds()
 }
 
+// total is what was spent since approval.
+func (p *purse) total() (seconds, cost float64) {
+	seconds = p.elapsed()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return seconds, p.cost
+}
+
 // spent names the limit of GOAL.md that is reached, if one is, and says why. Money that is
 // only reserved is not spent.
 func (p *purse) spent() (limit, why string) {
@@ -249,22 +259,17 @@ func (p *purse) spent() (limit, why string) {
 func (p *purse) share(places int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.places = places
+	p.places, p.most = places, max(p.most, places)
 }
 
-// shared reports whether an agent gets only a part of what is left.
-func (p *purse) shared() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.places > 1
-}
-
-// claim is reserve for an agent that waits, no longer than ctx, while others hold all that
-// is left.
-func (p *purse) claim(ctx context.Context) (share float64, ok bool, err error) {
+// claim is reserve for an agent that waits, no longer than ctx, while others hold money and
+// too little is free. part is that the goal has more than the share, so that an agent which
+// uses it up has not used up the goal's.
+func (p *purse) claim(ctx context.Context) (share float64, part, ok bool, err error) {
 	for {
 		p.mu.Lock()
 		share, ok = p.take()
+		part = share < p.g.BudgetUSD-p.cost
 		gone := p.holding == 0 || p.cost >= p.g.BudgetUSD
 		if p.settled == nil {
 			p.settled = make(chan struct{})
@@ -272,19 +277,19 @@ func (p *purse) claim(ctx context.Context) (share float64, ok bool, err error) {
 		settled := p.settled
 		p.mu.Unlock()
 		if ok || gone {
-			return share, ok, nil
+			return share, part, ok, nil
 		}
 		select {
 		case <-settled:
 		case <-ctx.Done():
-			return 0, false, ctx.Err()
+			return 0, false, false, ctx.Err()
 		}
 	}
 }
 
 // reserve sets aside what one agent may spend until settle: an equal share for each place
 // that is free of what is left, so all of it if there is one place. 0 with ok is no limit.
-// Without ok nothing is left, or others hold it all, and the agent may not start.
+// Without ok nothing is left, or others hold it or nearly all, and the agent may not start.
 func (p *purse) reserve() (share float64, ok bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -296,11 +301,14 @@ func (p *purse) take() (share float64, ok bool) {
 	if p.g.BudgetUSD <= 0 {
 		return 0, true
 	}
-	share = p.g.BudgetUSD - p.cost - p.reserved
-	if share <= 0 {
+	free := p.g.BudgetUSD - p.cost - p.reserved
+	// What others left over is too little to work with: they may still give back more.
+	least := p.g.BudgetUSD / float64(max(p.most, 1)) / 4
+	if free <= 0 || free < least && p.holding > 0 {
 		return 0, false
 	}
-	share /= float64(max(p.places-p.holding, 1))
+	// Nor is a share smaller than that, unless it is all there is.
+	share = max(free/float64(max(p.places-p.holding, 1)), min(free, least))
 	p.reserved += share
 	p.holding++
 	return share, true

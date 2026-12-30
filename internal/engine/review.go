@@ -26,6 +26,11 @@ type overLimit struct{ limit, why string }
 
 func (e overLimit) Error() string { return e.why }
 
+// cutOff is the error of a review that its share of the money ended, while the goal has more.
+type cutOff struct{ why string }
+
+func (e cutOff) Error() string { return e.why }
+
 // stopped ends the run for an error of gates. Work that passed its checks stays
 // verifying, so that it is not lost.
 func (r *run) stopped(err error) (Outcome, error) {
@@ -277,14 +282,22 @@ func (r *run) script(ctx context.Context, n int, commit string, f store.Finding)
 }
 
 // review has the review agent look at attempt n's commit, which passed its checks,
-// and saves what it found. One that did not review it gets a second try.
+// and saves what it found. One that did not review it gets a second try, and so does one that
+// its share of the money cut off.
 func (r *run) review(ctx context.Context, n int, commit string) (store.Review, error) {
 	rv := store.Review{Attempt: n, Commit: commit, ContractHash: r.hash, By: r.agents.Review.Name, Takeover: r.st.Takeover, Done: true}
 	path := filepath.Join(r.s.AttemptDir(r.task.ID, n), "review.log")
 	var whys []string
+	var cut cutOff
+	again := false
 	for {
 		r.say("Review of attempt %d", n)
 		found, why, err := r.inspect(ctx, n, commit, path)
+		if errors.As(err, &cut) && !again {
+			again = true
+			r.say("The review does not count: %s\nTrying once more", err)
+			continue
+		}
 		if err != nil {
 			return store.Review{}, err
 		}
@@ -366,7 +379,7 @@ func (r *run) inspect(ctx context.Context, n int, commit, path string) (found []
 	case end.timedOut > 0:
 		return nil, fmt.Sprintf("it timed out after %s", end.timedOut), nil
 	case end.used > 0:
-		return nil, fmt.Sprintf("it used up its share ($%.2f) of budget_usd", end.used), nil
+		return nil, "", cutOff{fmt.Sprintf("the review used up its share ($%.2f) of budget_usd before it was done", end.used)}
 	case end.failed != nil:
 		return nil, end.failed.Error(), nil
 	}

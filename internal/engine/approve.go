@@ -819,7 +819,7 @@ func build(r gitx.Repo, files []file, removed []string, base, message string) (c
 		if err != nil {
 			return "", err
 		}
-		return "", fmt.Errorf("the repo is not normalized: git would change %s on the next commit; run \"git add --renormalize .\", commit, and run this again", names(changed))
+		return "", altered{changed, fmt.Errorf("the repo is not normalized: git would change %s on the next commit; run \"git add --renormalize .\", commit, and run this again", names(changed))}
 	}
 
 	for _, p := range removed {
@@ -911,15 +911,26 @@ func verify(r gitx.Repo, g contract.Goal, commit, hash string, files []file, mod
 		err = errors.New("contents differ")
 	}
 	// The hash leaves out .draoi/.gitignore and the executable bits.
+	var paths []string
 	for _, f := range files {
-		if err == nil && !holds(dir, f, modes) {
+		if holds(dir, f, modes) {
+			continue
+		}
+		paths = append(paths, f.path)
+		if err == nil {
 			err = fmt.Errorf("%s differs or is missing", name(f.path))
 		}
 	}
 	if err == nil {
 		return nil
 	}
-	return mismatch(err)
+	return mismatch(altered{paths, err})
+}
+
+// altered is an error for files that git does not commit as they are.
+type altered struct {
+	paths []string
+	error
 }
 
 func mismatch(err error) error {

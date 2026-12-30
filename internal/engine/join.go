@@ -149,13 +149,7 @@ func (r *run) land(n int, commit, work string, ev store.Evidence) (Outcome, erro
 	if !t.s.SeeApproval().Same(t.saved) {
 		return "", t.void(nil)
 	}
-	t.mu.Lock()
-	err = t.branch.move(work)
-	at := t.branch.at() == work // also if git reported a failure for a move that it made
-	if at {
-		t.joined.List = append(t.joined.List, next)
-	}
-	t.mu.Unlock()
+	at, err := t.advance(next)
 	if !at {
 		return "", err
 	}
@@ -166,4 +160,16 @@ func (r *run) land(n int, commit, work string, ev store.Evidence) (Outcome, erro
 		return "", err
 	}
 	return outcome, nil
+}
+
+// advance moves the goal branch to the commit of next, and reports whether it is there. It
+// can be with an error too, as git can report a failure for a move that it made.
+func (t *team) advance(next store.Join) (at bool, err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	err = t.branch.move(next.Commit)
+	if at = t.branch.at() == next.Commit; at {
+		t.joined.List = append(t.joined.List, next)
+	}
+	return at, err
 }

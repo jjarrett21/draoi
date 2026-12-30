@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -23,7 +24,7 @@ import (
 type team struct {
 	*whole
 	modes bool            // whether git records the executable bit here
-	final store.TaskState // the goal's own state, which nothing here changes
+	final store.TaskState // the goal's own state: what all tasks spent since approval
 
 	// Every task, in Order. A lane that works is only looked at by its own goroutine.
 	lanes []*run
@@ -61,9 +62,7 @@ func (t *team) again() string {
 // do has the goal's tasks worked on, and then looks at what that did to the rest.
 func (t *team) do(ctx context.Context) (Outcome, error) {
 	outcome, err := t.proceed(ctx)
-	return t.close(ctx, t.lanes, func() error {
-		return errors.Join(t.s.SaveTask(store.Final, t.final), t.s.SaveJoined(t.joined))
-	}, outcome, err)
+	return t.close(ctx, t.lanes, func() error { return t.s.SaveJoined(t.joined) }, outcome, err)
 }
 
 func (t *team) proceed(ctx context.Context) (Outcome, error) {
@@ -135,7 +134,8 @@ func (t *team) load() error {
 	if t.final, err = t.s.LoadTask(store.Final); err != nil {
 		return err
 	}
-	seconds, cost := t.final.ElapsedSec, t.final.CostUSD
+	// Only from here: a task that stays done has what it cost before the approval too.
+	t.purse.earlier(t.final.ElapsedSec, t.final.CostUSD)
 	var lanes []*run
 	t.fates = map[string]fateOf{}
 	for _, task := range t.g.Order() {
@@ -148,10 +148,8 @@ func (t *team) load() error {
 				return err
 			}
 		}
-		seconds, cost = max(seconds, r.st.ElapsedSec), cost+r.st.CostUSD
 		lanes = append(lanes, r)
 	}
-	t.purse.earlier(seconds, cost)
 	base := t.approval.BaseCommit
 	if t.branch.at() != base || t.joined.Next != nil {
 		return worked
@@ -317,7 +315,14 @@ func (t *team) now() (tip string, done []string) {
 }
 
 // lane works on the task until its work has joined or it is blocked.
-func (r *run) lane(ctx context.Context) (Outcome, error) {
+func (r *run) lane(ctx context.Context) (outcome Outcome, err error) {
+	// It would end the program, and leave the agents of all lanes running.
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("Draoi itself failed, which is a bug in it: %v\n%s", p, debug.Stack())
+			outcome, err = r.ended("", errors.Join(err, stopLeftover(&r.st, r.say)))
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -337,6 +342,10 @@ func (r *run) found(tip string, done []string) error {
 	}
 	view := r.g.View(append(slices.Clone(done), r.task.ID), false)
 	base, hash, err := partial(r.repo, r.files, view, nil, nil, tip, fmt.Sprintf("draoi: goal %s, tests of task %s", r.g.ID, r.task.ID), r.team.modes)
+	var by altered
+	if errors.As(err, &by) && len(by.paths) > 0 {
+		return r.hit(by.paths, errors.Is(err, ErrNeedsApproval))
+	}
 	if err != nil {
 		if errors.Is(err, ErrNeedsApproval) || gitx.Interrupted(err) {
 			return err
@@ -345,6 +354,26 @@ func (r *run) found(tip string, done []string) error {
 	}
 	r.tip, r.below, r.base, r.hash, r.view = tip, done, base, hash, view
 	return nil
+}
+
+// hit is the error for joined work that changes what git makes of paths: of the task's own
+// tests, or else of files that the branch has. The approval tried the same on the work
+// approved then, with the same settings of git, so what joined since did it.
+func (r *run) hit(paths []string, tests bool) error {
+	r.team.mu.Lock()
+	since := slices.DeleteFunc(slices.Clone(r.team.joined.List), func(j store.Join) bool { return j.Commit == r.approval.BaseCommit })
+	r.team.mu.Unlock()
+	by := ""
+	if len(since) == 1 {
+		by = fmt.Sprintf(" The work of %s did that.", since[0].Task)
+	} else if len(since) > 1 {
+		by = fmt.Sprintf(" The work of one of these did that: %s.", names(r.team.ids(since)))
+	}
+	what, fix := "would change", "run \"git add --renormalize .\""
+	if tests {
+		what, fix = "does not take", "change .gitignore or .gitattributes so that git takes it as it is"
+	}
+	return needsApproval{fmt.Errorf("task %[1]s cannot start: on branch draoi/%[2]s, git %[3]s %[4]s in a commit.%[5]s Check that branch out, %[6]s, commit, and switch back. Then run \"draoi approve %[2]s\"", r.task.ID, r.g.ID, what, names(paths), by, fix)}
 }
 
 // unfit blocks the task because its check does not do what TASK.md says before any work.
@@ -407,6 +436,9 @@ func (t *team) report(outcome Outcome, failed error) error {
 
 // standsAt says on one line how far the task is, with the reason below it if it is blocked.
 func (r *run) standsAt(f fateOf) string {
+	if r.landedAt != "" { // also if the run was stopped before it could save that
+		f = joined
+	}
 	switch f {
 	case joined:
 		s := fmt.Sprintf("done, commit %s, attempt %d", r.landedAt, r.st.Attempt)

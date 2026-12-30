@@ -33,6 +33,7 @@ const waitScript = `wait_for() { for f in "$@"; do i=0; while [ ! -e "$f" ]; do 
 type squad struct {
 	scripts map[string][]string
 	cost    func(task string, r agent.Request) (agent.Result, error) // after the script, unless nil
+	started func(task string)                                        // once its process runs, unless nil
 
 	mu      sync.Mutex
 	prompts map[string][]string // of each start, by the same names
@@ -59,6 +60,9 @@ func (c *squad) Run(ctx context.Context, r agent.Request) (agent.Result, error) 
 	a, err := agent.New(contract.Agent{Name: "fake", Use: "fake", FakeScript: []string{waitScript + script}})
 	if err != nil {
 		return agent.Result{}, err
+	}
+	if start := r.OnStart; c.started != nil {
+		r.OnStart = func(pid int) { start(pid); c.started(who) }
 	}
 	res, err := a.Run(ctx, r)
 	if err == nil && c.cost != nil {
@@ -466,7 +470,8 @@ func hasStopped(t *testing.T, pid int) {
 	t.Errorf("process %d is still alive", pid)
 }
 
-// stoppedClean requires that the lane of task was stopped and not counted.
+// stoppedClean requires that the lane of task was stopped and not counted, and that no lane
+// left a worktree.
 func stoppedClean(t *testing.T, root, dir, task string) {
 	t.Helper()
 	pid, err := strconv.Atoi(strings.TrimSpace(read(t, filepath.Join(dir, task+"-pid"))))
@@ -474,6 +479,9 @@ func stoppedClean(t *testing.T, root, dir, task string) {
 		t.Fatal(err)
 	}
 	hasStopped(t, pid)
+	if list := git(t, root, "worktree", "list", "--porcelain"); strings.Count(list, "worktree ") != 1 {
+		t.Errorf("worktrees are left:\n%s", list)
+	}
 	if st := taskState(t, root, task); st.Status != store.Pending || st.Counted != 0 || st.PID != 0 {
 		t.Errorf("state of %s: %+v", task, st)
 	}
@@ -685,7 +693,7 @@ func TestPurse_Shares(t *testing.T) {
 	held, most := 0.0, 0.0
 	together(3, func(int) {
 		for range 200 {
-			share, ok, err := p.claim(ctx)
+			share, _, ok, err := p.claim(ctx)
 			if !ok || err != nil {
 				t.Errorf("nothing given: %v", err)
 				return
@@ -711,17 +719,377 @@ func TestPurse_Shares(t *testing.T) {
 	}
 	stopped, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, _, err := p.claim(stopped); !errors.Is(err, context.Canceled) {
+	if _, _, _, err := p.claim(stopped); !errors.Is(err, context.Canceled) {
 		t.Errorf("a wait outlasts its context: %v", err)
 	}
 	got := make(chan float64)
 	go func() {
-		share, _, _ := p.claim(ctx)
+		share, _, _, _ := p.claim(ctx)
 		got <- share
 	}()
 	p.settle(second, agent.Result{CostUSD: 1, CostKnown: true})
 	if share := <-got; share <= 0 || share > 1 {
 		t.Errorf("after the wait $%v", share)
+	}
+}
+
+// Money that is left over from another share is no share.
+func TestPurse_WaitsForMore(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	p := newPurse(standard(), contract.Goal{GoalTimeout: time.Hour, BudgetUSD: 9})
+	p.share(3)
+	var shares []float64
+	for range 3 {
+		share, part, ok, err := p.claim(ctx)
+		if share != 3 || !part || !ok || err != nil {
+			t.Fatalf("$%v, a part: %v, %v, %v", share, part, ok, err)
+		}
+		shares = append(shares, share)
+	}
+	p.settle(shares[0], agent.Result{CostUSD: 2.9, CostKnown: true})
+	short, stop := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer stop()
+	if share, _, _, err := p.claim(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got $%v, %v", share, err)
+	}
+
+	// Several wait, and then nobody holds any: one after the other gets all that is left.
+	const waiters = 4
+	got := make(chan error, waiters)
+	for range waiters {
+		go func() {
+			share, part, ok, err := p.claim(ctx)
+			if err == nil && ok && part {
+				err = fmt.Errorf("$%v is all there is, but said to be a part", share)
+			}
+			if ok {
+				p.settle(share, agent.Result{CostUSD: 0.09, CostKnown: true})
+			}
+			got <- err
+		}()
+	}
+	p.settle(shares[1], agent.Result{CostUSD: 3, CostKnown: true})
+	p.settle(shares[2], agent.Result{CostUSD: 2.9, CostKnown: true})
+	for range waiters {
+		if err := <-got; err != nil {
+			t.Error(err)
+		}
+	}
+	if limit, _ := p.spent(); limit != "budget_usd" {
+		t.Errorf("limit = %q with $0.36 asked of $0.20", limit)
+	}
+}
+
+// saved is where the file of an attempt is.
+func saved(root, task string, n int, file string) string {
+	return filepath.Join(opened(root).AttemptDir(task, n), file)
+}
+
+// spends has each start cost what of says, and notes the shares by who got them. An error
+// of of is that of the agent.
+type spends struct {
+	mu     sync.Mutex
+	shares map[string][]float64
+}
+
+func (s *spends) by(of func(who string, n int, share float64) (float64, error)) func(string, agent.Request) (agent.Result, error) {
+	s.shares = map[string][]float64{}
+	return func(who string, r agent.Request) (agent.Result, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.shares[who] = append(s.shares[who], r.BudgetUSD)
+		usd, err := of(who, len(s.shares[who]), r.BudgetUSD)
+		return agent.Result{CostUSD: usd, CostKnown: true}, err
+	}
+}
+
+// a's builder leaves ten cents of its share, while the others hold theirs.
+func TestLarge_ReviewerWaitsForMoney(t *testing.T) {
+	t.Parallel()
+	root, dir := large(t, map[string]string{"a": "", "b": "", "c": ""}, "budget_usd: 15\nreview: on\n", nil)
+	hold := func(me string) []string {
+		return []string{"touch " + dir + "/" + me + "-here; wait_for " + saved(root, "a", 1, "review.md") + "\nsleep 0.1\n" + makes(me)}
+	}
+	var s spends
+	c := &squad{scripts: map[string][]string{
+		"a": {"wait_for " + dir + "/b-here " + dir + "/c-here\n" + makes("a")}, "b": hold("b"), "c": hold("c"),
+		"a review": {finds(t)}, "b review": {finds(t)}, "c review": {finds(t)},
+	}}
+	c.cost = s.by(func(who string, _ int, share float64) (float64, error) {
+		switch {
+		case share < 0.2:
+			return share, agent.ErrBudget
+		case who == "a":
+			return 4.90, nil
+		}
+		return 0.5, nil
+	})
+	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
+	endsAs(t, outcome, Unchecked, err)
+	sound(t, root, "a", "b", "c")
+	for who, shares := range s.shares {
+		if len(shares) != 1 || shares[0] < 1.25 {
+			t.Errorf("%s got %v", who, shares)
+		}
+	}
+}
+
+// a's first attempt leaves ten cents of its share, and its second has work to do.
+func TestLarge_BuilderWaitsForMoney(t *testing.T) {
+	t.Parallel()
+	root, dir := large(t, map[string]string{"a": "", "b": ""}, "budget_usd: 10\n", nil)
+	var s spends
+	c := &squad{scripts: map[string][]string{
+		"a": {"wait_for " + dir + "/b-here\nmkdir a; touch a/half", makes("a")},
+		"b": {"touch " + dir + "/b-here; wait_for " + saved(root, "a", 2, "prompt.md") + "\nsleep 0.1\n" + makes("b")},
+	}}
+	c.cost = s.by(func(who string, n int, share float64) (float64, error) {
+		switch {
+		case share < 0.2:
+			return share, agent.ErrBudget
+		case who == "a" && n == 1:
+			return 4.90, nil
+		}
+		return 1, nil
+	})
+	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
+	endsAs(t, outcome, Unchecked, err)
+	sound(t, root, "a", "b")
+	if got := s.shares["a"]; len(got) != 2 || got[1] < 1.25 {
+		t.Errorf("a got %v", got)
+	}
+	if st := taskState(t, root, "a"); st.Counted != 1 || st.Takeover {
+		t.Errorf("a: %+v", st)
+	}
+}
+
+// A reviewer that its share cuts off twice fails the attempt, not the run.
+func TestLarge_ReviewerCutOffTwice(t *testing.T) {
+	t.Parallel()
+	root, dir := large(t, map[string]string{"a": "", "b": ""}, "budget_usd: 10\nreview: on\n", nil)
+	var s spends
+	c := &squad{scripts: map[string][]string{
+		"a":        {"wait_for " + dir + "/b-here\n" + makes("a"), "test -f a/done || exit 8"},
+		"b":        {"touch " + dir + "/b-here; wait_for " + saved(root, "a", 2, "prompt.md") + "\n" + makes("b")},
+		"a review": {finds(t)}, "b review": {finds(t)},
+	}}
+	c.cost = s.by(func(who string, n int, _ float64) (float64, error) {
+		if who == "a review" && n <= 2 {
+			return 0.1, agent.ErrBudget
+		}
+		return 0.1, nil
+	})
+	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
+	endsAs(t, outcome, Unchecked, err)
+	sound(t, root, "a", "b")
+	wantAll(t, c.prompt(t, "a", 1), "the review used up its share ($", "also when it was tried once more")
+	if st := taskState(t, root, "a"); st.Counted != 1 || st.Attempt != 2 || c.starts("a review") != 3 {
+		t.Errorf("a: %+v, %d reviews", st, c.starts("a review"))
+	}
+}
+
+// An attempt that its share cut off counts, but says nothing of whether the work goes on.
+func TestLarge_CutOffIsNotNowhere(t *testing.T) {
+	t.Parallel()
+	root, dir := large(t, map[string]string{"a": "", "b": ""}, "budget_usd: 10\nattempts: 9\n", nil)
+	var s spends
+	c := &squad{scripts: map[string][]string{
+		"a": {"wait_for " + dir + "/b-here", "true", "true", "true", "true", makes("a")},
+		"b": {"touch " + dir + "/b-here; wait_for " + saved(root, "a", 6, "prompt.md") + "\n" + makes("b")},
+	}}
+	// Fails, is cut off, fails in the same way, and is cut off twice.
+	c.cost = s.by(func(who string, n int, _ float64) (float64, error) {
+		if who == "a" && (n == 2 || n == 4 || n == 5) {
+			return 0.1, agent.ErrBudget
+		}
+		return 0.1, nil
+	})
+	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
+	endsAs(t, outcome, Unchecked, err)
+	sound(t, root, "a", "b")
+	if st := taskState(t, root, "a"); st.Counted != 5 || st.Takeover || st.Attempt != 6 {
+		t.Errorf("a: %+v", st)
+	}
+}
+
+// What was spent before an approval does not count after it, also not that of a task which
+// stays accepted.
+func TestLarge_LimitsSinceApproval(t *testing.T) {
+	t.Parallel()
+	again := func(t *testing.T, root string, want store.TaskState, c *squad) {
+		t.Helper()
+		sound(t, root, "a")
+		if st := taskState(t, root, store.Final); st.CostUSD != want.CostUSD || st.ElapsedSec < want.ElapsedSec {
+			t.Errorf("saved for the goal: %+v", st)
+		}
+		if out := mustApprove(t, root); !strings.Contains(out, "stay accepted: a\n") {
+			t.Fatalf("approve: %s", out)
+		}
+		if st := taskState(t, root, store.Final); st != (store.TaskState{Status: store.Pending}) {
+			t.Errorf("after the approval: %+v", st)
+		}
+		outcome, _, err := runLarge(t, context.Background(), root, t.TempDir(), c)
+		endsAs(t, outcome, Unchecked, err)
+		sound(t, root, "a", "b")
+	}
+	t.Run("budget_usd", func(t *testing.T) {
+		t.Parallel()
+		root, dir := large(t, map[string]string{"a": "", "b": ""}, "budget_usd: 2\nparallel: 1\n", nil)
+		var s spends
+		c := &squad{scripts: map[string][]string{"a": {makes("a")}, "b": {makes("b")}}}
+		c.cost = s.by(func(who string, _ int, _ float64) (float64, error) {
+			if who == "a" {
+				return 2, nil
+			}
+			return 1, nil
+		})
+		outcome, _, err := runLarge(t, context.Background(), root, dir, c)
+		endsAs(t, outcome, OutOfBudget, err)
+		again(t, root, store.TaskState{CostUSD: 2}, c)
+		if a, all := taskState(t, root, "a"), taskState(t, root, store.Final); a.CostUSD != 2 || all.CostUSD != 1 {
+			t.Errorf("a cost $%v, all since the approval $%v", a.CostUSD, all.CostUSD)
+		}
+	})
+	t.Run("goal_minutes", func(t *testing.T) {
+		t.Parallel()
+		root, dir := large(t, map[string]string{"a": "", "b": ""}, "parallel: 1\n", nil)
+		// As if a run before this one had taken that long.
+		if err := opened(root).SaveTask(store.Final, store.TaskState{Status: store.Pending, ElapsedSec: 3000}); err != nil {
+			t.Fatal(err)
+		}
+		setLimits(root, func(l *limits) { l.goal = until(filepath.Join(dir, "a-Done")) })
+		c := &squad{scripts: map[string][]string{"a": {makes("a")}, "b": {makes("b")}}}
+		outcome, _, err := runLarge(t, context.Background(), root, dir, c)
+		endsAs(t, outcome, OutOfBudget, err)
+		setLimits(root, func(l *limits) { l.goal = always(30 * time.Minute) })
+		again(t, root, store.TaskState{ElapsedSec: 3000}, c)
+	})
+}
+
+// A bug in Draoi itself, in one lane, while its agent and another's run.
+func TestLarge_PanicStopsAll(t *testing.T) {
+	t.Parallel()
+	root, dir := large(t, map[string]string{"a": "", "b": ""}, "", nil)
+	c := &squad{scripts: map[string][]string{"a": {stays(dir, "a")}, "b": {stays(dir, "b")}}}
+	c.started = func(task string) {
+		for range 6000 {
+			_, a := os.Stat(filepath.Join(dir, "a-pid"))
+			_, b := os.Stat(filepath.Join(dir, "b-pid"))
+			if task != "a" || a == nil && b == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if task == "a" {
+			panic("boom")
+		}
+	}
+	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
+	endsAs(t, outcome, "", err)
+	wantAll(t, err.Error(), "task a: ", "boom", "large_test.go:")
+	stoppedClean(t, root, dir, "a")
+	stoppedClean(t, root, dir, "b")
+	sound(t, root)
+	wantAll(t, report(t, root), "Outcome: error\n", "  | ", "boom")
+}
+
+// The branch has a's work, but Draoi cannot save that.
+func TestLarge_NotSavedAfterTheMove(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root can write everywhere")
+	}
+	root, _ := large(t, map[string]string{"a": "", "b": ""}, "", nil)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo, err := gitx.Find(root)
+	must(err)
+	g, cfg, err := contract.Load(root, "g")
+	must(err)
+	w := &whole{limits: standard(), repo: repo, s: opened(root), personal: noPersonal, out: &terminal{out: &strings.Builder{}}, g: g, cfg: cfg, branch: &branch{repo: repo, goal: "g"}, purse: newPurse(standard(), g)}
+	tm := &team{whole: w, joining: make(chan struct{}, 1)}
+	must(w.begin(context.Background()))
+	must(w.branch.find())
+	must(tm.load())
+	w.settings, err = repo.SettingsFingerprint()
+	must(err)
+	r := tm.lanes[0]
+	must(r.found(tm.now()))
+	work := git(t, root, "commit-tree", r.base+"^{tree}", "-p", r.base, "-m", "x")
+	r.st.Attempt, r.proven, r.tries = 1, true, []tried{{n: 1}}
+	ev := store.Evidence{Kind: "task", Commit: work, ContractHash: r.hash}
+	must(w.s.SaveEvidence("a", 1, ev))
+	folder := filepath.Join(root, ".draoi/goals/g/tasks/a")
+	must(os.Chmod(folder, 0o555))
+	t.Cleanup(func() { os.Chmod(folder, 0o755) })
+	if _, err = r.land(1, work, work, ev); err == nil || tip(t, root) != work {
+		t.Fatalf("the branch is at %s, %v", tip(t, root), err)
+	}
+	tm.fates["a"] = stopped
+	must(tm.report("", err))
+	wantAll(t, report(t, root), "\n- a: done, commit "+work+", attempt 1")
+}
+
+// Joined work can keep git from taking the tests of a later task as they are.
+func TestLarge_JoinedWorkHitsLaterTests(t *testing.T) {
+	t.Parallel()
+	own := func(path string) string { return "  - " + path + "\n" }
+	for name, one := range map[string]struct {
+		tasks   map[string]string
+		scripts func(dir string) map[string][]string
+		says    []string
+		fix     string // as it says
+	}{
+		"ignored": {
+			map[string]string{"a": own(".gitignore"), "b": afterA},
+			func(string) map[string][]string {
+				return map[string][]string{"a": {makes("a") + "echo /b_test.sh > .gitignore"}}
+			},
+			[]string{"task b cannot start", "does not take b_test.sh", "The work of a did that", "change .gitignore or .gitattributes"},
+			"echo > .gitignore; git add .gitignore",
+		},
+		"not normalized": {
+			map[string]string{"a": own(".gitattributes"), "b": afterA + "  - c\n", "c": own("win.txt")},
+			func(dir string) map[string][]string {
+				return map[string][]string{
+					"a": {"wait_for " + dir + "/c-Done\n" + makes("a") + "echo '*.txt text' > .gitattributes"},
+					"c": {"test ! -e .gitattributes || exit 8\n" + makes("c") + "printf 'x\\r\\n' > win.txt"},
+				}
+			},
+			[]string{"task b cannot start", "would change win.txt", "The work of one of these did that: ", "git add --renormalize ."},
+			"git add --renormalize .",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, dir := large(t, one.tasks, "", nil)
+			outcome, _, err := runLarge(t, context.Background(), root, dir, &squad{scripts: one.scripts(dir)})
+			endsAs(t, outcome, "", err)
+			if !errors.Is(err, ErrNeedsApproval) {
+				t.Errorf("err = %v", err)
+			}
+			wantAll(t, err.Error(), append(one.says, "branch draoi/g", "draoi approve g")...)
+
+			// It helps.
+			at := filepath.Join(t.TempDir(), "at")
+			git(t, root, "worktree", "add", "-q", at, "draoi/g")
+			cmd := exec.Command("sh", "-c", one.fix)
+			cmd.Dir = at
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			git(t, at, "commit", "-qm", "fix")
+			git(t, root, "worktree", "remove", "--force", at)
+			mustApprove(t, root)
+			outcome, _, err = runLarge(t, context.Background(), root, t.TempDir(), &squad{scripts: map[string][]string{"a": {makes("a")}, "b": {makes("b")}, "c": {makes("c") + "echo x > win.txt"}}})
+			endsAs(t, outcome, Unchecked, err)
+		})
 	}
 }
 
