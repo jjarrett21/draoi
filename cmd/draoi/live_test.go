@@ -5,7 +5,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -19,9 +21,13 @@ func TestLive_ClaudeBuildsCodexReviews(t *testing.T) { live(t, "claude", "codex"
 func TestLive_CodexBuildsClaudeReviews(t *testing.T) { live(t, "codex", "claude") }
 
 func TestLive_ClaudePlansAndBuilds(t *testing.T) {
-	fromIssue(t, "claude", true, onlyLive(t)...)
+	fromIssue(t, total, "claude", true, onlyLive(t)...)
 }
-func TestLive_CodexPlans(t *testing.T) { fromIssue(t, "codex", false, onlyLive(t)...) }
+func TestLive_CodexPlans(t *testing.T) { fromIssue(t, total, "codex", false, onlyLive(t)...) }
+
+func TestLive_ClaudePlansAndBuildsSeveralTasks(t *testing.T) {
+	fromIssue(t, invoice, "claude", true, onlyLive(t)...)
+}
 
 func live(t *testing.T, build, review string) { twoAgents(t, build, review, onlyLive(t)...) }
 
@@ -188,10 +194,57 @@ func twoAgents(t *testing.T, build, review string, env ...string) int {
 	return code
 }
 
+// tiny is an issue for a tiny repo, and what has to be true once it is solved.
+type tiny struct {
+	text   string
+	large  bool
+	files  map[string]string // of the repo, besides the config
+	check  string            // of the repo
+	tools  string            // allowed_tools for Claude Code
+	limits string            // for GOAL.md, as a person might add them, so that a run cannot cost much
+	most   float64           // dollars for the run, or, if large, for the plan and the run together
+	prints map[string]string // by the arguments of sh
+}
+
+var total = tiny{
+	text: `The total is wrong for an order of more than one unit: "sh total.sh 250 3" prints 250.`,
+	files: map[string]string{
+		"total.sh":      "# Prints what $2 units cost, at $1 cents each.\necho $(($1))\n",
+		"total_test.sh": "got=$(sh total.sh 250 1)\n[ \"$got\" = 250 ] || { echo \"total 250 1: got '$got', want 250\"; exit 1; }\n",
+	},
+	check:  "sh total_test.sh",
+	tools:  `"Bash(sh total.sh:*)", "Bash(sh total_test.sh)"`,
+	limits: "attempts: 2\nattempt_minutes: 4\ngoal_minutes: 10\n",
+	most:   0.50,
+	prints: map[string]string{"total.sh 250 3": "750"},
+}
+
+// Two changes that have nothing to do with each other, and one that needs both.
+var invoice = tiny{
+	text: `Three things about our scripts. All amounts are whole cents. All arguments are always given, and are whole numbers from 1 to 1000.
+1. "sh total.sh PRICE UNITS" ignores the units: "sh total.sh 250 3" prints 250, and has to print 750. Test it in total_test.sh.
+2. "sh shipping.sh UNITS" always prints 500. From 10 units on shipping is free, so it has to print 0 then. Test it in shipping_test.sh.
+3. A new script is missing: "sh invoice.sh PRICE UNITS" has to print one number, the total plus the shipping. It has to call total.sh and shipping.sh for them, so it can only be right once both are. Test it in invoice_test.sh.`,
+	large: true,
+	files: map[string]string{
+		"total.sh":    "# Prints what $2 units cost, at $1 cents each.\necho $(($1))\n",
+		"shipping.sh": "# Prints what it costs to ship $1 units, in cents.\necho 500\n",
+		"all_test.sh": "for f in *_test.sh; do\n\t[ \"$f\" = all_test.sh ] || sh \"$f\" || exit 1\ndone\n",
+	},
+	check: "sh all_test.sh",
+	tools: `"Bash(sh total.sh:*)", "Bash(sh shipping.sh:*)", "Bash(sh invoice.sh:*)", ` +
+		`"Bash(sh total_test.sh)", "Bash(sh shipping_test.sh)", "Bash(sh invoice_test.sh)", "Bash(sh all_test.sh)"`,
+	limits: "attempts: 2\nattempt_minutes: 4\ncheck_minutes: 1\ngoal_minutes: 15\nparallel: 2\n",
+	most:   1,
+	prints: map[string]string{
+		"total.sh 250 3": "750", "shipping.sh 9": "500", "shipping.sh 10": "0",
+		"invoice.sh 250 3": "1250", "invoice.sh 100 10": "1000",
+	},
+}
+
 // The same with a program that stands in for the agent.
 func TestFromIssue_StandIns(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
 	script := `#!/bin/sh
 case $(cat) in
 *'"goal": '*)
@@ -207,34 +260,65 @@ esac
 echo '{"type":"result","subtype":"success","total_cost_usd":0.01}'
 echo '{"type":"turn.completed"}'
 `
+	env := standIn(t, script)
+	fromIssue(t, total, "claude", true, env)
+	fromIssue(t, total, "codex", false, env)
+}
+
+func TestFromIssue_SeveralTasksStandIn(t *testing.T) {
+	t.Parallel()
+	fromIssue(t, invoice, "claude", true, standIn(t, `#!/bin/sh
+goal=.draoi/goals/invoice
+task() { # name, arguments, what it has to print, what to do, more lines
+	mkdir -p $goal/tasks/$1
+	printf -- "---\ncheck: sh $1_test.sh\nexpect_failure: want $3\nproof:\n  - $1_test.sh\nowns:\n  - $1.sh\n$5---\n$4\n" > $goal/tasks/$1/TASK.md
+	echo "[ \"\$(sh $1.sh $2)\" = $3 ] || { echo want $3; exit 1; }" > $1_test.sh
+}
+case $(cat) in
+*'"goal": '*)
+	task total '250 3' 750 'Count all units.'
+	task shipping 10 0 'Make it free from 10 units on.'
+	task invoice '250 3' 1250 'Add the two up.' 'depends_on:\n  - total\n  - shipping\n'
+	printf -- '---\nparallel: 3\n---\nThe goal.\n' > $goal/GOAL.md
+	echo '{"goal":"invoice","size":"large","why":"Three scripts.","split":["total: count.","shipping: free.","invoice: both."]}' > .draoi-plan/draft.json ;;
+*.draoi-plan/questions.json*) echo '{"questions":[]}' > .draoi-plan/questions.json ;;
+*.draoi-plan/misses.json*) echo '{"misses":[]}' > .draoi-plan/misses.json ;;
+*.draoi-review/findings.json*) echo '{"findings": []}' > .draoi-review/findings.json ;;
+*'Count all units'*) echo 'echo $(($1 * $2))' > total.sh ;;
+*'free from 10'*) echo '[ $1 -ge 10 ] && echo 0 || echo 500' > shipping.sh ;;
+*'Add the two up'*) echo 'echo $(($(sh total.sh $1 $2) + $(sh shipping.sh $2)))' > invoice.sh ;;
+esac
+echo '{"type":"result","subtype":"success","total_cost_usd":0.01}'
+`))
+}
+
+// standIn returns a PATH on which script is both agents.
+func standIn(t *testing.T, script string) string {
+	t.Helper()
+	dir := t.TempDir()
 	for _, program := range []string{"claude", "codex"} {
 		// Written by a child: see TestFailure11_KilledAndResumed.
 		if out, err := exec.Command("sh", "-c", `printf %s "$1" > "$0" && chmod 755 "$0"`, filepath.Join(dir, program), script).CombinedOutput(); err != nil {
 			t.Fatalf("%v\n%s", err, out)
 		}
 	}
-	env := "PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH")
-	fromIssue(t, "claude", true, env)
-	fromIssue(t, "codex", false, env)
+	return "PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH")
 }
 
-// fromIssue has agent plan a tiny issue and approves the draft. If build, agent then does
+// fromIssue has agent plan is and approves the draft. If build, agent then does
 // the work. It requires what has to be true of any good plan and work.
-func fromIssue(t *testing.T, agent string, build bool, env ...string) {
+func fromIssue(t *testing.T, is tiny, agent string, build bool, env ...string) {
 	t.Helper()
 	root := t.TempDir()
 	for _, name := range []string{"XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"} {
 		env = append(env, name+"="+t.TempDir())
 	}
-	config := `{"agent": "codex", "check": "sh total_test.sh"}`
+	config := `{"agent": "codex", "check": "` + is.check + `"}`
 	if agent == "claude" {
-		config = `{"agent": "claude", "model": "haiku", "check": "sh total_test.sh", "allowed_tools": ["Bash(sh total.sh:*)", "Bash(sh total_test.sh)"]}`
+		config = `{"agent": "claude", "model": "haiku", "check": "` + is.check + `", "allowed_tools": [` + is.tools + `]}`
 	}
-	for path, content := range map[string]string{
-		"total.sh":           "# Prints what $2 units cost, at $1 cents each.\necho $(($1))\n",
-		"total_test.sh":      "got=$(sh total.sh 250 1)\n[ \"$got\" = 250 ] || { echo \"total 250 1: got '$got', want 250\"; exit 1; }\n",
-		".draoi/config.json": config,
-	} {
+	write(t, filepath.Join(root, ".draoi/config.json"), config)
+	for path, content := range is.files {
 		write(t, filepath.Join(root, path), content)
 	}
 	git(t, root, "init", "-q", "-b", "main")
@@ -247,7 +331,11 @@ func fromIssue(t *testing.T, agent string, build bool, env ...string) {
 
 	// A yes to what runs, and an answer to each of at most five questions.
 	typed := "y\n" + strings.Repeat("You decide, keep it as small as possible\n", 5)
-	code, _, out := plannedWith(t, env, root, "", typed, `The total is wrong for an order of more than one unit: "sh total.sh 250 3" prints 250.`)
+	args := []string{is.text}
+	if is.large {
+		args = []string{"--large", is.text}
+	}
+	code, _, out := plannedWith(t, env, root, "", typed, args...)
 	if code != 0 {
 		t.Fatalf("draoi plan: exit %d", code)
 	}
@@ -274,9 +362,22 @@ func fromIssue(t *testing.T, agent string, build bool, env ...string) {
 		}
 	}
 
-	// As a person might, so that a run cannot cost much.
+	most := is.most
+	if is.large {
+		if len(g.Tasks) < 2 || !slices.ContainsFunc(g.Tasks, func(t contract.Task) bool { return len(t.DependsOn) > 0 }) {
+			t.Errorf("not several tasks of which one waits for others: %+v", g.Tasks)
+		}
+		_, cost, _ := strings.Cut(out, "\nTotal cost: $") // not there if it says "at least"
+		cost, _, _ = strings.Cut(cost, "\n")
+		planned, err := strconv.ParseFloat(cost, 64)
+		if most -= planned; err != nil || most < 0.25 {
+			t.Fatalf("the plan cost %q, which leaves too little of $%.2f for a run", cost, is.most)
+		}
+	}
 	goal := filepath.Join(root, ".draoi/goals", id, "GOAL.md")
-	write(t, goal, strings.Replace(string(readFile(t, goal)), "---\n", "---\nattempts: 2\nattempt_minutes: 4\ngoal_minutes: 10\nbudget_usd: 0.50\n", 1))
+	_, text, _ := strings.Cut(string(readFile(t, goal)), "---\n")
+	text = regexp.MustCompile(`(?m)^parallel:.*\n`).ReplaceAllString(text, "") // the planner may set it
+	write(t, goal, fmt.Sprintf("---\n%sbudget_usd: %.2f\n%s", is.limits, most, text))
 	command := func(args ...string) *exec.Cmd {
 		cmd := exec.Command(bin, args...)
 		cmd.Dir, cmd.Env = root, append(os.Environ(), env...)
@@ -297,10 +398,20 @@ func fromIssue(t *testing.T, agent string, build bool, env ...string) {
 		t.Fatalf("run: %v. If the goal is blocked, that can be the agent's doing: see the report above", err)
 	}
 	git(t, root, "checkout", "-qf", "draoi/"+id)
-	if out, err := command("verify", id).CombinedOutput(); err != nil {
-		t.Errorf("the branch does not pass: %v\n%s", err, out)
+	checked, err := command("verify", id).CombinedOutput()
+	if err != nil {
+		t.Errorf("the branch does not pass: %v\n%s", err, checked)
 	}
-	if out, err := exec.Command("sh", filepath.Join(root, "total.sh"), "250", "3").Output(); err != nil || strings.TrimSpace(string(out)) != "750" {
-		t.Errorf("total.sh 250 3 prints %q, %v", out, err)
+	for _, task := range g.Tasks {
+		if passed := "check of task " + task.ID + ": passed\n"; g.Large() && !strings.Contains(string(checked), passed) {
+			t.Errorf("no %q in:\n%s", passed, checked)
+		}
+	}
+	for args, want := range is.prints {
+		cmd := exec.Command("sh", strings.Fields(args)...)
+		cmd.Dir = root
+		if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != want {
+			t.Errorf("sh %s prints %q, %v; want %s", args, out, err, want)
+		}
 	}
 }
