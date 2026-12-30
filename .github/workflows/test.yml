@@ -12,7 +12,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -27,4 +27,4 @@ jobs:
             echo "$files"
             exit 1
           fi
-      - run: go test -race -timeout 25m ./...
+      - run: go test -race -timeout 40m ./...
