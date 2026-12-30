@@ -156,7 +156,7 @@ func TestPlan_LargeBadDraft(t *testing.T) {
 		"split": {nil, sayLarge("large", `"page: x","log: x","log: y","web: x","Store, and more"`),
 			[]string{"it lacks task store", "log is there twice", "there is no task web", `does not begin with the name of a task and a colon: Store, and more`}, 3},
 		"split in the wrong order": {nil, sayLarge("large", `"page: x","log: x","store: x"`), []string{"page waits for store, so it comes after it."}, 3},
-		"says small":               {nil, sayLarge("small", ""), []string{"draft.json says that the goal is small, but " + webDir + "/tasks has 3 tasks: log, page, store.", "Delete all but one of these folders, or say that the size is large."}, 3},
+		"says small":               {nil, sayLarge("small", ""), []string{"draft.json says that the goal is small, but " + webDir + "/tasks has 3 tasks: log, page, store.", "Delete all but one of these folders, and take them out of `depends_on`, or say that the size is large."}, 3},
 		"one task": {[]func(string){func(dir string) {
 			os.RemoveAll(filepath.Join(dir, webDir, "tasks/page"))
 			os.RemoveAll(filepath.Join(dir, webDir, "tasks/log"))
@@ -164,7 +164,7 @@ func TestPlan_LargeBadDraft(t *testing.T) {
 		"nine tasks": {[]func(string){add(map[string]string{"t4": "", "t5": "", "t6": "", "t7": "", "t8": "", "t9": ""})}, nil,
 			[]string{"at least 9 tasks, and a plan can have at most 8. Why the planner wants several:\n  | Two parts.\n  | It would be split into:\n  | store: Keep sessions."}, 0},
 		"a renamed task left its folder": {[]func(string){add(map[string]string{"old": ""})}, nil,
-			[]string{"it lacks task old. Name each task there, or delete its folder if it is left from an earlier draft."}, 4},
+			[]string{"it lacks task old. Name each task there, or delete its folder if it is left from an earlier draft, and take it out of `depends_on`."}, 4},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -256,7 +256,7 @@ func TestPlan_Size(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, told, _ := strings.Cut(p.prompts[3], "\n## An earlier try\n")
-		wantAll(t, told, "  | "+one+", but "+webDir+"/tasks has 3 tasks: log, page, store. Delete all but one of these folders.\n")
+		wantAll(t, told, "  | "+one+", but "+webDir+"/tasks has 3 tasks: log, page, store. Delete all but one of these folders, and take them out of `depends_on`.\n")
 		lacks(t, told, "this is a large goal", "Two parts.")
 		lacks(t, out, "\nBaseline of task ")
 	})

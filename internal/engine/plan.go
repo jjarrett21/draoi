@@ -553,7 +553,7 @@ func (p *planner) proveLarge(ctx context.Context, tasks, changed []string, other
 		several += "\nIt would be split into:\n" + split
 	}
 	// An earlier draft can have left folders, as the planner works on in the same worktree.
-	folders := fmt.Sprintf("%s has %d tasks: %s. Delete all but one of these folders", dir, len(tasks), some(tasks))
+	folders := fmt.Sprintf("%s has %d tasks: %s. Delete all but one of these folders, and take them out of `depends_on`", dir, len(tasks), some(tasks))
 	switch {
 	case p.req.Small && large:
 		return "The person asked for one task, and this is a large goal. " + several, nil
@@ -663,7 +663,7 @@ func (p *planner) wrongSplit(g contract.Goal, tasks []string) string {
 	for _, id := range tasks {
 		if !slices.Contains(ids, id) {
 			wrong = append(wrong, "it lacks task "+name(id))
-			hint = " Name each task there, or delete its folder if it is left from an earlier draft."
+			hint = " Name each task there, or delete its folder if it is left from an earlier draft, and take it out of `depends_on`."
 		}
 	}
 	if len(wrong) == 0 {
