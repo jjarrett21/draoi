@@ -723,15 +723,14 @@ func TestPurse_Shares(t *testing.T) {
 	}
 
 	// One spent more than its share, so that the others hold all there is.
-	first, _ := p.reserve()
-	second, _ := p.reserve()
+	first, _, _, _ := p.claim(ctx)
+	second, _, _, _ := p.claim(ctx)
 	p.settle(first, agent.Result{CostUSD: 7, CostKnown: true})
-	if _, ok := p.reserve(); ok {
-		t.Fatal("the money of another is given out")
-	}
 	stopped, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, _, _, err := p.claim(stopped); !errors.Is(err, context.Canceled) {
+	if _, _, ok, err := p.claim(stopped); ok {
+		t.Fatal("the money of another is given out")
+	} else if !errors.Is(err, context.Canceled) {
 		t.Errorf("a wait outlasts its context: %v", err)
 	}
 	got := make(chan float64)

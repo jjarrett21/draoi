@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -98,11 +99,13 @@ func TestPurse_SharedMoney(t *testing.T) {
 	t.Parallel()
 	p := newPurse(standard(), contract.Goal{GoalTimeout: time.Hour, BudgetUSD: 5})
 	p.earlier(0, 1)
+	now, cancel := context.WithCancel(context.Background())
+	cancel() // so that no claim waits
 	var mu sync.Mutex
 	held := 0
 	together(8, func(int) {
 		for range 100 {
-			share, ok := p.reserve()
+			share, _, ok, _ := p.claim(now)
 			p.spent()
 			if !ok {
 				continue
@@ -117,15 +120,15 @@ func TestPurse_SharedMoney(t *testing.T) {
 		}
 	})
 
-	first, _ := p.reserve()
-	if share, ok := p.reserve(); ok || share != 0 {
+	first, _, _, _ := p.claim(now)
+	if share, _, ok, _ := p.claim(now); ok || share != 0 {
 		t.Errorf("$%v is given out twice", share)
 	}
 	if limit, _ := p.spent(); limit != "" {
 		t.Errorf("reserved money ends the run: %s", limit)
 	}
 	p.settle(first, agent.Result{CostUSD: 1, CostKnown: true})
-	if share, ok := p.reserve(); !ok || share != 3 {
+	if share, _, ok, _ := p.claim(now); !ok || share != 3 {
 		t.Errorf("left $%v, %v", share, ok)
 	} else {
 		p.settle(share, agent.Result{CostUSD: 10, CostKnown: true}) // more than it had
@@ -133,11 +136,11 @@ func TestPurse_SharedMoney(t *testing.T) {
 	if limit, _ := p.spent(); limit != "budget_usd" {
 		t.Errorf("limit = %q with the money gone", limit)
 	}
-	if _, ok := p.reserve(); ok {
+	if _, _, ok, _ := p.claim(now); ok {
 		t.Error("an agent may start with no money left")
 	}
 	p.bound(contract.Goal{GoalTimeout: time.Hour})
-	if share, ok := p.reserve(); !ok || share != 0 {
+	if share, _, ok, _ := p.claim(now); !ok || share != 0 {
 		t.Errorf("no budget_usd gives $%v, %v", share, ok)
 	}
 }

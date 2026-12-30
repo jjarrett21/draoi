@@ -334,9 +334,9 @@ func (p *purse) share(places int) {
 	p.places, p.most = places, max(p.most, places)
 }
 
-// claim is reserve for an agent that waits, no longer than ctx, while others hold money and
-// too little is free. part is that the goal has more than the share, so that an agent which
-// uses it up has not used up the goal's.
+// claim sets aside what one agent may spend until settle: see take. While others hold money
+// and too little is free it waits, no longer than ctx. part is that the goal has more than the
+// share, so that an agent which uses it up has not used up the goal's.
 func (p *purse) claim(ctx context.Context) (share float64, part, ok bool, err error) {
 	for {
 		p.mu.Lock()
@@ -359,16 +359,9 @@ func (p *purse) claim(ctx context.Context) (share float64, part, ok bool, err er
 	}
 }
 
-// reserve sets aside what one agent may spend until settle: an equal share for each place
-// that is free of what is left, so all of it if there is one place. 0 with ok is no limit.
-// Without ok nothing is left, or others hold it or nearly all, and the agent may not start.
-func (p *purse) reserve() (share float64, ok bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.take()
-}
-
-// take is reserve for one that has the lock.
+// take gives an equal share for each place that is free of what is left, so all of it if
+// there is one place. 0 with ok is no limit. Without ok nothing is left, or others hold it or
+// nearly all, and the agent may not start. The caller has the lock.
 func (p *purse) take() (share float64, ok bool) {
 	if p.g.BudgetUSD <= 0 {
 		return 0, true
