@@ -76,7 +76,32 @@ func (r *run) report(outcome Outcome, failed error) error {
 		commit = r.branch.at()
 	}
 	r.reportRequirements(&b, commit)
+	r.reportChecks(&b)
+	r.reportArtifacts(&b)
+	r.reportAttempts(&b)
+	if outcome == Blocked || outcome == OutOfBudget {
+		r.reportFailure(&b)
+	}
+	r.reportReviews(&b)
 
+	fmt.Fprintf(&b, "\n## Time and cost\nTime: %s since approval\nCost: %s\n", r.spentTime(), r.spentMoney())
+	return replace(r.s.ReportPath(), b.String())
+}
+
+func (w *whole) spentTime() time.Duration {
+	return time.Duration(w.purse.elapsed() * float64(time.Second)).Round(time.Second)
+}
+
+func (r *run) spentMoney() string {
+	cost, partly := cost(r.st)
+	cost += partly
+	if r.g.BudgetUSD > 0 && unpriced(r.st) {
+		cost += "\nBudget: budget_usd is set" + unenforced
+	}
+	return cost
+}
+
+func (r *run) reportChecks(b *strings.Builder) {
 	b.WriteString("\n## Checks\n")
 	for _, c := range r.checks {
 		result := "failed"
@@ -90,48 +115,39 @@ func (r *run) report(outcome Outcome, failed error) error {
 		if c.log != "" {
 			log = name(c.log)
 		}
-		fmt.Fprintf(&b, "- %s: %s\n", c.title, result)
+		fmt.Fprintf(b, "- %s: %s\n", c.title, result)
 		if c.ev.Kind != "finding" { // a script can be long, and is shown with its finding
-			fmt.Fprintf(&b, "  command: %s\n", name(c.ev.Command))
+			fmt.Fprintf(b, "  command: %s\n", name(c.ev.Command))
 		}
-		fmt.Fprintf(&b, "  commit: %s\n  exit code: %d\n  log: %s\n", c.ev.Commit, c.ev.ExitCode, log)
+		fmt.Fprintf(b, "  commit: %s\n  exit code: %d\n  log: %s\n", c.ev.Commit, c.ev.ExitCode, log)
 	}
 	if len(r.checks) == 0 {
 		b.WriteString("None were run.\n")
 	}
+}
 
-	r.reportArtifacts(&b)
-
-	fmt.Fprintf(&b, "\n## Attempts\nLast attempt number: %d. Failed since %s: %d.\n", r.st.LastNumber(), since(r.st), r.st.Counted)
+func (r *run) reportAttempts(b *strings.Builder) {
+	fmt.Fprintf(b, "\n## Attempts\nLast attempt number: %d. Failed since %s: %d.\n", r.st.LastNumber(), since(r.st), r.st.Counted)
 	if r.note != "" {
-		fmt.Fprintln(&b, r.note)
+		fmt.Fprintln(b, r.note)
 	}
 	for _, t := range r.tries {
-		fmt.Fprintf(&b, "- attempt %d: %s\n  agent: %s", t.n, t.result, name(t.agent))
+		fmt.Fprintf(b, "- attempt %d: %s\n  agent: %s", t.n, t.result, name(t.agent))
 		if t.n == r.st.KeptAs { // so no agent ran under its number
 			b.WriteString(", before the approval\n")
 		} else {
-			fmt.Fprintf(&b, "\n  agent log: %s\n", name(filepath.Join(r.s.AttemptDir(r.task.ID, t.n), "agent.log")))
+			fmt.Fprintf(b, "\n  agent log: %s\n", name(filepath.Join(r.s.AttemptDir(r.task.ID, t.n), "agent.log")))
 		}
 		if t.why != "" {
 			b.WriteString(block([]byte(t.why)))
 		}
 	}
-	if (outcome == Blocked || outcome == OutOfBudget) && r.st.LastFailure != "" {
-		fmt.Fprintf(&b, "\n## Last failure\n%s", block([]byte(r.st.LastFailure)))
+}
+
+func (r *run) reportFailure(b *strings.Builder) {
+	if r.st.LastFailure != "" {
+		fmt.Fprintf(b, "\n## Last failure\n%s", block([]byte(r.st.LastFailure)))
 	}
-
-	r.reportReviews(&b)
-
-	cost, partly := cost(r.st)
-	cost += partly
-	if r.g.BudgetUSD > 0 && unpriced(r.st) {
-		cost += "\nBudget: budget_usd is set" + unenforced
-	}
-	fmt.Fprintf(&b, "\n## Time and cost\nTime: %s since approval\nCost: %s\n",
-		time.Duration(r.purse.elapsed()*float64(time.Second)).Round(time.Second), cost)
-
-	return replace(r.s.ReportPath(), b.String())
 }
 
 // notes writes what a run saw change outside the tasks' own work.
@@ -173,19 +189,19 @@ func cost(st store.TaskState) (amount, note string) {
 
 // merge is how to take accepted work. git refuses to merge over the untracked or
 // edited files that the branch holds too, so those are committed first, alone.
-func (r *run) merge() string {
+func (w *whole) merge() string {
 	files := ".draoi/.gitignore .draoi/config.json"
-	if _, err := lstat(r.repo.Root, ".draoi/DOGMA.md"); err == nil {
+	if _, err := lstat(w.repo.Root, ".draoi/DOGMA.md"); err == nil {
 		files += " .draoi/DOGMA.md"
 	}
-	files += " .draoi/goals/" + r.g.ID
-	for _, p := range r.g.ProofFiles() {
+	files += " .draoi/goals/" + w.g.ID
+	for _, p := range w.g.ProofFiles() {
 		files += " '" + strings.ReplaceAll(p, "'", `'\''`) + "'"
 	}
 	return fmt.Sprintf(`look over branch draoi/%[1]s, then merge it, at the top of the repo. The goal's files have to be committed first; if git finds nothing to commit, go on. git also refuses to merge while anything is staged, so commit or stash any other work that is staged before the last step:
   git add -- %[2]s
   git commit -m "Goal %[1]s" -- %[2]s
-  git merge draoi/%[1]s`, r.g.ID, Visible(files))
+  git merge draoi/%[1]s`, w.g.ID, Visible(files))
 }
 
 // brief is a on one line.
@@ -203,18 +219,29 @@ func brief(a contract.Agent) string {
 
 // retry is what to do about a blocked goal.
 func (r *run) retry() string {
-	waive := ""
 	read := "read why in REPORT.md, change the task or the checks"
 	if r.st.Status == store.Blocked && r.st.LastFindings != "" {
 		read = "read the findings in REPORT.md, change the task so that it says what to do about them"
-		if ids := against(r.reviews, r.st.Attempt); len(ids) > 0 {
-			waive = fmt.Sprintf("; or, if a finding is wrong, run \"draoi waive %s %s\"", r.g.ID, ids[0])
-			if len(ids) > 1 {
-				waive += ", and the same for " + names(ids[1:])
-			}
+	}
+	return fmt.Sprintf("%s, then run \"draoi approve %s\" to try again%s", read, r.g.ID, r.waivable(r))
+}
+
+// waivable is how to waive what blocks the last attempt of each of rs, or "" if no finding does.
+func (w *whole) waivable(rs ...*run) string {
+	var ids []string
+	for _, r := range rs {
+		if r.st.Status == store.Blocked && r.st.LastFindings != "" {
+			ids = append(ids, r.ids(against(r.reviews, r.st.Attempt))...)
 		}
 	}
-	return fmt.Sprintf("%s, then run \"draoi approve %s\" to try again%s", read, r.g.ID, waive)
+	if len(ids) == 0 {
+		return ""
+	}
+	waive := fmt.Sprintf("; or, if a finding is wrong, run \"draoi waive %s %s\"", w.g.ID, ids[0])
+	if len(ids) > 1 {
+		waive += ", and the same for " + names(ids[1:])
+	}
+	return waive
 }
 
 // needsApproval is an error that only approving the goal again clears.

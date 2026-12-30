@@ -1672,43 +1672,6 @@ func everything(t *testing.T, root string) string {
 	return b.String()
 }
 
-func TestLargeGoalIsRefused(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	var out strings.Builder
-	yes := func() *strings.Reader { return strings.NewReader("y\n") }
-	commands := map[string]func(root string) error{
-		"status": func(root string) error { return Status(root, "g", contract.Personal{}, &out) },
-		"verify": func(root string) error {
-			_, err := Verify(ctx, root, "g", &out)
-			return err
-		},
-		"waive": func(root string) error { return Waive(ctx, root, "g", "1-1", yes(), &out) },
-	}
-	fresh, marker := newRepo(t)
-	ran := approved(t, goal{}, good)
-	mustRun(t, ran, Accepted, 1)
-	for _, root := range []string{fresh, ran} {
-		write(t, filepath.Join(root, ".draoi/goals/g/tasks/u/TASK.md"), strings.Replace(task("Make more."), "src/", "more/", 1))
-		before := everything(t, root)
-		for name, command := range commands {
-			err := command(root)
-			if !errors.Is(err, ErrNeedsApproval) || err.Error() != "goal g has 2 tasks: goals with several tasks are not supported yet" {
-				t.Errorf("%s: %v", name, err)
-			}
-			if now := everything(t, root); now != before || out.Len() > 0 {
-				t.Errorf("%s did something. It said %q. Files before:\n%s\nand now:\n%s", name, out.String(), before, now)
-				before = now
-				out.Reset()
-			}
-		}
-	}
-	notRun(t, marker)
-	for _, command := range []string{"status", "verify"} {
-		wantExit(t, draoi(t, ran, command, "g"), 2, "not supported yet")
-	}
-}
-
 // A goal with several tasks is no trouble for another goal, or for doctor.
 func TestLargeGoalElsewhere(t *testing.T) {
 	t.Parallel()

@@ -29,8 +29,6 @@ const (
 	Accepted    Outcome = "accepted"
 	Blocked     Outcome = "blocked"
 	OutOfBudget Outcome = "out_of_budget"
-	// Every task of a goal with several has joined, but nothing has judged the whole yet.
-	Unchecked Outcome = "unchecked"
 )
 
 // limits is what a command goes by. Tests pass their own, so that they need not wait
@@ -39,7 +37,7 @@ type limits struct {
 	attempt, check, goal func(contract.Goal) time.Duration
 	plan                 time.Duration // of one start of the planner
 	skipped              int           // how many attempt numbers in a row may have a ref already
-	step                 func()        // called after each thing that a join saves
+	step                 func()        // called after each thing that a join, the last checks or the end of a run save
 }
 
 func standard() limits {
@@ -90,6 +88,7 @@ type run struct {
 	held     bool              // the goal branch holds work that passed the task check
 	judging  bool              // a resume is judging an attempt that approving would drop
 	dir      string            // the current attempt's worktree, which may be gone
+	from     string            // of the last checks: where the change begins that the person would merge
 	limit    string            // the GOAL.md limit that ended the run
 	note     string            // what an earlier run left that the report should mention
 
@@ -732,7 +731,13 @@ func (r *run) baseline(ctx context.Context) (Outcome, error) {
 	return "", nil
 }
 
-func (r *run) attemptRefs() string { return "refs/draoi/" + r.g.ID + "/" + r.task.ID }
+func (r *run) attemptRefs() string {
+	task := r.task.ID
+	if r.isFinal() {
+		task = "_final" // no part of a ref may start with a dot
+	}
+	return "refs/draoi/" + r.g.ID + "/" + task
+}
 
 func (r *run) attemptRef(n int) string { return r.attemptRefs() + "/" + strconv.Itoa(n) }
 
@@ -1022,12 +1027,8 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 	}
 	v = verdict{}
 	if r.team == nil { // the work of one of several tasks is not the whole goal
-		ev, v, err = r.judge(ctx, "goal", "goal check", r.g.Check, commit, filepath.Join(dir, "goal.log"))
-		switch {
-		case v.why != "":
+		if v, err = r.goalCheck(ctx, n, commit); v.why != "" {
 			r.proven = false
-		case err == nil: // a check that changed the settings proves nothing
-			r.goalEv = ev
 		}
 	}
 	// resume has seen to it that work which the branch holds has a review.
@@ -1035,6 +1036,20 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 		return v, err
 	}
 	v.log.Close()
+	return r.reviewed(ctx, n, commit, tree)
+}
+
+func (r *run) goalCheck(ctx context.Context, n int, commit string) (verdict, error) {
+	ev, v, err := r.judge(ctx, "goal", "goal check", r.g.Check, commit, filepath.Join(r.s.AttemptDir(r.task.ID, n), "goal.log"))
+	if err == nil && v.why == "" { // a check that changed the settings proves nothing
+		r.goalEv = ev
+	}
+	return v, err
+}
+
+// reviewed has attempt n's commit, whose tree is tree and which passed its checks, reviewed,
+// unless a person's waivers spare it that.
+func (r *run) reviewed(ctx context.Context, n int, commit, tree string) (verdict, error) {
 	// Saved in either case before the branch moves, as a check can have written over it.
 	if i := r.spares(commit); i >= 0 {
 		rv := r.reviews.List[i]
@@ -1293,22 +1308,26 @@ func (r *run) fail(v verdict, tree string, timedOut bool) (Outcome, error) {
 func (r *run) say(format string, args ...any) {
 	text := strings.TrimSuffix(fmt.Sprintf(format, args...), "\n")
 	if r.team != nil && text != "" {
-		lead := "[" + r.task.ID + "] "
+		lead := "[" + r.label() + "] "
 		text = lead + strings.ReplaceAll(text, "\n", "\n"+lead)
 	}
 	r.out.say("%s", text)
 }
 
 func (r *run) save() error {
-	r.st.ElapsedSec = r.purse.elapsed()
-	err := r.s.SaveTask(r.task.ID, r.st)
+	var err error
+	if !r.isFinal() { // which is saved below, with all that was spent
+		r.st.ElapsedSec = r.purse.elapsed()
+		err = r.s.SaveTask(r.task.ID, r.st)
+	}
 	r.recMu.Lock()
 	defer r.recMu.Unlock()
 	if t := r.team; t != nil {
 		// Read under the lock, so that no lane saves an older total over a newer one.
-		t.final.ElapsedSec, t.final.CostUSD = r.purse.total()
-		t.final.CostKnown = t.final.CostUSD > 0
-		err = errors.Join(err, t.s.SaveTask(store.Final, t.final))
+		all := &t.final.st
+		all.ElapsedSec, all.CostUSD = r.purse.total()
+		all.CostKnown = all.CostUSD > 0
+		err = errors.Join(err, t.s.SaveTask(store.Final, *all))
 	}
 	return errors.Join(err, r.s.SaveRecord(r.rec))
 }

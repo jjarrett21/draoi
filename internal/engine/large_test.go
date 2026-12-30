@@ -29,7 +29,8 @@ const waitScript = `wait_for() { for f in "$@"; do i=0; while [ ! -e "$f" ]; do 
 `
 
 // squad is the agents of a goal with several tasks: a script for each attempt at each task,
-// the last one also for all later attempts. "a review" is what reviews a.
+// the last one also for all later attempts. "a review" is what reviews a, and "final review"
+// what reviews all of it, which finds nothing if it has no script.
 type squad struct {
 	scripts map[string][]string
 	cost    func(task string, r agent.Request) (agent.Result, error) // after the script, unless nil
@@ -46,6 +47,12 @@ func (c *squad) Run(ctx context.Context, r agent.Request) (agent.Result, error) 
 			who = name
 		}
 	}
+	list := c.scripts[who]
+	if strings.Contains(r.Prompt, "\nEach task was reviewed alone") {
+		if who, list = "final review", c.scripts["final review"]; list == nil {
+			list = []string{"echo '{\"findings\": []}' > " + findingsFile}
+		}
+	}
 	if who == "" {
 		return agent.Result{}, fmt.Errorf("no script for this prompt:\n%s", r.Prompt)
 	}
@@ -54,7 +61,6 @@ func (c *squad) Run(ctx context.Context, r agent.Request) (agent.Result, error) 
 		c.prompts = map[string][]string{}
 	}
 	c.prompts[who] = append(c.prompts[who], r.Prompt)
-	list := c.scripts[who]
 	script := list[min(len(c.prompts[who]), len(list))-1]
 	c.mu.Unlock()
 	a, err := agent.New(contract.Agent{Name: "fake", Use: "fake", FakeScript: []string{waitScript + script}})
@@ -194,6 +200,12 @@ func sound(t *testing.T, root string, want ...string) []store.Join {
 			t.Errorf("state of %s: %+v", one.Task, st)
 		}
 	}
+	if len(g.Proof) > 0 && taskState(t, root, store.Final).Status == store.Accepted {
+		if git(t, root, "rev-parse", goalBranch+"^") != at {
+			t.Errorf("the goal's proof is not on top of %s", at)
+		}
+		at = tip(t, root)
+	}
 	if tip(t, root) != at || recordedTip(t, root) != at {
 		t.Errorf("the branch is at %s, recorded %s, the last join at %s", tip(t, root), recordedTip(t, root), at)
 	}
@@ -227,16 +239,13 @@ func TestLarge_RunsInParallel(t *testing.T) {
 			return "touch " + dir + "/" + me + "-here; wait_for " + dir + "/" + other + "-here\n" + makes(me)
 		}
 		outcome, out, err := runLarge(t, context.Background(), root, dir, &squad{scripts: map[string][]string{"a": {meet("a", "b")}, "b": {meet("b", "a")}}})
-		endsAs(t, outcome, Unchecked, err)
+		endsAs(t, outcome, Accepted, err)
 		sound(t, root, "a", "b")
-		wantAll(t, out, "[a] Starting\n", "[b] Starting\n", "[a] Attempt 1\n", "[b] Done: its work is on branch draoi/g, commit ", "\nOutcome: unchecked\n")
-		if r := report(t, root); saysAccepted(r) || !strings.Contains(r, "nothing has checked it as a whole") {
-			t.Errorf("report:\n%s", r)
-		}
+		wantAll(t, out, "[a] Starting\n", "[b] Starting\n", "[a] Attempt 1\n", "[b] Done: its work is on branch draoi/g, commit ", "\nOutcome: accepted\n")
 		// All of it stays accepted, and there is nothing left to do, also after an approval.
 		for range 2 {
 			outcome, _, err = runLarge(t, context.Background(), root, dir, &squad{})
-			endsAs(t, outcome, Unchecked, err)
+			endsAs(t, outcome, Accepted, err)
 			sound(t, root, "a", "b")
 			mustApprove(t, root)
 		}
@@ -248,7 +257,7 @@ func TestLarge_RunsInParallel(t *testing.T) {
 			return []string{"mkdir " + dir + "/alone || exit 8\nsleep 0.05\n" + makes(me) + "rmdir " + dir + "/alone\n"}
 		}
 		outcome, out, err := runLarge(t, context.Background(), root, dir, &squad{scripts: map[string][]string{"a": alone("a"), "b": alone("b"), "c": alone("c")}})
-		endsAs(t, outcome, Unchecked, err)
+		endsAs(t, outcome, Accepted, err)
 		sound(t, root, "a", "b", "c")
 		wantAll(t, out, "[b] Waiting for a free place\n")
 	})
@@ -262,7 +271,7 @@ func TestLarge_DependsOn(t *testing.T) {
 		"b": {"test -f a/done && test -f a_test.sh && test -e " + dir + "/a-Done || exit 8\n" + makes("b")},
 	}}
 	outcome, out, err := runLarge(t, context.Background(), root, dir, c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	if list := sound(t, root, "a", "b"); list[0].Task != "a" {
 		t.Errorf("order: %+v", list)
 	}
@@ -293,7 +302,7 @@ func TestLarge_BreakTogether(t *testing.T) {
 				},
 			}}
 			outcome, out, err := runLarge(t, context.Background(), root, dir, c)
-			endsAs(t, outcome, Unchecked, err)
+			endsAs(t, outcome, Accepted, err)
 			list := sound(t, root, "a", "b")
 			if c.starts("b") != 2 || list[1].Attempt != 2 {
 				t.Fatalf("b started %d times: %+v", c.starts("b"), list)
@@ -317,7 +326,7 @@ func TestLarge_OwnCheckFailsAfterReplay(t *testing.T) {
 	})
 	c := &squad{scripts: map[string][]string{"a": {makes("a")}, "b": {"wait_for " + dir + "/a-Done\n" + makes("b"), "touch b/ready"}}}
 	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	sound(t, root, "a", "b")
 	wantAll(t, c.prompt(t, "b", 1), "on top of the work of other tasks (a)", "  | b is not ready for a\n")
 	if st := taskState(t, root, "b"); st.Attempt != 2 || st.Counted != 1 {
@@ -336,7 +345,7 @@ func TestLarge_JoinedOneAtATime(t *testing.T) {
 	}
 	c := &squad{scripts: scripts}
 	outcome, out, err := runLarge(t, context.Background(), root, dir, c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	list := sound(t, root, "a", "b", "c", "d")
 	if n := strings.Count(out, "Joining attempt 1 on top of"); n != 3 {
 		t.Errorf("%d replays", n)
@@ -375,7 +384,7 @@ func TestLarge_Conflict(t *testing.T) {
 		"b": {"wait_for " + dir + "/a-Done\n" + makes("b") + "echo x > lib", "test -f lib/a && test ! -e b/done || exit 8\n" + makes("b")},
 	}}
 	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	sound(t, root, "a", "b")
 	wantAll(t, c.prompt(t, "b", 1), "the work conflicts with that of other tasks, which joined first (a). Both changed: lib")
 }
@@ -396,7 +405,7 @@ func TestLarge_ProofExtendsATest(t *testing.T) {
 		"b": {"test \"$(cat a_test.sh)\" = 'echo old' || exit 8\n" + makes("b")},
 	}}
 	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	j, err := opened(root).LoadJoined()
 	if err != nil || len(j.List) != 2 {
 		t.Fatalf("%+v, %v", j, err)
@@ -420,7 +429,7 @@ func TestLarge_StuckTaskLeavesOthers(t *testing.T) {
 	endsAs(t, outcome, Blocked, err)
 	sound(t, root, "d")
 	wantAll(t, out, "[a] Taking over: ", "[a] Blocked: ", "[b] Does not start: it needs the work of a, which is blocked\n", "[c] Does not start: it needs the work of a, which is blocked\n")
-	wantAll(t, report(t, root), "Outcome: blocked\n", "\n- a: blocked\n  | ", "\n- b: not started: it needs the work of a", "\n- d: done, commit ")
+	wantAll(t, report(t, root), "Outcome: blocked\n", "\n## Task a\nblocked\n  | ", "\n## Task b\nnot started: it needs the work of a", "\n## Task d\ndone, commit ")
 	if a := taskState(t, root, "a"); a.Status != store.Blocked || !a.Takeover {
 		t.Errorf("a: %+v", a)
 	}
@@ -432,7 +441,7 @@ func TestLarge_StuckTaskLeavesOthers(t *testing.T) {
 	endsAs(t, outcome, Blocked, err)
 	sound(t, root, "d")
 	wantAll(t, out, "[a] Blocked: ", "[c] Does not start: it needs the work of a, which is blocked\n")
-	wantAll(t, report(t, root), "\n- a: blocked\n  | ", "\n- d: done, commit ")
+	wantAll(t, report(t, root), "\n## Task a\nblocked\n  | ", "\n## Task d\ndone, commit ")
 }
 
 func TestLarge_BaselineAtStart(t *testing.T) {
@@ -630,7 +639,7 @@ func TestLarge_KeptTaskStillCounts(t *testing.T) {
 	}
 	c = &squad{scripts: map[string][]string{"b": {makes("b") + "touch b/bad", makes("b")}, "b review": {finds(t)}}}
 	outcome, out, err := runLarge(t, context.Background(), root, t.TempDir(), c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	sound(t, root, "a", "b")
 	wantAll(t, out, "with it, the check of task a does not pass", "[b] Taking over: ")
 	wantAll(t, c.prompt(t, "b", 1), "breaks task a", "  | a cannot stand b/bad\n")
@@ -661,7 +670,7 @@ func TestLarge_Money(t *testing.T) {
 		return agent.Result{CostUSD: 1, CostKnown: true}, nil
 	}
 	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	sound(t, root, "a", "b", "c")
 	if shares["a"][0] != 3 || shares["b"][0] != 3 || shares["c"][0] != 3 {
 		t.Errorf("shares: %v", shares)
@@ -830,7 +839,7 @@ func TestLarge_ReviewerWaitsForMoney(t *testing.T) {
 		return 0.5, nil
 	})
 	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	sound(t, root, "a", "b", "c")
 	for who, shares := range s.shares {
 		if len(shares) != 1 || shares[0] < 1.25 {
@@ -858,7 +867,7 @@ func TestLarge_BuilderWaitsForMoney(t *testing.T) {
 		return 1, nil
 	})
 	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	sound(t, root, "a", "b")
 	if got := s.shares["a"]; len(got) != 2 || got[1] < 1.25 {
 		t.Errorf("a got %v", got)
@@ -885,7 +894,7 @@ func TestLarge_ReviewerCutOffTwice(t *testing.T) {
 		return 0.1, nil
 	})
 	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	sound(t, root, "a", "b")
 	wantAll(t, c.prompt(t, "a", 1), "the review used up its share ($", "also when it was tried once more")
 	if st := taskState(t, root, "a"); st.Counted != 1 || st.Attempt != 2 || c.starts("a review") != 3 {
@@ -910,7 +919,7 @@ func TestLarge_CutOffIsNotNowhere(t *testing.T) {
 		return 0.1, nil
 	})
 	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	sound(t, root, "a", "b")
 	if st := taskState(t, root, "a"); st.Counted != 5 || st.Takeover || st.Attempt != 6 {
 		t.Errorf("a: %+v", st)
@@ -1009,7 +1018,7 @@ func TestLarge_LimitsSinceApproval(t *testing.T) {
 			t.Errorf("after the approval: %+v", st)
 		}
 		outcome, _, err := runLarge(t, context.Background(), root, t.TempDir(), c)
-		endsAs(t, outcome, Unchecked, err)
+		endsAs(t, outcome, Accepted, err)
 		sound(t, root, "a", "b")
 	}
 	t.Run("budget_usd", func(t *testing.T) {
@@ -1127,7 +1136,7 @@ func TestLarge_NotSavedAfterTheMove(t *testing.T) {
 	}
 	tm.fates["a"] = stopped
 	must(tm.report("", err))
-	wantAll(t, report(t, root), "\n- a: done, commit "+work+", attempt 1")
+	wantAll(t, report(t, root), "\n## Task a\ndone, commit "+work+", attempt 1")
 }
 
 // Joined work can keep git from taking the tests of a later task as they are.
@@ -1190,7 +1199,7 @@ func TestLarge_JoinedWorkHitsLaterTests(t *testing.T) {
 			git(t, root, "worktree", "remove", "--force", at)
 			mustApprove(t, root)
 			outcome, _, err = runLarge(t, context.Background(), root, t.TempDir(), &squad{scripts: map[string][]string{"a": {makes("a")}, "b": {makes("b")}, "c": {makes("c") + "echo x > win.txt"}}})
-			endsAs(t, outcome, Unchecked, err)
+			endsAs(t, outcome, Accepted, err)
 		})
 	}
 }
@@ -1221,7 +1230,7 @@ func TestLarge_Interrupt(t *testing.T) {
 	wantAll(t, out, "Interrupted: \"draoi run g\" continues it")
 	c = &squad{scripts: map[string][]string{"b": {makes("b")}, "c": {makes("c")}, "d": {makes("d")}}}
 	outcome, _, err = runLarge(t, context.Background(), root, t.TempDir(), c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	sound(t, root, "a", "b", "c", "d")
 }
 
@@ -1265,7 +1274,7 @@ func TestLarge_InterruptedJoin(t *testing.T) {
 	write(t, filepath.Join(dir, "free"), "")
 	mustApprove(t, root)
 	outcome, _, err = runLarge(t, context.Background(), root, t.TempDir(), &squad{scripts: map[string][]string{"b": {makes("b")}, "c": {makes("c")}, "b review": {finds(t)}, "c review": {finds(t)}}})
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	sound(t, root, "a", "b", "c")
 }
 
@@ -1283,7 +1292,7 @@ func TestLarge_LeftoversOfEveryTask(t *testing.T) {
 				t.Fatal(err)
 			}
 			outcome, _, err := runLarge(t, context.Background(), root, dir, &squad{scripts: map[string][]string{"a": {makes("a")}, "b": {makes("b")}}})
-			endsAs(t, outcome, Unchecked, err)
+			endsAs(t, outcome, Accepted, err)
 			hasStopped(t, pid)
 			if st := taskState(t, root, task); st.PID != 0 {
 				t.Errorf("state: %+v", st)
@@ -1302,7 +1311,7 @@ func TestLarge_FindingOutlastsAFailedJoin(t *testing.T) {
 		"b review": {finds(t, aBug("b/bug is there", "test ! -e b/bug")), finds(t)},
 	}}
 	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	sound(t, root, "a", "b")
 	wantAll(t, c.prompt(t, "b", 2), "breaks task a")
 	wantAll(t, c.prompt(t, "b", 3), "the scripts of earlier findings still fail")
@@ -1317,9 +1326,9 @@ func TestLarge_Program(t *testing.T) {
 	root, _ := largeRepo(t, map[string]string{"a": "", "b": afterA, "c": ""})
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":["for f in *_test.sh; do t=${f%_test.sh}; test -e $t/done || { mkdir -p $t; touch $t/done; }; done"]}`)
 	mustApprove(t, root)
-	wantExit(t, draoi(t, root, "run", "g"), 1, "goal g is unchecked")
+	wantExit(t, draoi(t, root, "run", "g"), 0, "Outcome: accepted")
 	sound(t, root, "a", "b", "c")
-	wantExit(t, draoi(t, root, "run", "g"), 1, "goal g is unchecked")
+	wantExit(t, draoi(t, root, "run", "g"), 0, "Outcome: accepted")
 }
 
 func TestReplay_NamesConflicts(t *testing.T) {

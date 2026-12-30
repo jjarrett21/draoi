@@ -294,11 +294,18 @@ func checkStatus(path string, st Status) error {
 	return fmt.Errorf("%s: unknown status %q", path, st)
 }
 
-// KeepTask returns a function that puts the task's saved state and reviews back, byte
-// for byte as they are now.
-func (s *Store) KeepTask(task string) func() error {
+// KeepTasks returns a function that puts the saved state and reviews of tasks back, byte
+// for byte as they are now, and with several tasks also what has joined.
+func (s *Store) KeepTasks(tasks ...string) func() error {
 	var back []func() error
-	for _, path := range []string{s.stateFile(task), s.reviewsFile(task)} {
+	var paths []string
+	for _, task := range tasks {
+		paths = append(paths, s.stateFile(task), s.reviewsFile(task))
+	}
+	if len(tasks) > 1 {
+		paths = append(paths, s.joinedFile())
+	}
+	for _, path := range paths {
 		was, err := safefile.ReadFile(path, syscall.O_NOFOLLOW)
 		back = append(back, func() error {
 			now, nowErr := safefile.ReadFile(path, syscall.O_NOFOLLOW)
@@ -315,7 +322,13 @@ func (s *Store) KeepTask(task string) func() error {
 			return writeAtomic(path, was, 0o644)
 		})
 	}
-	return func() error { return errors.Join(back[0](), back[1]()) }
+	return func() error {
+		var err error
+		for _, b := range back {
+			err = errors.Join(err, b())
+		}
+		return err
+	}
 }
 
 func (s *Store) LoadApproval() (Approval, error) {

@@ -58,7 +58,7 @@ func code(ctx context.Context, err error) int {
 	return 3
 }
 
-const usage = "usage: draoi init|doctor\n       draoi plan [--small] <text>|<file>|-\n       draoi approve|run|status|verify <goal>\n       draoi waive <goal> <finding>"
+const usage = "usage: draoi init|doctor\n       draoi plan [--small] <text>|<file>|-\n       draoi approve|run|status|verify <goal>\n       draoi waive <goal> <finding>  (with several tasks: <task>/<finding>)"
 
 func run(args []string) int {
 	commands := map[string]func(context.Context, string) error{"approve": approve, "run": loop, "status": status, "verify": verify}

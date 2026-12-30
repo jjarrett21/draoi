@@ -83,6 +83,8 @@ func settled(rs store.Reviews, commit string) int {
 	return -1
 }
 
+const foundAgain = "found again as "
+
 // fate is what became of finding f of review i.
 func fate(rs store.Reviews, i int, f store.Finding) string {
 	if _, waived := rs.Waived[f.ID]; waived {
@@ -102,7 +104,7 @@ func fate(rs store.Reviews, i int, f store.Finding) string {
 		became = "fixed"
 		for _, again := range later.Findings {
 			if again.Blocking() && again.Kind == f.Kind && again.File == f.File {
-				became = "found again as " + name(again.ID)
+				became = foundAgain + name(again.ID)
 				break
 			}
 		}
@@ -212,7 +214,7 @@ func (r *run) refuse(why string, found []store.Finding) verdict {
 	r.proven = false
 	var list, entries []string
 	for _, f := range found {
-		list = append(list, fmt.Sprintf("%s (%s in %s)", name(f.ID), name(f.Kind), name(f.File)))
+		list = append(list, fmt.Sprintf("%s (%s in %s)", name(r.id(f.ID)), name(f.Kind), name(f.File)))
 		entries = append(entries, f.Kind+"\x00"+f.File)
 	}
 	slices.Sort(entries)
@@ -241,6 +243,9 @@ func (r *run) refused(n int, commit, tree string) (verdict, bool, error) {
 
 // over is the error for work that passed its check when a limit ended the run.
 func (r *run) over(n int, limit, why string) error {
+	if r.isFinal() {
+		return overLimit{limit, why + ". All checks passed, but the review of the whole goal is not finished"}
+	}
 	return overLimit{limit, fmt.Sprintf("%s. Attempt %d passed its check but its review is not finished. Its work is kept as %s", why, n, r.attemptRef(n))}
 }
 
@@ -278,7 +283,7 @@ func (r *run) scripts(ctx context.Context, n int, commit string) (still []string
 
 func (r *run) script(ctx context.Context, n int, commit string, f store.Finding) (store.Evidence, verdict, error) {
 	path := filepath.Join(r.s.AttemptDir(r.task.ID, n), "finding-"+f.ID+".log")
-	return r.judge(ctx, "finding", "script of finding "+f.ID, f.Script, commit, path)
+	return r.judge(ctx, "finding", "script of finding "+r.id(f.ID), f.Script, commit, path)
 }
 
 // review has the review agent look at attempt n's commit, which passed its checks,
@@ -291,7 +296,7 @@ func (r *run) review(ctx context.Context, n int, commit string) (store.Review, e
 	var cut cutOff
 	again := false
 	for {
-		r.say("Review of attempt %d", n)
+		r.say("Review of %s", r.named(n))
 		found, why, err := r.inspect(ctx, n, commit, path)
 		if errors.As(err, &cut) && !again {
 			again = true
@@ -306,8 +311,8 @@ func (r *run) review(ctx context.Context, n int, commit string) (store.Review, e
 			break
 		}
 		if whys = append(whys, why); len(whys) == 2 {
-			return store.Review{}, fmt.Errorf("%w: agent %s did not review attempt %d, and a second try went no better: %s; the output of the last try is in %s",
-				gate.ErrEnvironment, name(r.agents.Review.Name), n, strings.Join(slices.Compact(whys), "; then: "), name(path))
+			return store.Review{}, fmt.Errorf("%w: agent %s did not review %s, and a second try went no better: %s; the output of the last try is in %s",
+				gate.ErrEnvironment, name(r.agents.Review.Name), r.named(n), strings.Join(slices.Compact(whys), "; then: "), name(path))
 		}
 		r.say("The review does not count: %s\nTrying once more", name(why))
 	}
@@ -363,14 +368,20 @@ func (r *run) inspect(ctx context.Context, n int, commit, path string) (found []
 	if err := r.unchanged(); err != nil {
 		return nil, "", err
 	}
-	if err := r.handOver(dir, commit); err != nil {
+	from, prompt := r.base, ""
+	if r.isFinal() {
+		from = r.from
+		prompt = wholePrompt(r.dogma, r.g, from, commit)
+	} else {
+		prompt = reviewPrompt(r.dogma, r.g, r.task, from, commit)
+	}
+	if err := r.handOver(dir, from, commit); err != nil {
 		return nil, "", fmt.Errorf("%w: prepare the review: %w", gate.ErrEnvironment, err)
 	}
-	text := reviewPrompt(r.dogma, r.g, r.task, r.base, commit)
-	if err := replace(filepath.Join(filepath.Dir(path), "review.md"), text); err != nil {
+	if err := replace(filepath.Join(filepath.Dir(path), "review.md"), prompt); err != nil {
 		return nil, "", err
 	}
-	end, err := r.start(ctx, r.agents.Review, dir, text, log, n, fmt.Sprintf("the review of attempt %d", n))
+	end, err := r.start(ctx, r.agents.Review, dir, prompt, log, n, "the review of "+r.named(n))
 	switch {
 	case err != nil:
 		return nil, "", err
@@ -411,9 +422,9 @@ func emptyFolder(dir, sub string) error {
 	return os.Mkdir(path, 0o755)
 }
 
-// handOver gives the reviewer in dir the change and the task check's output, in place
+// handOver gives the reviewer in dir the change since from and the check's output, in place
 // of whatever the commit or its setup has there.
-func (r *run) handOver(dir, commit string) error {
+func (r *run) handOver(dir, from, commit string) error {
 	given := filepath.Join(dir, review.Dir)
 	if err := emptyFolder(dir, review.Dir); err != nil {
 		return err
@@ -423,7 +434,7 @@ func (r *run) handOver(dir, commit string) error {
 		return err
 	}
 	defer diff.Close()
-	if err := r.repo.Diff(r.base, commit, diff); err != nil {
+	if err := r.repo.Diff(from, commit, diff); err != nil {
 		return err
 	}
 	log, err := create(filepath.Join(given, "check.log"))
@@ -451,7 +462,7 @@ func (r *run) reportReviews(b *strings.Builder) {
 	for i, rv := range r.reviews.List {
 		fmt.Fprintf(b, "\nAttempt %d, commit %s: ", rv.Attempt, name(rv.Commit))
 		if !rv.Done {
-			fmt.Fprintf(b, "not reviewed, because these findings still stand: %s\n", names(rv.Still))
+			fmt.Fprintf(b, "not reviewed, because these findings still stand: %s\n", names(r.ids(rv.Still)))
 			continue
 		}
 		if rv.From != "" {
@@ -467,9 +478,13 @@ func (r *run) reportReviews(b *strings.Builder) {
 		}
 		fmt.Fprintf(b, "reviewed by %s, findings: %d\n", name(rv.By), len(rv.Findings))
 		for _, f := range rv.Findings {
-			fmt.Fprintf(b, "- finding %s: %s, %s", name(f.ID), name(f.Severity), name(f.Kind))
+			fmt.Fprintf(b, "- finding %s: %s, %s", name(r.id(f.ID)), name(f.Severity), name(f.Kind))
 			if f.Blocking() {
-				fmt.Fprintf(b, ", %s", fate(r.reviews, i, f))
+				became := fate(r.reviews, i, f)
+				if id, again := strings.CutPrefix(became, foundAgain); again {
+					became = foundAgain + r.id(id)
+				}
+				fmt.Fprintf(b, ", %s", became)
 			}
 			fmt.Fprintf(b, "\n  file: %s\n%s", name(f.File), block([]byte(f.Situation)))
 			w, waived := r.reviews.Waived[f.ID]

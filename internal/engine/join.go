@@ -148,12 +148,9 @@ func (r *run) land(n int, commit, work string, ev store.Evidence) (Outcome, erro
 		}
 		t.limits.step()
 	}
-	// Last before the move: processes of other lanes can have changed either meanwhile.
-	if err := r.unchanged(); err != nil {
+	// Processes of other lanes can have changed either meanwhile.
+	if err := t.inForce(); err != nil {
 		return "", err
-	}
-	if !t.s.SeeApproval().Same(t.saved) {
-		return "", t.void(nil)
 	}
 	at, err := t.advance(next)
 	if !at {
@@ -169,6 +166,18 @@ func (r *run) land(n int, commit, work string, ev store.Evidence) (Outcome, erro
 		return "", err
 	}
 	return outcome, nil
+}
+
+// inForce requires git's settings and the approval to be what they were when the run began.
+// Last before the goal branch moves.
+func (t *team) inForce() error {
+	if err := t.unchanged(); err != nil {
+		return err
+	}
+	if !t.s.SeeApproval().Same(t.saved) {
+		return t.void(nil)
+	}
+	return nil
 }
 
 // advance moves the goal branch to the commit of next, and reports whether it is there. It

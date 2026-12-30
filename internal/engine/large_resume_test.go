@@ -38,7 +38,7 @@ func copyOf(t *testing.T, root string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, task := range mustLoad(t, to).Tasks {
+	for _, task := range append(mustLoad(t, to).Tasks, contract.Task{ID: store.Final}) {
 		if taskState(t, to, task.ID).Settings == was {
 			changes(t, to, task.ID, func(st *store.TaskState) { st.Settings = now })
 		}
@@ -61,6 +61,19 @@ func changes(t *testing.T, root, task string, change func(st *store.TaskState)) 
 	if err := opened(root).SaveTask(task, st); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// withPID waits until a process of task is on record, which is just after it has started.
+func withPID(t *testing.T, root, task string) store.TaskState {
+	t.Helper()
+	for range 6000 {
+		if st := taskState(t, root, task); st.PID != 0 {
+			return st
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("no process of %s is on record", task)
+	return store.TaskState{}
 }
 
 func attemptAt(t *testing.T, root, task, n string) string {
@@ -86,7 +99,7 @@ func TestLarge_KilledInJoin(t *testing.T) {
 		"a review": {finds(t)}, "b review": {finds(t)}, "c review": {finds(t)},
 	}}
 	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	list := sound(t, root, "a", "b", "c")
 	if n < 3*len(steps) || len(at) != len(steps) {
 		t.Fatalf("%d steps, %d copies", n, len(at))
@@ -106,7 +119,7 @@ func TestLarge_KilledInJoin(t *testing.T) {
 			}
 			c := &squad{scripts: map[string][]string{"b review": {finds(t)}, "c": {makes("c")}, "c review": {finds(t)}}}
 			outcome, _, err := runLarge(t, context.Background(), root, t.TempDir(), c)
-			endsAs(t, outcome, Unchecked, err)
+			endsAs(t, outcome, Accepted, err)
 			list := sound(t, root, "a", "b", "c")
 			if list[1].Task != "b" || list[1].Attempt != 1 || taskState(t, root, "b").Counted != 0 {
 				t.Errorf("joined: %+v, b: %+v", list, taskState(t, root, "b"))
@@ -163,7 +176,7 @@ func TestLarge_KilledWithThreeRunning(t *testing.T) {
 	if err := os.Remove(hold); err != nil {
 		t.Fatal(err)
 	}
-	wantExit(t, draoi(t, root, "run", "g"), 1, "[a] Checking that it still passes\n", "[b] Attempt 1 was interrupted\n", "goal g is unchecked")
+	wantExit(t, draoi(t, root, "run", "g"), 0, "[a] Checking that it still passes\n", "[b] Attempt 1 was interrupted\n")
 	for _, one := range sound(t, root, "a", "b", "c", "d") {
 		want := 2
 		if one.Task == "a" {
@@ -229,7 +242,7 @@ func TestLarge_InterruptThenRun(t *testing.T) {
 	}
 	goes("goes on", func(t *testing.T, root string) {
 		outcome, out, err := runLarge(t, context.Background(), root, t.TempDir(), goOn())
-		endsAs(t, outcome, Unchecked, err)
+		endsAs(t, outcome, Accepted, err)
 		sound(t, root, "a", "b", "c") // no agent was started for a or b: there is no script
 		if b, c := taskState(t, root, "b"), taskState(t, root, "c"); b.Attempt != 1 || b.Counted != 0 || c.Attempt != 3 || c.Counted != 1 {
 			t.Errorf("b: %+v\nc: %+v", b, c)
@@ -252,7 +265,7 @@ func TestLarge_InterruptThenRun(t *testing.T) {
 			t.Fatal(err)
 		}
 		outcome, _, err = runLarge(t, context.Background(), root, t.TempDir(), goOn())
-		endsAs(t, outcome, Unchecked, err)
+		endsAs(t, outcome, Accepted, err)
 		sound(t, root, "a", "b", "c")
 	})
 	// Only c's own state has what was spent, as after a kill before the goal's was saved. What
@@ -275,7 +288,7 @@ func TestLarge_InterruptThenRun(t *testing.T) {
 			}
 			c := &squad{scripts: map[string][]string{"b": {"test ! -e b/done || exit 8\n" + makes("b")}, "c": {"test ! -e c/part || exit 8\n" + makes("c")}}}
 			outcome, out, err := runLarge(t, context.Background(), root, t.TempDir(), c)
-			endsAs(t, outcome, Unchecked, err)
+			endsAs(t, outcome, Accepted, err)
 			sound(t, root, "a", "b", "c")
 			wantAll(t, out, "[b] What is saved about its work does not fit branch draoi/g, so it starts again", "[c] What is saved about its work does not fit branch draoi/g, so it starts again")
 			if b, c := taskState(t, root, "b"), taskState(t, root, "c"); b.Attempt != 2 || b.Counted != 0 || c.Attempt != 3 || c.Counted != 1 {
@@ -419,7 +432,7 @@ func TestLarge_ForgedState(t *testing.T) {
 				}
 				return
 			}
-			endsAs(t, outcome, Unchecked, err)
+			endsAs(t, outcome, Accepted, err)
 			sound(t, root, "a", "b", "c")
 			if s.starts("b") != 1 {
 				t.Errorf("b started %d times", s.starts("b"))
@@ -456,7 +469,7 @@ func TestLarge_ApproveAgain(t *testing.T) {
 	}
 	c = &squad{scripts: map[string][]string{"b": {"test ! -e b/part || exit 8\n" + makes("b")}}}
 	outcome, _, err = runLarge(t, context.Background(), root, t.TempDir(), c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	if now := sound(t, root, "a", "b"); now[0].Attempt != list[0].Attempt || now[1].Attempt != 2 {
 		t.Errorf("joined: %+v", now)
 	}
@@ -495,7 +508,7 @@ func TestLarge_KilledAfterAFailedLand(t *testing.T) {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			t.Parallel()
 			outcome, out, err := runLarge(t, context.Background(), root, t.TempDir(), &squad{scripts: map[string][]string{"b review": {finds(t)}}})
-			endsAs(t, outcome, Unchecked, err)
+			endsAs(t, outcome, Accepted, err)
 			if list := sound(t, root, "a", "b"); list[1].Attempt != 1 {
 				t.Errorf("joined: %+v", list)
 			}
@@ -518,14 +531,14 @@ func TestLarge_KilledInAFailedJoin(t *testing.T) {
 	})
 	c := &squad{scripts: map[string][]string{"a": {makes("a")}, "b": {"wait_for " + dir + "/a-Done\n" + makes("b") + "touch b/bad\n", "rm b/bad"}}}
 	outcome, _, err := runLarge(t, context.Background(), root, dir, c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	sound(t, root, "a", "b")
 	if ev, err := opened(at).LoadEvidence("b", 1); err != nil || ev.Commit == attemptAt(t, at, "b", "1") || taskState(t, at, "b").Status != store.Verifying {
 		t.Fatalf("not in the middle of a failed join: %+v, %v, %+v", ev, err, taskState(t, at, "b"))
 	}
 	c = &squad{scripts: map[string][]string{"b": {"test -f b/bad || exit 8\nrm b/bad"}}}
 	outcome, out, err := runLarge(t, context.Background(), at, t.TempDir(), c)
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	sound(t, at, "a", "b")
 	wantAll(t, out, "[b] Attempt 1 cannot join: with it, the check of task a does not pass")
 	if st := taskState(t, at, "b"); st.Attempt != 2 || st.Counted != 1 {
@@ -550,7 +563,7 @@ func TestLarge_KilledInJoinedChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, filepath.Join(dir, "check-pid"))
-	st := taskState(t, root, "a")
+	st := withPID(t, root, "a")
 	t.Cleanup(func() { proc.KillGroup(st.PID, st.PIDStart) })
 	cmd.Process.Kill()
 	cmd.Wait()
@@ -561,7 +574,7 @@ func TestLarge_KilledInJoinedChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(dir, "go"), "")
-	wantExit(t, draoi(t, root, "run", "g"), 1, "[a] Checking that it still passes\n")
+	wantExit(t, draoi(t, root, "run", "g"), 0, "[a] Checking that it still passes\n")
 	hasStopped(t, st.PID)
 	if list := sound(t, root, "a", "b"); list[0] != joined[0] {
 		t.Errorf("joined: %+v", list)
@@ -599,7 +612,7 @@ func TestLarge_BaseWithoutWork(t *testing.T) {
 	root, dir := large(t, map[string]string{"a": "", "b": ""}, "", nil)
 	changes(t, root, "a", func(st *store.TaskState) { st.Base = git(t, root, "rev-parse", "main") })
 	outcome, out, err := runLarge(t, context.Background(), root, dir, &squad{scripts: map[string][]string{"a": {makes("a")}, "b": {makes("b")}}})
-	endsAs(t, outcome, Unchecked, err)
+	endsAs(t, outcome, Accepted, err)
 	sound(t, root, "a", "b")
 	wantAll(t, out, "[a] The commit that is saved as its start does not fit branch draoi/g, so it starts from what the branch has\n")
 	lacks(t, out, "[b] The commit")

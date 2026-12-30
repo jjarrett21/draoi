@@ -43,8 +43,7 @@ func open(repo gitx.Repo, goalID string) (*store.Store, error) {
 	return store.Open(repo.Root, common, goalID)
 }
 
-// refuseLarge is for every command that loads a goal and cannot take on several tasks yet,
-// before it does anything else.
+// refuseLarge is for plan, which cannot take on a goal with several tasks yet.
 func refuseLarge(g contract.Goal) error {
 	if g.Large() {
 		return needsApproval{fmt.Errorf("goal %s has %d tasks: goals with several tasks are not supported yet", g.ID, len(g.Tasks))}

@@ -13,7 +13,7 @@ import (
 	"github.com/jjarrett21/draoi/internal/store"
 )
 
-// Verify runs the task check and the goal check on HEAD and reports whether both
+// Verify runs the check of every task and the goal check on HEAD and reports whether all
 // passed. It needs no agent and no approval, and saves nothing. If there is an approval, it
 // holds the goal's locks. An approval that changes meanwhile is removed, and the saved
 // state and reviews are put back: the checks can run an agent's code.
@@ -25,9 +25,6 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 	g, _, err := contract.Load(repo.Root, goalID)
 	if err != nil {
 		return false, needsApproval{err}
-	}
-	if err := refuseLarge(g); err != nil {
-		return false, err
 	}
 	s, err := open(repo, goalID)
 	if err != nil {
@@ -76,13 +73,21 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 		return false, err
 	}
 
-	checks := []struct{ kind, command string }{{"task", g.Tasks[0].Check}, {"goal", g.Check}}
+	var checks []struct{ kind, title, command string }
+	for _, task := range g.Order() {
+		title := "task check"
+		if g.Large() {
+			title = "check of task " + task.ID
+		}
+		checks = append(checks, struct{ kind, title, command string }{"task", title, task.Check})
+	}
+	checks = append(checks, struct{ kind, title, command string }{"goal", "goal check", g.Check})
 	fmt.Fprintf(out, "On commit %s:\n", head)
 	if cfg.Setup != "" {
 		fmt.Fprintf(out, "  setup, before each check: %s\n", name(cfg.Setup))
 	}
 	for _, c := range checks {
-		fmt.Fprintf(out, "  %s check: %s\n", c.kind, name(c.command))
+		fmt.Fprintf(out, "  %s: %s\n", c.title, name(c.command))
 	}
 
 	passed = true
@@ -98,7 +103,7 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 			return false, err
 		}
 		if ev.Proves(head, hash) {
-			fmt.Fprintf(out, "%s check: passed\n", c.kind)
+			fmt.Fprintf(out, "%s: passed\n", c.title)
 			continue
 		}
 		passed = false
@@ -106,7 +111,7 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 		if err != nil {
 			return false, err
 		}
-		fmt.Fprintf(out, "%s check: %s\n%s", c.kind, describe(ev, hash), block([]byte(output)))
+		fmt.Fprintf(out, "%s: %s\n%s", c.title, describe(ev, hash), block([]byte(output)))
 	}
 	return passed, nil
 }
@@ -120,7 +125,14 @@ func remember(s *store.Store, g contract.Goal, held bool) (func() error, error) 
 	if recErr != nil && held {
 		return nil, recErr
 	}
-	back := s.KeepTask(g.Tasks[0].ID)
+	var tasks []string
+	for _, task := range g.Tasks {
+		tasks = append(tasks, task.ID)
+	}
+	if g.Large() {
+		tasks = append(tasks, store.Final)
+	}
+	back := s.KeepTasks(tasks...)
 	return func() error {
 		var err error
 		if !held {

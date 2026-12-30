@@ -34,9 +34,6 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 	if err != nil {
 		return needsApproval{err}
 	}
-	if err := refuseLarge(g); err != nil {
-		return err
-	}
 	s, err := open(repo, goalID)
 	if err != nil {
 		return err
@@ -46,25 +43,53 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 		return err
 	}
 	defer unlock()
-	r := &run{whole: &whole{limits: standard(), repo: repo, s: s, g: g, purse: newPurse(standard(), g)}}
-	if r.approval, err = s.LoadApproval(); err != nil {
+	w := &whole{limits: standard(), repo: repo, s: s, g: g, purse: newPurse(standard(), g)}
+	if w.approval, err = s.LoadApproval(); err != nil {
 		return err
 	}
-	if r.g, _, _, err = r.verified(); err != nil {
-		return err
-	}
-	r.alone()
-	r.task = r.g.Tasks[0]
-	task := r.task.ID
-	if r.st, err = s.LoadTask(task); err != nil {
-		return err
-	}
-	if r.reviews, err = s.LoadReviews(task); err != nil {
+	if w.g, _, _, err = w.verified(); err != nil {
 		return err
 	}
 	refuse := func(why string) error {
 		return fmt.Errorf("%w: %s", ErrNotWaivable, why)
 	}
+	r := &run{whole: w, task: w.g.Tasks[0]}
+	all := []*run{r}
+	if w.g.Large() {
+		t := &team{whole: w}
+		if t.lanes, err = t.read(); err != nil {
+			return err
+		}
+		t.mark()
+		all, r = t.all(), nil
+		for _, one := range all {
+			if id, ok := strings.CutPrefix(findingID, one.label()+"/"); ok {
+				r, findingID = one, id
+			}
+		}
+	} else {
+		r.alone()
+		if r.st, err = s.LoadTask(r.task.ID); err != nil {
+			return err
+		}
+		if r.reviews, err = s.LoadReviews(r.task.ID); err != nil {
+			return err
+		}
+	}
+	unknown := func(id string) error {
+		var left []string
+		for _, one := range all {
+			left = append(left, one.ids(idsOf(stillOpen(one.reviews)))...)
+		}
+		if len(left) == 0 {
+			left = []string{"none"}
+		}
+		return refuse(fmt.Sprintf("there is no finding %s; open findings: %s", name(id), names(left)))
+	}
+	if r == nil {
+		return unknown(findingID)
+	}
+	task := r.task.ID
 	if r.st.Status == store.Accepted {
 		return refuse("the work is already accepted")
 	}
@@ -76,22 +101,26 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 		}
 	}
 	if f.ID == "" {
-		list := "none"
-		if left := stillOpen(r.reviews); len(left) > 0 {
-			list = names(idsOf(left))
-		}
-		return refuse(fmt.Sprintf("there is no finding %s; open findings: %s", name(findingID), list))
+		return unknown(r.id(findingID))
+	}
+	id := r.id(f.ID)
+	if r.team != nil { // which of its approved tests a task was reviewed with differs
+		r.hash = rv.ContractHash
 	}
 	if !f.Blocking() {
-		return refuse(fmt.Sprintf("finding %s is a note, which blocks nothing", f.ID))
+		return refuse(fmt.Sprintf("finding %s is a note, which blocks nothing", id))
 	}
 	if _, waived := r.reviews.Waived[f.ID]; waived {
-		return refuse(fmt.Sprintf("finding %s is already waived", f.ID))
+		return refuse(fmt.Sprintf("finding %s is already waived", id))
 	}
 
 	var shown bytes.Buffer
-	fmt.Fprintf(&shown, "Finding %s of goal %s, task %s: %s\n  found by %s in attempt %d, commit %s\n  file: %s\n%s",
-		f.ID, r.g.ID, task, name(f.Kind), name(rv.By), rv.Attempt, rv.Commit, name(f.File), block([]byte(f.Situation)))
+	of := "task " + task
+	if r.isFinal() {
+		of = "all tasks together"
+	}
+	fmt.Fprintf(&shown, "Finding %s of goal %s, %s: %s\n  found by %s in attempt %d, commit %s\n  file: %s\n%s",
+		id, r.g.ID, of, name(f.Kind), name(rv.By), rv.Attempt, rv.Commit, name(f.File), block([]byte(f.Situation)))
 	switch {
 	case f.Script == "":
 		shown.WriteString("It came without a script.\n")
@@ -117,18 +146,21 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 	}
 	settle(&r.st, r.reviews)
 	if err := s.SaveTask(task, r.st); err != nil {
-		return fmt.Errorf("finding %s is waived, but the task's state could not be saved; the next run makes up for it: %w", f.ID, err)
+		return fmt.Errorf("finding %s is waived, but the task's state could not be saved; the next run makes up for it: %w", id, err)
 	}
-	fmt.Fprintf(out, "\nFinding %s is waived.\n  your reason: %s\n", f.ID, strconv.Quote(reason))
+	fmt.Fprintf(out, "\nFinding %s is waived.\n  your reason: %s\n", id, strconv.Quote(reason))
 	if left := against(r.reviews, r.st.Attempt); len(left) > 0 {
-		fmt.Fprintf(out, "Attempt %d is still refused, because of: %s\n", r.st.Attempt, names(left))
+		fmt.Fprintf(out, "Attempt %d is still refused, because of: %s\n", r.st.Attempt, names(r.ids(left)))
 	}
 	if r.st.Status != store.Blocked {
 		next := fmt.Sprintf("run \"draoi run %s\"", r.g.ID)
-		r.purse.earlier(r.st.ElapsedSec, r.st.CostUSD)
+		spent := all[len(all)-1].st // with several tasks, of the goal
+		r.purse.earlier(spent.ElapsedSec, spent.CostUSD)
 		r.purse.bound(r.g)
 		if limit, _ := r.purse.spent(); limit != "" && !r.counts(cleared(r.reviews, r.st.Attempt)) {
-			next = r.raise(limit, r.waits())
+			if next = r.raise(limit, r.waits()); r.team != nil {
+				next = r.team.raise(limit)
+			}
 		}
 		fmt.Fprintf(out, "Next: %s\n", next)
 	}

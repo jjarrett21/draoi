@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -14,8 +15,8 @@ import (
 	"github.com/jjarrett21/draoi/internal/store"
 )
 
-// Status prints where the goal's task stands. It takes no lock and changes
-// nothing, so what it reads can be from the middle of a run.
+// Status prints where the goal and its tasks stand. It takes no lock, changes nothing and has
+// git run and download nothing. What it reads can be from the middle of a run.
 func Status(root, goalID string, personal contract.Personal, out io.Writer) error {
 	return statusWithin(standard(), root, goalID, personal, out)
 }
@@ -25,18 +26,19 @@ func statusWithin(l limits, root, goalID string, personal contract.Personal, out
 	if err != nil {
 		return err
 	}
+	repo = repo.Offline()
 	g, _, err := contract.Load(repo.Root, goalID)
 	if err != nil {
 		return needsApproval{err}
-	}
-	if err := refuseLarge(g); err != nil {
-		return err
 	}
 	s, err := open(repo, goalID)
 	if err != nil {
 		return err
 	}
 	w := &whole{limits: l, repo: repo, s: s, personal: func() (contract.Personal, error) { return personal, nil }, g: g, branch: &branch{repo: repo, goal: goalID}}
+	if g.Large() {
+		return (&team{whole: w}).status(out)
+	}
 	r := &run{whole: w, task: g.Tasks[0]}
 	if r.st, err = r.s.LoadTask(r.task.ID); err != nil {
 		return err
@@ -55,39 +57,189 @@ func statusWithin(l limits, root, goalID string, personal contract.Personal, out
 	st := r.st
 	fmt.Fprintf(out, "Goal %s, task %s\nStatus: %s\n", g.ID, r.task.ID, status)
 	fmt.Fprintf(out, "Attempts: %d of %d failed since %s (last attempt number %d)\n", st.Counted, g.Attempts, since(st), st.LastNumber())
+	w.printSpent(out, st, unpriced(st))
+	if st.Reason != "" && st.Status != store.Accepted {
+		fmt.Fprintf(out, "Last failure:\n%s", block([]byte(st.Reason)))
+	}
+	printFindings(out, r)
+	fmt.Fprintf(out, "Next: %s\n", next)
+	return nil
+}
+
+func (w *whole) printSpent(out io.Writer, st store.TaskState, unpriced bool) {
 	fmt.Fprintf(out, "Time: %s of %s (goal_minutes) spent running since approval\n",
-		time.Duration(st.ElapsedSec*float64(time.Second)).Round(time.Second), r.limits.goal(g))
+		time.Duration(st.ElapsedSec*float64(time.Second)).Round(time.Second), w.limits.goal(w.g))
 	cost, partly := cost(st)
-	if g.BudgetUSD > 0 {
-		cost += fmt.Sprintf(" of $%.2f (budget_usd)", g.BudgetUSD)
-		if unpriced(st) {
+	if w.g.BudgetUSD > 0 {
+		cost += fmt.Sprintf(" of $%.2f (budget_usd)", w.g.BudgetUSD)
+		if unpriced {
 			cost += unenforced
 		}
 	} else {
 		cost += " (no budget_usd limit)"
 	}
 	fmt.Fprintf(out, "Cost: %s%s\n", cost, partly)
-	if st.Reason != "" && st.Status != store.Accepted {
-		fmt.Fprintf(out, "Last failure:\n%s", block([]byte(st.Reason)))
-	}
+}
+
+func printFindings(out io.Writer, tasks ...*run) {
 	header := "Open findings:\n"
-	for _, f := range stillOpen(r.reviews) {
-		fmt.Fprintf(out, "%s  %s: %s in %s\n", header, name(f.ID), name(f.Kind), name(f.File))
-		header = ""
+	for _, r := range tasks {
+		for _, f := range stillOpen(r.reviews) {
+			fmt.Fprintf(out, "%s  %s: %s in %s\n", header, name(r.id(f.ID)), name(f.Kind), name(f.File))
+			header = ""
+		}
 	}
 	header = "Waived findings:\n"
-	listed := map[string]bool{} // work with the same files has a copy of the review
-	for _, rv := range r.reviews.List {
-		for _, f := range rv.Findings {
-			if w, waived := r.reviews.Waived[f.ID]; waived && f.Blocking() && !listed[f.ID] {
-				listed[f.ID] = true
-				fmt.Fprintf(out, "%s  %s: %s in %s\n    the reason a person gave: %s\n", header, name(f.ID), name(f.Kind), name(f.File), strconv.Quote(w.Reason))
-				header = ""
+	for _, r := range tasks {
+		listed := map[string]bool{} // work with the same files has a copy of the review
+		for _, rv := range r.reviews.List {
+			for _, f := range rv.Findings {
+				if w, waived := r.reviews.Waived[f.ID]; waived && f.Blocking() && !listed[f.ID] {
+					listed[f.ID] = true
+					fmt.Fprintf(out, "%s  %s: %s in %s\n    the reason a person gave: %s\n", header, name(r.id(f.ID)), name(f.Kind), name(f.File), strconv.Quote(w.Reason))
+					header = ""
+				}
 			}
 		}
 	}
+}
+
+// status is Status for a goal with several tasks. It says "accepted" only as standing does.
+func (t *team) status(out io.Writer) error {
+	lanes, err := t.read()
+	if err != nil {
+		return err
+	}
+	t.lanes = lanes
+	t.mark()
+	overall, next, err := t.standing()
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Goal %s, %d tasks\nStatus: %s\n", t.g.ID, len(lanes), overall)
+	for _, r := range t.all() {
+		fmt.Fprintf(out, "  %s: %s\n", r.label(), r.waitsFor())
+		if r.st.Status == store.Blocked {
+			fmt.Fprint(out, strings.ReplaceAll("\n"+block([]byte(r.st.Reason)), "\n  |", "\n    |")[1:])
+		}
+	}
+	t.printSpent(out, t.total(), t.unenforced())
+	printFindings(out, t.all()...)
 	fmt.Fprintf(out, "Next: %s\n", next)
 	return nil
+}
+
+// standing says how far the goal is and what to do.
+func (t *team) standing() (status, next string, err error) {
+	again, approve := fmt.Sprintf("run \"draoi run %s\"", t.g.ID), fmt.Sprintf("run \"draoi approve %s\"", t.g.ID)
+	if status, next, err := t.stale(""); status != "" || err != nil {
+		return status, next, err
+	}
+	t.final.hash = t.approval.Hash
+	all := t.all()
+	if slices.ContainsFunc(all, func(r *run) bool { return r.running() }) {
+		return "running", "wait for it to finish; if no run is going, " + again + " to stop what was left and continue", nil
+	}
+	for _, r := range all {
+		if status, next, err := t.otherSettings(r.st.Settings, ""); status != "" || err != nil {
+			return status, next, err
+		}
+	}
+	tip, err := t.repo.Resolve(t.branch.ref())
+	if errors.Is(err, gitx.ErrNoRef) {
+		return "branch draoi/" + t.g.ID + " is missing", approve, nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	done, last := len(t.joined.List) == len(t.lanes), t.approval.BaseCommit
+	if n := len(t.joined.List); n > 0 {
+		last = t.joined.List[n-1].Commit
+	}
+	proven := done && t.final.wasAt(tip)
+	if next := t.joined.Next; tip != last && !proven && (next == nil || next.Commit != tip) {
+		return "branch draoi/" + t.g.ID + " is not where the saved state has it", approve, nil
+	}
+	limit := t.reached(t.final.st)
+	stuck := slices.ContainsFunc(t.lanes, func(r *run) bool { return r.st.Status == store.Blocked })
+	switch {
+	case done && t.final.st.Status == store.Accepted && proven:
+		return "accepted, by the saved evidence (\"draoi run " + t.g.ID + "\" runs the checks again)", t.merge(), nil
+	case done && t.final.st.Status == store.Blocked:
+		return "blocked by the last checks", t.retry(), nil
+	case done && cleared(t.final.reviews, t.final.st.Attempt) != "":
+		return "the work of all tasks is on the branch, the last checks are not finished", again, nil
+	case limit != "" && (!done || !t.g.ReviewOff):
+		return "out of budget: " + limit + " is reached", t.raise(limit), nil
+	case stuck:
+		return "blocked", t.retry(), nil
+	case done:
+		return "the work of all tasks is on the branch, the last checks are not finished", again, nil
+	}
+	return "pending", again, nil
+}
+
+// running reports whether a process of r is alive.
+func (r *run) running() bool {
+	if r.st.PID <= 1 {
+		return false
+	}
+	started, err := proc.StartTime(r.st.PID)
+	return err == nil && started == r.st.PIDStart
+}
+
+// waitsFor says how far r is, and what it waits for.
+func (r *run) waitsFor() string {
+	t := r.team
+	if r.running() {
+		if r.isFinal() {
+			return fmt.Sprintf("running (process %d)", r.st.PID)
+		}
+		return fmt.Sprintf("running (attempt %d, process %d)", r.st.Attempt, r.st.PID)
+	}
+	if r.isFinal() {
+		switch {
+		case r.st.Status == store.Blocked:
+			return "blocked"
+		case len(t.joined.List) < len(t.lanes):
+			return "waits for all tasks"
+		case r.st.Status == store.Accepted:
+			return "passed, commit " + name(r.st.Base)
+		case r.st.Status == store.Verifying:
+			return "interrupted"
+		}
+		return "ready to start"
+	}
+	if r.landedAt != "" {
+		return "done, commit " + r.landedAt
+	}
+	if r.st.Status == store.Blocked {
+		return "blocked"
+	}
+	var missing, stuck []string
+	for _, other := range t.lanes {
+		if other.landedAt == "" && slices.Contains(r.task.DependsOn, other.task.ID) {
+			missing = append(missing, other.task.ID)
+		}
+		if other.st.Status == store.Blocked && t.g.Before(other.task.ID, r.task.ID) {
+			stuck = append(stuck, other.task.ID)
+		}
+	}
+	failed := ""
+	if r.st.Counted > 0 {
+		failed = fmt.Sprintf(", failed attempts since %s: %d of %d", since(r.st), r.st.Counted, r.g.Attempts)
+	}
+	switch {
+	case len(stuck) == 1:
+		return fmt.Sprintf("waits for %s, which is blocked", stuck[0])
+	case len(stuck) > 1:
+		return fmt.Sprintf("waits for %s, which are blocked", names(stuck))
+	case len(missing) > 0:
+		return "waits for " + names(missing)
+	case r.st.Status == store.Running || r.st.Status == store.Verifying:
+		return fmt.Sprintf("attempt %d was interrupted%s", r.st.Attempt, failed)
+	}
+	return "ready to start" + failed
 }
 
 // since is where the count of failed attempts starts.
@@ -104,56 +256,26 @@ func since(st store.TaskState) string {
 func (r *run) standing() (status, next string, err error) {
 	run := fmt.Sprintf("run \"draoi run %s\"", r.g.ID)
 	approve := fmt.Sprintf("run \"draoi approve %s\"", r.g.ID)
-	r.approval, err = r.s.LoadApproval()
-	if errors.Is(err, store.ErrNotApproved) {
-		return "not approved", approve, nil
-	}
-	if err != nil {
-		return "", "", err
-	}
-	r.alone()
 	marked := string(r.st.Status)
 	if r.st.Status == store.Accepted {
 		marked = "marked done"
 	}
-	_, cfg, _, err := r.verified()
-	if err != nil {
-		return marked + ", but the goal's files changed since approval", approve, nil
+	if status, next, err := r.stale(marked + ", but "); status != "" || err != nil {
+		return status, next, err
 	}
-	if _, hash, err := r.resolved(cfg); err != nil {
-		reason := strings.TrimSuffix(block([]byte(err.Error())), "\n")
-		return marked + ", but the agents changed since approval:\n" + reason, approve, nil
-	} else if hash != r.approval.Setup {
-		return marked + ", but " + otherAgents, approve, nil
-	}
+	r.alone()
 
 	during := fmt.Sprintf("attempt %d", r.st.Attempt)
 	if r.st.Baseline {
 		during = "the baseline check"
 	}
-	if r.st.Status != store.Pending && r.st.Status != store.Blocked && r.st.PID > 1 {
-		if started, err := proc.StartTime(r.st.PID); err == nil && started == r.st.PIDStart {
-			return fmt.Sprintf("running (%s, process %d)", during, r.st.PID), "wait for it to finish; if no run is going, " + run + " to stop what was left and continue", nil
-		}
+	if r.st.Status != store.Pending && r.st.Status != store.Blocked && r.running() {
+		return fmt.Sprintf("running (%s, process %d)", during, r.st.PID), "wait for it to finish; if no run is going, " + run + " to stop what was left and continue", nil
 	}
-	// What "run" would refuse.
-	if r.st.Settings != "" {
-		now, err := r.repo.SettingsFingerprint()
-		if err != nil {
-			return "", "", err
-		}
-		if now != r.st.Settings {
-			return marked + ", but git settings are not what they were when an earlier run started",
-				"look at " + settingsFiles + "; put them back, or if you want them as they are, " + approve, nil
-		}
+	if status, next, err := r.otherSettings(r.st.Settings, marked+", but "); status != "" || err != nil {
+		return status, next, err
 	}
-	limit := ""
-	switch {
-	case r.st.ElapsedSec >= r.limits.goal(r.g).Seconds():
-		limit = "goal_minutes"
-	case r.g.BudgetUSD > 0 && r.st.CostUSD >= r.g.BudgetUSD:
-		limit = "budget_usd"
-	}
+	limit := r.reached(r.st)
 	switch r.st.Status {
 	case store.Running, store.Verifying:
 		if r.st.Status == store.Verifying && !r.g.ReviewOff && limit != "" && r.waits() {
@@ -213,6 +335,55 @@ func (r *run) standing() (status, next string, err error) {
 		return "pending, out of budget: " + limit + " is reached", r.raise(limit, false), nil
 	}
 	return "pending", run, nil
+}
+
+// stale loads the approval. If a run would need another first, it says why, after lead, and
+// what to do.
+func (w *whole) stale(lead string) (status, next string, err error) {
+	approve := fmt.Sprintf("run \"draoi approve %s\"", w.g.ID)
+	w.approval, err = w.s.LoadApproval()
+	if errors.Is(err, store.ErrNotApproved) {
+		return "not approved", approve, nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	_, cfg, _, err := w.verified()
+	if err != nil {
+		return lead + "the goal's files changed since approval", approve, nil
+	}
+	if _, hash, err := w.resolved(cfg); err != nil {
+		reason := strings.TrimSuffix(block([]byte(err.Error())), "\n")
+		return lead + "the agents changed since approval:\n" + reason, approve, nil
+	} else if hash != w.approval.Setup {
+		return lead + otherAgents, approve, nil
+	}
+	return "", "", nil
+}
+
+// otherSettings says, after lead, that a run would refuse git's settings, which were was when
+// an earlier run started, or "" if that has ended.
+func (w *whole) otherSettings(was, lead string) (status, next string, err error) {
+	if was == "" {
+		return "", "", nil
+	}
+	now, err := w.repo.SettingsFingerprint()
+	if err != nil || now == was {
+		return "", "", err
+	}
+	return lead + "git settings are not what they were when an earlier run started",
+		fmt.Sprintf("look at %s; put them back, or if you want them as they are, run \"draoi approve %s\"", settingsFiles, w.g.ID), nil
+}
+
+// reached is the limit of GOAL.md that what st says was spent has reached, or "".
+func (w *whole) reached(st store.TaskState) string {
+	switch {
+	case st.ElapsedSec >= w.limits.goal(w.g).Seconds():
+		return "goal_minutes"
+	case w.g.BudgetUSD > 0 && st.CostUSD >= w.g.BudgetUSD:
+		return "budget_usd"
+	}
+	return ""
 }
 
 // waits reports whether the saved evidence shows the last attempt passing its check,

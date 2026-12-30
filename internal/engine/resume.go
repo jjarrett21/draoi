@@ -221,17 +221,24 @@ func (r *run) accept(commit string) (Outcome, error) {
 	if err := errors.Join(r.s.SaveEvidence(r.task.ID, r.st.Attempt, r.taskEv), r.s.SaveGoalEvidence(r.goalEv)); err != nil {
 		return "", err
 	}
+	r.limits.step()
 	if err := r.branch.move(commit); err != nil {
 		return "", err
 	}
-	return r.landed(commit)
+	r.limits.step()
+	outcome, err := r.landed(commit)
+	r.limits.step()
+	return outcome, err
 }
 
 // landed notes that the goal branch is at commit, with the task's work.
 func (r *run) landed(commit string) (Outcome, error) {
 	r.moved, r.held, r.landedAt = true, true, commit
 	r.tries[len(r.tries)-1].result = "passed"
-	r.st.Status, r.st.Reason, r.st.Base = store.Accepted, "", ""
+	r.st.Status, r.st.Reason = store.Accepted, ""
+	if !r.isFinal() {
+		r.st.Base = ""
+	}
 	r.recMu.Lock()
 	if r.rec.Tip != "" { // only an approval, which shows the branch, makes up for a lost one
 		r.rec.Tip = commit

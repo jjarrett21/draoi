@@ -668,6 +668,18 @@ func (r Repo) MergeBase(a, b string) (string, error) {
 	return out, err
 }
 
+// Above returns the first commit that came on top of base on the way to tip, going by first
+// parents, or "" if there is none. Without a base it is the first of all.
+func (r Repo) Above(base, tip string) (string, error) {
+	of := []string{tip}
+	if base != "" {
+		of = append(of, "^"+base)
+	}
+	out, err := r.run(r.Root, []string{"GIT_GRAFT_FILE=/dev/null"}, slices.Concat([]string{"-c", "core.commitGraph=false", "rev-list", "--first-parent", "--reverse"}, of)...)
+	first, _, _ := strings.Cut(out, "\n")
+	return first, err
+}
+
 // ChangedFiles lists the paths that differ between two commits' trees.
 func (r Repo) ChangedFiles(from, to string) ([]string, error) {
 	a, err := r.Tree(from)
