@@ -407,6 +407,7 @@ func (r *run) finished(files []file, removed []string, base string, modes bool) 
 		}
 		return "", fmt.Sprintf("branch draoi/%s is not at a commit that is still approved", r.g.ID)
 	}
+	r.alone()
 	changed, before, err := r.edited(files, removed, modes)
 	limit := ""
 	if err == nil {
@@ -431,8 +432,8 @@ func (r *run) finished(files []file, removed []string, base string, modes bool) 
 	}
 	ev, err := r.s.LoadEvidence(r.task.ID, r.st.Attempt)
 	// Kept work need not have any yet, but what there is under this approval counts.
-	needed := commit != r.st.Kept || err == nil && ev.Commit == commit && ev.ContractHash == r.approval.Hash
-	if needed && (err != nil || ev.Kind != "task" || !ev.Proves(commit, r.approval.Hash)) {
+	needed := commit != r.st.Kept || err == nil && ev.Commit == commit && ev.ContractHash == r.hash
+	if needed && (err != nil || ev.Kind != "task" || !ev.Proves(commit, r.hash)) {
 		return "", "the saved evidence does not show that " + ref + " passed"
 	}
 	if why, n, err := r.inScope(commit); err != nil {

@@ -110,6 +110,7 @@ func (r *run) standing() (status, next string, err error) {
 	if err != nil {
 		return "", "", err
 	}
+	r.alone()
 	marked := string(r.st.Status)
 	if r.st.Status == store.Accepted {
 		marked = "marked done"
@@ -169,7 +170,7 @@ func (r *run) standing() (status, next string, err error) {
 		if r.st.Status == store.Verifying && r.st.PID == 0 && !r.g.ReviewOff && r.waits() {
 			// waits looks at the task check alone, and the goal check can have been cut short.
 			commit, _ := r.repo.Resolve(r.attemptRef(r.st.Attempt))
-			if goal, err := r.s.LoadGoalEvidence(); err == nil && goal.Kind == "goal" && goal.Proves(commit, r.approval.Hash) {
+			if goal, err := r.s.LoadGoalEvidence(); err == nil && goal.Kind == "goal" && goal.Proves(commit, r.hash) {
 				return fmt.Sprintf("attempt %d passed its checks and waits for its review", r.st.Attempt), run, nil
 			}
 		}
@@ -187,7 +188,7 @@ func (r *run) standing() (status, next string, err error) {
 	}
 	if r.st.Status == store.Accepted {
 		ev, err := r.s.LoadEvidence(r.task.ID, r.st.Attempt)
-		if err != nil || ev.Kind != "task" || !ev.Proves(tip, r.approval.Hash) {
+		if err != nil || ev.Kind != "task" || !ev.Proves(tip, r.hash) {
 			return fmt.Sprintf("marked done, but the saved evidence does not prove branch draoi/%s at %s", r.g.ID, tip), approve, nil
 		}
 		if !r.lets(tip) {
@@ -195,10 +196,10 @@ func (r *run) standing() (status, next string, err error) {
 		}
 		goal, err := r.s.LoadGoalEvidence()
 		// A failure since this approval, on this commit, blocked the goal.
-		if err == nil && r.st.PID == 0 && goal.Kind == "goal" && goal.Commit == tip && goal.Start.After(r.approval.At) && !goal.Proves(tip, r.approval.Hash) {
+		if err == nil && r.st.PID == 0 && goal.Kind == "goal" && goal.Commit == tip && goal.Start.After(r.approval.At) && !goal.Proves(tip, r.hash) {
 			return "blocked: the goal check failed on branch draoi/" + r.g.ID, r.retry(), nil
 		}
-		if err != nil || goal.Kind != "goal" || !goal.Proves(tip, r.approval.Hash) {
+		if err != nil || goal.Kind != "goal" || !goal.Proves(tip, r.hash) {
 			return "the task check passed, but the goal check has not passed on branch draoi/" + r.g.ID, run, nil
 		}
 		return "accepted, by the saved evidence (\"draoi run " + r.g.ID + "\" runs the checks again)",
@@ -221,7 +222,7 @@ func (r *run) waits() bool {
 		return false
 	}
 	ev, err := r.s.LoadEvidence(r.task.ID, r.st.Attempt)
-	return err == nil && ev.Kind == "task" && ev.Proves(commit, r.approval.Hash) && !r.counts(commit)
+	return err == nil && ev.Kind == "task" && ev.Proves(commit, r.hash) && !r.counts(commit)
 }
 
 // raise is what to do once a limit is reached. waiting is whether the last attempt

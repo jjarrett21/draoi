@@ -115,21 +115,21 @@ func stopRecorded(repo gitx.Repo, goalID string, out io.Writer) error {
 // every gate again, and if one refuses it, it is a failed attempt. Neither an outcome
 // nor an error means that another attempt is due.
 func (r *run) resume(ctx context.Context) (Outcome, error) {
-	n, base := r.st.Attempt, r.approval.BaseCommit
+	n, approved := r.st.Attempt, r.approval.BaseCommit
 	commit := r.commits[n]
-	moved := commit != "" && commit != base && r.branch.at() == commit
-	if !moved && r.branch.at() != base {
-		return "", r.void(needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s: Draoi did not put it there", r.g.ID, base)})
+	moved := commit != "" && commit != r.base && r.branch.at() == commit
+	if !moved && r.branch.at() != approved {
+		return "", r.void(needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s: Draoi did not put it there", r.g.ID, approved)})
 	}
 	if moved && !r.lets(commit) { // Draoi saves the review before it moves the branch
 		return "", r.void(needsApproval{fmt.Errorf("the branch is at the work of attempt %d, but %s", n, r.noReview())})
 	}
 	ev, evErr := r.s.LoadEvidence(r.task.ID, n)
-	proved := evErr == nil && ev.Kind == "task" && ev.Proves(commit, r.approval.Hash)
+	proved := evErr == nil && ev.Kind == "task" && ev.Proves(commit, r.hash)
 	// What accept leaves when it is stopped after moving the branch.
 	goal, goalErr := r.s.LoadGoalEvidence()
 	ours := moved && proved && r.st.Status == store.Verifying &&
-		goalErr == nil && goal.Kind == "goal" && goal.Proves(commit, r.approval.Hash)
+		goalErr == nil && goal.Kind == "goal" && goal.Proves(commit, r.hash)
 	// Work that was refused before its check ran has no evidence.
 	again := commit != "" && (commit == cleared(r.reviews, n) || commit == r.st.Kept)
 	if moved || proved || again {
@@ -166,7 +166,7 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 			return r.fail(v, tree, false)
 		}
 		held := needsApproval{fmt.Errorf("branch draoi/%s is at the work of attempt %d, which does not pass: %s\nlook at it, move the branch back with \"git update-ref %s %s\", then run \"draoi approve %s\"",
-			r.g.ID, n, v.why, r.branch.ref(), base, r.g.ID)}
+			r.g.ID, n, v.why, r.branch.ref(), approved, r.g.ID)}
 		if ours {
 			return "", held // Draoi put it there: a later run may find that it passes
 		}
@@ -183,14 +183,14 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 	return "", r.save()
 }
 
-// inScope says why commit, built on the approved commit, holds changes the task
-// may not make, or "".
+// inScope says why commit, built on the task's base, holds changes the task may not
+// make, or "". The proof of all tasks is protected, not only what the base holds.
 func (r *run) inScope(commit string) (why string, changed int, err error) {
-	ok, err := r.repo.Descends(commit, r.approval.BaseCommit)
+	ok, err := r.repo.Descends(commit, r.base)
 	if err != nil || !ok {
 		return "it does not descend from the approved commit", 0, err
 	}
-	files, err := r.repo.ChangedFiles(r.approval.BaseCommit, commit)
+	files, err := r.repo.ChangedFiles(r.base, commit)
 	if err != nil {
 		return "", 0, err
 	}

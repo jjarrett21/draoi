@@ -102,7 +102,8 @@ func paths(dir string) map[string]bool {
 	return found
 }
 
-// Scope rejects changes a task may not make, naming every one.
+// Scope rejects changes a task may not make, naming every one. g is the whole goal, never a
+// view of it: the proof files of every task are protected.
 func Scope(changed []string, g contract.Goal, t contract.Task, cfg contract.Config) error {
 	// The deny rules ignore case: on macOS an added Login_test.go overwrites
 	// login_test.go at checkout.
@@ -177,8 +178,9 @@ type CheckSpec struct {
 
 // Check runs s.Command on a fresh worktree of s.Commit. A failing command is
 // evidence, not an error. With an error the evidence is empty. A commit whose
-// files do not check out as recorded is ErrCheckout.
-func Check(ctx context.Context, r gitx.Repo, g contract.Goal, cfg contract.Config, s CheckSpec) (ev store.Evidence, err error) {
+// files do not check out as recorded is ErrCheckout. The evidence has the hash of view, so
+// the commit has to have all of view's files, its proof included: see Goal.View.
+func Check(ctx context.Context, r gitx.Repo, view contract.Goal, cfg contract.Config, s CheckSpec) (ev store.Evidence, err error) {
 	if err := ctx.Err(); err != nil {
 		return store.Evidence{}, err
 	}
@@ -229,7 +231,7 @@ func Check(ctx context.Context, r gitx.Repo, g contract.Goal, cfg contract.Confi
 	}
 
 	// Before setup, which could change the files.
-	hash, err := contract.Hash(dir, g)
+	hash, err := contract.Hash(dir, view)
 	if err != nil {
 		return broken("read the contract at "+commit, err)
 	}

@@ -124,7 +124,7 @@ func (r *run) lets(commit string) bool {
 		return true
 	}
 	i := settled(r.reviews, commit)
-	return i >= 0 && r.reviews.List[i].ContractHash == r.approval.Hash
+	return i >= 0 && r.reviews.List[i].ContractHash == r.hash
 }
 
 // spares is the index of the finished review that spares commit one of its own, because a
@@ -134,7 +134,7 @@ func (r *run) lets(commit string) bool {
 func (r *run) spares(commit string) int {
 	waived := func(commit string) int {
 		i := settled(r.reviews, commit)
-		if i >= 0 && r.reviews.List[i].ContractHash == r.approval.Hash && slices.ContainsFunc(r.reviews.List[i].Findings, store.Finding.Blocking) {
+		if i >= 0 && r.reviews.List[i].ContractHash == r.hash && slices.ContainsFunc(r.reviews.List[i].Findings, store.Finding.Blocking) {
 			return i
 		}
 		return -1
@@ -229,7 +229,7 @@ func (r *run) refused(n int, commit, tree string) (verdict, bool, error) {
 		if r.branch.at() == commit {
 			return v, true, nil
 		}
-		return v, true, r.record(store.Review{Attempt: n, Commit: commit, ContractHash: r.approval.Hash, Takeover: r.st.Takeover, Still: idsOf(found)})
+		return v, true, r.record(store.Review{Attempt: n, Commit: commit, ContractHash: r.hash, Takeover: r.st.Takeover, Still: idsOf(found)})
 	}
 	return verdict{}, false, nil
 }
@@ -279,7 +279,7 @@ func (r *run) script(ctx context.Context, n int, commit string, f store.Finding)
 // review has the review agent look at attempt n's commit, which passed its checks,
 // and saves what it found. One that did not review it gets a second try.
 func (r *run) review(ctx context.Context, n int, commit string) (store.Review, error) {
-	rv := store.Review{Attempt: n, Commit: commit, ContractHash: r.approval.Hash, By: r.agents.Review.Name, Takeover: r.st.Takeover, Done: true}
+	rv := store.Review{Attempt: n, Commit: commit, ContractHash: r.hash, By: r.agents.Review.Name, Takeover: r.st.Takeover, Done: true}
 	path := filepath.Join(r.s.AttemptDir(r.task.ID, n), "review.log")
 	var whys []string
 	for {
@@ -353,7 +353,7 @@ func (r *run) inspect(ctx context.Context, n int, commit, path string) (found []
 	if err := r.handOver(dir, commit); err != nil {
 		return nil, "", fmt.Errorf("%w: prepare the review: %w", gate.ErrEnvironment, err)
 	}
-	text := reviewPrompt(r.dogma, r.g, r.task, r.approval.BaseCommit, commit)
+	text := reviewPrompt(r.dogma, r.g, r.task, r.base, commit)
 	if err := replace(filepath.Join(filepath.Dir(path), "review.md"), text); err != nil {
 		return nil, "", err
 	}
@@ -408,7 +408,7 @@ func (r *run) handOver(dir, commit string) error {
 		return err
 	}
 	defer diff.Close()
-	if err := r.repo.Diff(r.approval.BaseCommit, commit, diff); err != nil {
+	if err := r.repo.Diff(r.base, commit, diff); err != nil {
 		return err
 	}
 	log, err := create(filepath.Join(given, "check.log"))

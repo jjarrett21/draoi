@@ -71,6 +71,12 @@ type run struct {
 	task   contract.Task
 	dogma  []byte
 
+	// What the task's work builds on, and what its commits have to hold of the goal: the
+	// hash of view, which has only the proof that is there. view is for gate.Check alone.
+	base string
+	hash string
+	view contract.Goal
+
 	approval store.Approval
 	saved    store.Seen       // the approval file as this run loaded it
 	atStart  map[string]other // the other goals, before anything ran
@@ -238,7 +244,7 @@ func (r *run) keep() error {
 		return nil
 	}
 	err := r.s.SaveEvidence(r.task.ID, r.st.Attempt, r.taskEv)
-	if r.goalEv.Proves(r.taskEv.Commit, r.approval.Hash) {
+	if r.goalEv.Proves(r.taskEv.Commit, r.hash) {
 		err = errors.Join(err, r.s.SaveGoalEvidence(r.goalEv))
 	}
 	return err
@@ -296,7 +302,7 @@ func (r *run) remember() error {
 		if errors.Is(err, gitx.ErrNoRef) {
 			ev, everr := r.s.LoadEvidence(r.task.ID, n)
 			was, said, how := ev.Commit, "the saved evidence", "passed its check"
-			if everr != nil || ev.Kind != "task" || !ev.Proves(ev.Commit, r.approval.Hash) {
+			if everr != nil || ev.Kind != "task" || !ev.Proves(ev.Commit, r.hash) {
 				was, said, how = cleared(r.reviews, n), "review.json", "is to be judged again"
 				if was == "" {
 					was, said = r.st.Kept, "state.json"
@@ -405,6 +411,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	}
 	r.g, r.cfg, r.task, r.dogma = g, cfg, g.Tasks[0], dogma
 	r.purse.bound(g)
+	r.alone()
 	if r.agents, err = r.approved(r.cfg); err != nil {
 		return "", err
 	}
@@ -480,7 +487,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 			return "", needsApproval{why}
 		}
 		ev, err := r.s.LoadEvidence(r.task.ID, r.st.Attempt)
-		if err != nil || ev.Kind != "task" || !ev.Proves(r.branch.at(), r.approval.Hash) {
+		if err != nil || ev.Kind != "task" || !ev.Proves(r.branch.at(), r.hash) {
 			return refuse(errors.Join(fmt.Errorf("task %s is marked done, but its saved evidence does not prove branch draoi/%s: %s", r.task.ID, r.g.ID, again), err))
 		}
 		if why, _, err := r.inScope(r.branch.at()); err != nil {
@@ -542,6 +549,9 @@ func (r *run) work(ctx context.Context) (Outcome, error) {
 		}
 	}
 }
+
+// alone has the task build on the approved commit, which holds all of the goal.
+func (r *run) alone() { r.base, r.hash, r.view = r.approval.BaseCommit, r.approval.Hash, r.g }
 
 // verified takes one private copy of the goal's files, parses and hashes that
 // copy, and requires it to be what was approved.
@@ -608,7 +618,7 @@ func (r *run) baseline(ctx context.Context) error {
 	// Recorded, so that a kill here is not taken for an interrupted attempt. The
 	// next save after the check, whoever makes it, clears it.
 	r.st.Baseline = true
-	ev, checkErr := r.check(ctx, "baseline", r.task.Check, r.branch.at(), &log)
+	ev, checkErr := r.check(ctx, "baseline", r.task.Check, r.base, &log)
 	r.st.Baseline = false
 	output, err := io.ReadAll(io.NewSectionReader(log, 0, math.MaxInt64))
 	if err == nil {
@@ -618,7 +628,7 @@ func (r *run) baseline(ctx context.Context) error {
 		return errors.Join(checkErr, err)
 	}
 	r.checks = append(r.checks, checked{"baseline", ev, r.s.BaselineLog(r.task.ID)})
-	if ev.ContractHash != r.approval.Hash {
+	if ev.ContractHash != r.hash {
 		return needsApproval{fmt.Errorf("branch draoi/%s does not hold the approved files: run \"draoi approve %s\"", r.g.ID, r.g.ID)}
 	}
 	if err := gate.Baseline(ev, string(output), r.task); err != nil {
@@ -677,10 +687,10 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	r.tries = append(r.tries, tried{n: n, agent: r.maker(), result: "stopped"})
 	r.say("Attempt %d", n)
 
-	start := r.branch.at()
+	start := r.base
 	// Only a counted attempt's commit: a stopped one may not even set up.
 	if r.st.LastCounted > 0 && !r.st.RestartClean {
-		if commit := r.commits[r.st.LastCounted]; commit != "" { // one lost earlier leaves the goal branch
+		if commit := r.commits[r.st.LastCounted]; commit != "" { // one lost earlier leaves the base
 			start = commit
 		}
 	}
@@ -703,7 +713,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	defer log.Close()
 	if err := r.setup(ctx, dir, log); err != nil {
 		// The commit may be why. Saved with the reset to pending.
-		if start != r.branch.at() && errors.Is(err, gate.ErrEnvironment) {
+		if start != r.base && errors.Is(err, gate.ErrEnvironment) {
 			r.st.RestartClean = true
 		}
 		return "", err
@@ -749,7 +759,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if err != nil {
 		return "", err
 	}
-	if ok, err := r.repo.Descends(commit, r.branch.at()); err != nil {
+	if ok, err := r.repo.Descends(commit, r.base); err != nil {
 		return "", err
 	} else if !ok {
 		return r.fail(verdict{why: "the attempt's commit does not descend from the goal branch: history was rewritten", clean: true}, tree, false)
@@ -893,7 +903,7 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 		if len(still) > 0 {
 			// A failure does not replace the review that let Draoi move the branch.
 			if r.branch.at() != commit {
-				err = r.record(store.Review{Attempt: n, Commit: commit, ContractHash: r.approval.Hash, Takeover: r.st.Takeover, Still: still})
+				err = r.record(store.Review{Attempt: n, Commit: commit, ContractHash: r.hash, Takeover: r.st.Takeover, Still: still})
 			}
 			v := r.refuse("the scripts of earlier findings still fail", pick(unresolved(r.reviews), still))
 			v.log = log
@@ -960,10 +970,10 @@ func (r *run) judge(ctx context.Context, kind, title, command, commit, path stri
 	}
 	r.checks = append(r.checks, checked{title, ev, path})
 	v.log = log
-	if !ev.Proves(commit, r.approval.Hash) {
-		v.why = "the check " + describe(ev, r.approval.Hash)
+	if !ev.Proves(commit, r.hash) {
+		v.why = "the check " + describe(ev, r.hash)
 		if kind == "goal" { // the prompt has only the task check's command
-			v.why = "the goal check " + describe(ev, r.approval.Hash) + "; its command: " + name(command)
+			v.why = "the goal check " + describe(ev, r.hash) + "; its command: " + name(command)
 		}
 	}
 	return ev, v, nil
@@ -1011,8 +1021,8 @@ func (r *run) recheck(ctx context.Context) error {
 		return err
 	}
 	r.checks = append(r.checks, checked{"task check", ev, path})
-	if !ev.Proves(r.branch.at(), r.approval.Hash) {
-		return needsApproval{fmt.Errorf("branch draoi/%s no longer passes: the task check %s", r.g.ID, describe(ev, r.approval.Hash))}
+	if !ev.Proves(r.branch.at(), r.hash) {
+		return needsApproval{fmt.Errorf("branch draoi/%s no longer passes: the task check %s", r.g.ID, describe(ev, r.hash))}
 	}
 	return nil
 }
@@ -1041,12 +1051,12 @@ func (r *run) finish(ctx context.Context) (Outcome, error) {
 	if err := r.s.SaveGoalEvidence(ev); err != nil {
 		return "", err
 	}
-	if !ev.Proves(r.branch.at(), r.approval.Hash) {
+	if !ev.Proves(r.branch.at(), r.hash) {
 		output, err := tail(log)
 		if err != nil {
 			return "", err
 		}
-		r.why = "the goal check " + describe(ev, r.approval.Hash) + "\n" + output
+		r.why = "the goal check " + describe(ev, r.hash) + "\n" + output
 		return Blocked, nil
 	}
 	return Accepted, nil
@@ -1228,7 +1238,7 @@ func (r *run) check(ctx context.Context, kind, command, commit string, log **os.
 	if kind == "task" {
 		spec.After = r.keepArtifacts
 	}
-	ev, err := gate.Check(watched, r.repo, r.g, r.cfg, spec)
+	ev, err := gate.Check(watched, r.repo, r.view, r.cfg, spec)
 	if serr := done(err); serr != nil {
 		return store.Evidence{}, serr
 	}

@@ -51,6 +51,7 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 	if r.g, _, _, err = r.verified(); err != nil {
 		return err
 	}
+	r.alone()
 	r.task = r.g.Tasks[0]
 	task := r.task.ID
 	if r.st, err = s.LoadTask(task); err != nil {
