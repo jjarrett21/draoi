@@ -526,7 +526,8 @@ const oldGitignore = `.draoi-tmp-*
 /goals/*/tasks/*/attempts/*/check.log
 `
 
-const newLines = `/goals/*/tasks/*/review.json
+const newLines = `/goals/*/joined.json
+/goals/*/tasks/*/review.json
 /goals/*/tasks/*/misses.json
 /goals/*/tasks/*/attempts/*/review.md
 /goals/*/tasks/*/attempts/*/review.log

@@ -928,7 +928,7 @@ func TestApprove_CompletesAnOldGitignore(t *testing.T) {
 	git(t, root, "commit", "-qm", "old list")
 
 	mustApprove(t, root)
-	want := old
+	want := old + "/goals/*/joined.json\n"
 	for _, name := range []string{"review.json", "misses.json", "attempts/*/review.md", "attempts/*/review.log",
 		"attempts/*/goal.log", "attempts/*/finding-*.log", "attempts/*/artifacts"} {
 		want += "/goals/*/tasks/*/" + name + "\n"

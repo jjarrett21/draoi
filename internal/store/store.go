@@ -112,6 +112,7 @@ const tmpPrefix = ".draoi-tmp-"
 const gitignore = tmpPrefix + `*
 /goals/*/approval.json
 /goals/*/evidence.json
+/goals/*/joined.json
 /goals/*/lock
 /goals/*/REPORT.md
 /goals/*/goal.log
