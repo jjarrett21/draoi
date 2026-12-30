@@ -70,6 +70,14 @@ func Run(ctx context.Context, c Cmd) (int, error) {
 		defer c.OnEnd()
 	}
 	pid := cmd.Process.Pid
+	stopped := false
+	defer func() {
+		if !stopped { // a panic: the callers' own cleanup needs the group gone, and comes next
+			await(pid, syscall.SIGKILL, killWait)
+			cmd.Process.Kill()
+			go cmd.Wait()
+		}
+	}()
 	if c.OnStart != nil {
 		c.OnStart(pid)
 	}
@@ -102,6 +110,7 @@ func Run(ctx context.Context, c Cmd) (int, error) {
 		await(pid, 0, grace)
 	}
 	survivors := await(pid, syscall.SIGKILL, killWait)
+	stopped = true
 
 	if stop != nil {
 		cmd.Process.Kill() // in case the leader left its group

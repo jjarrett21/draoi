@@ -922,6 +922,8 @@ func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log
 		return agentEnd{}, errors.Join(ctx.Err(), agentErr)
 	case ctx.Err() != nil: // before the attempt's own deadline, which looks alike
 		return agentEnd{}, ctx.Err()
+	case errors.Is(agentErr, agent.ErrBudget) && part && r.purse.gone(): // others spent the rest meanwhile
+		return agentEnd{limit: "budget_usd", why: fmt.Sprintf("the money limit budget_usd ($%.2f) was reached", r.g.BudgetUSD)}, nil
 	case errors.Is(agentErr, agent.ErrBudget) && part:
 		return agentEnd{used: budget}, nil
 	case errors.Is(agentErr, agent.ErrBudget):

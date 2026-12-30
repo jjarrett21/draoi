@@ -569,3 +569,27 @@ func TestRun_OnEnd(t *testing.T) {
 	}
 	Run(context.Background(), Cmd{Argv: []string{"/nonexistent"}, OnEnd: func() { t.Error("called for a command that did not start") }})
 }
+
+// Whoever recovers from a panic in OnStart finds no process, already while it unwinds.
+func TestRun_PanicStopsTheGroup(t *testing.T) {
+	dir := t.TempDir()
+	c := sh(t, dir, "sleep 300 & echo $! > child.tmp; mv child.tmp child; wait")
+	child, ended := 0, false
+	c.OnStart = func(int) {
+		for range 3000 {
+			if _, err := os.Stat(filepath.Join(dir, "child")); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		child = readPID(t, filepath.Join(dir, "child"))
+		panic("boom")
+	}
+	c.OnEnd = func() { ended = true; assertGone(t, child) }
+	defer func() {
+		if p := recover(); p != "boom" || !ended {
+			t.Errorf("recovered %v, ended: %v", p, ended)
+		}
+	}()
+	Run(context.Background(), c)
+}

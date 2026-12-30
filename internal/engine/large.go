@@ -320,6 +320,7 @@ func (r *run) lane(ctx context.Context) (outcome Outcome, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("Draoi itself failed, which is a bug in it: %v\n%s", p, debug.Stack())
+			defer func() { recover() }() // the same bug can be in what follows; err stays the first
 			outcome, err = r.ended("", errors.Join(err, stopLeftover(&r.st, r.say)))
 		}
 	}()
@@ -350,7 +351,7 @@ func (r *run) found(tip string, done []string) error {
 		if errors.Is(err, ErrNeedsApproval) || gitx.Interrupted(err) {
 			return err
 		}
-		return fmt.Errorf("%w: prepare the start of task %s: %w", gate.ErrEnvironment, r.task.ID, err)
+		return fmt.Errorf("%w: prepare the base of task %s: %w", gate.ErrEnvironment, r.task.ID, err)
 	}
 	r.tip, r.below, r.base, r.hash, r.view = tip, done, base, hash, view
 	return nil
@@ -369,11 +370,15 @@ func (r *run) hit(paths []string, tests bool) error {
 	} else if len(since) > 1 {
 		by = fmt.Sprintf(" The work of one of these did that: %s.", names(r.team.ids(since)))
 	}
+	verb := "start"
+	if r.base != "" {
+		verb = "join" // it is done, and gets a new base
+	}
 	what, fix := "would change", "run \"git add --renormalize .\""
 	if tests {
 		what, fix = "does not take", "change .gitignore or .gitattributes so that git takes it as it is"
 	}
-	return needsApproval{fmt.Errorf("task %[1]s cannot start: on branch draoi/%[2]s, git %[3]s %[4]s in a commit.%[5]s Check that branch out, %[6]s, commit, and switch back. Then run \"draoi approve %[2]s\"", r.task.ID, r.g.ID, what, names(paths), by, fix)}
+	return needsApproval{fmt.Errorf("task %[1]s cannot %[7]s: on branch draoi/%[2]s, git %[3]s %[4]s in a commit.%[5]s Check that branch out, %[6]s, commit, and switch back. Then run \"draoi approve %[2]s\"", r.task.ID, r.g.ID, what, names(paths), by, fix, verb)}
 }
 
 // unfit blocks the task because its check does not do what TASK.md says before any work.

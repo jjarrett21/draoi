@@ -255,6 +255,14 @@ func (p *purse) spent() (limit, why string) {
 	return "", ""
 }
 
+// gone reports whether all the money is spent. Shares are fractions, so what they add up to
+// can be a little less.
+func (p *purse) gone() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.g.BudgetUSD > 0 && p.g.BudgetUSD-p.cost < 1e-6
+}
+
 // share says how many agents can run at once from here on.
 func (p *purse) share(places int) {
 	p.mu.Lock()
