@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -36,6 +37,7 @@ type team struct {
 	joined store.Joined // List: the tasks whose work the tip has
 
 	why, limit string   // the limit that ended the run
+	busy       string   // as in run, of any lane
 	passed     string   // where the checks of all joined tasks passed before any lane started
 	later      []string // what went wrong in other lanes after the run was to end
 }
@@ -98,6 +100,9 @@ func (t *team) do(ctx context.Context) (Outcome, error) {
 	outcome, err := t.proceed(ctx)
 	if over, ok := waited(err); ok { // before any lane started, else the lane says so
 		t.limit, t.why = "goal_minutes", over.why
+		if t.final.st.Status == store.Accepted || slices.ContainsFunc(t.lanes, func(r *run) bool { return r.landedAt == "" && r.proven }) {
+			t.busy = over.name
+		}
 		t.out.say("%s", over.why)
 		outcome, err = OutOfBudget, nil
 	}
@@ -415,8 +420,9 @@ func (t *team) work(ctx context.Context) (Outcome, error) {
 	ended := make(chan end)
 	running, said := 0, map[string]bool{}
 	var first error
-	// Finished work first: it can still join when a limit is reached, which ends the run once
-	// a task needs an agent.
+	// Finished work first: it can still join when a limit is reached, one task after the other,
+	// as none has time left to wait for a name that another has. What cannot join then does not
+	// keep the rest from it. The run ends once a task needs an agent.
 	turn := slices.Clone(t.lanes)
 	slices.SortStableFunc(turn, func(a, b *run) int {
 		if a.proven == b.proven {
@@ -440,7 +446,7 @@ func (t *team) work(ctx context.Context) (Outcome, error) {
 			}
 		}
 		t.purse.share(min(t.g.Parallel, len(t.lanes)-over))
-		if first == nil && t.limit == "" && ctx.Err() == nil {
+		if first == nil && (t.limit == "" || limit != "") && ctx.Err() == nil {
 			for _, r := range turn {
 				if t.fates[r.task.ID] != waiting {
 					continue
@@ -451,7 +457,7 @@ func (t *team) work(ctx context.Context) (Outcome, error) {
 						missing = append(missing, d)
 					}
 				}
-				if len(missing) == 0 && running < t.g.Parallel && (limit == "" || r.proven || running == 0) {
+				if len(missing) == 0 && running < t.g.Parallel && (limit == "" || running == 0 && (r.proven || t.limit == "")) {
 					r.say("Starting")
 					t.fates[r.task.ID], t.passed = working, ""
 					running++
@@ -481,7 +487,7 @@ func (t *team) work(ctx context.Context) (Outcome, error) {
 		running--
 		id := e.r.task.ID
 		t.fates[id] = stopped
-		ending := first != nil || t.limit != ""
+		ending := first != nil || t.limit != "" && limit == ""
 		switch {
 		case e.outcome == Accepted:
 			t.fates[id] = joined
@@ -489,10 +495,14 @@ func (t *team) work(ctx context.Context) (Outcome, error) {
 		case e.outcome == Blocked:
 			t.fates[id] = stuck
 			t.blocked(e.r)
-		case !ending && e.outcome == OutOfBudget:
-			t.limit, t.why = e.r.limit, e.r.why
-			cancel()
 		case e.outcome == OutOfBudget:
+			t.busy = cmp.Or(t.busy, e.r.busy)
+			if t.limit == "" && first == nil {
+				t.limit, t.why = e.r.limit, e.r.why
+			}
+			if limit == "" { // else no other lane runs
+				cancel()
+			}
 		case !ending:
 			first = e.err
 			if !echo(first) {
@@ -797,7 +807,9 @@ func (t *team) report(outcome Outcome, failed error) error {
 	case outcome == Blocked:
 		next = t.retry()
 	case outcome == OutOfBudget:
-		next = t.raise(t.limit)
+		if next = t.raise(t.limit); t.busy != "" { // first, as an approval would drop finished work
+			next = t.onceFree(t.busy)
+		}
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Outcome: %s\nNext: %s\n", outcome, next)

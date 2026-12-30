@@ -209,7 +209,7 @@ type purse struct {
 }
 
 // waitedOut is the error of a wait for a name that goal_minutes ended.
-type waitedOut struct{ why string }
+type waitedOut struct{ why, name string }
 
 func (e waitedOut) Error() string { return e.why }
 
@@ -242,8 +242,8 @@ func (r *run) hold(ctx context.Context, uses []string) (free func(), err error) 
 		who = "the last checks"
 	}
 	free, err = store.Use(timed, uses, waits(r.say, who))
-	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-		err = waitedOut{fmt.Sprintf("the time limit goal_minutes (%s) was reached while %s waited for %s", r.limits.goal(r.g), who, names(uses))}
+	if taken := (store.Taken{}); errors.As(err, &taken) && ctx.Err() == nil {
+		err = waitedOut{fmt.Sprintf("the time limit goal_minutes (%s) was reached while %s waited for %s", r.limits.goal(r.g), who, name(taken.Name)), taken.Name}
 	}
 	return free, err
 }

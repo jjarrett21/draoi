@@ -91,6 +91,7 @@ type run struct {
 	dir      string            // the current attempt's worktree, which may be gone
 	from     string            // of the last checks: where the change begins that the person would merge
 	limit    string            // the GOAL.md limit that ended the run
+	busy     string            // the name that then was not free, if the work needs no more time than its checks
 	note     string            // what an earlier run left that the report should mention
 
 	checks    []checked
@@ -639,7 +640,14 @@ func (r *run) late(outcome Outcome, err error) (Outcome, error) {
 	}
 	r.limit, r.why = "goal_minutes", over.why
 	r.st.OverLimit = r.st.OverLimit || r.proven
-	r.say("%s", over.why)
+	reviewed := r.g.ReviewOff || settled(r.reviews, r.commits[r.st.Attempt]) >= 0
+	if r.moved || reviewed && (r.proven || r.judging || r.isFinal()) {
+		r.busy = over.name
+	}
+	if r.proven && !r.moved && !r.isFinal() {
+		r.why += fmt.Sprintf(". Attempt %d passed its check. Its work is kept as %s", r.st.Attempt, r.attemptRef(r.st.Attempt))
+	}
+	r.say("%s", r.why)
 	return OutOfBudget, r.save()
 }
 

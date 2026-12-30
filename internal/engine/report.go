@@ -57,7 +57,9 @@ func (r *run) report(outcome Outcome, failed error) error {
 	case outcome == Blocked:
 		next = r.retry()
 	case outcome == OutOfBudget:
-		next = r.raise(r.limit, r.proven)
+		if next = r.raise(r.limit, r.proven); r.busy != "" {
+			next = r.onceFree(r.busy)
+		}
 	}
 
 	var b strings.Builder
@@ -86,6 +88,11 @@ func (r *run) report(outcome Outcome, failed error) error {
 
 	fmt.Fprintf(&b, "\n## Time and cost\nTime: %s since approval\nCost: %s\n", r.spentTime(), r.spentMoney())
 	return replace(r.s.ReportPath(), b.String())
+}
+
+// onceFree is what to do when only a name that was taken kept finished work from being done.
+func (w *whole) onceFree(use string) string {
+	return fmt.Sprintf("run \"draoi run %s\" again once %s is free", w.g.ID, name(use))
 }
 
 func (w *whole) spentTime() time.Duration {

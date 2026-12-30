@@ -15,6 +15,14 @@ const (
 	useQuiet = time.Second           // how long a wait says nothing
 )
 
+// Taken is the error of a wait for a name that ctx ended. It reads and matches as that of ctx.
+type Taken struct {
+	Name string
+	error
+}
+
+func (e Taken) Unwrap() error { return e.error }
+
 // Use takes names, each of which only one step on this computer can have at a time, and
 // waits for them until ctx ends. Once it has waited a while for one it calls waits with it.
 // free gives them back, and so does the OS if this process dies.
@@ -76,7 +84,7 @@ func use(ctx context.Context, name string, waits func(name string)) (unlock func
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, Taken{name, ctx.Err()}
 		case <-time.After(usePause):
 		}
 	}

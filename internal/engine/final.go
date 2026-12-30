@@ -70,7 +70,7 @@ func (t *team) finish(ctx context.Context) (Outcome, error) {
 		err = fmt.Errorf("the last checks: %w", err)
 	}
 	if outcome == OutOfBudget {
-		t.limit, t.why = t.final.limit, t.final.why
+		t.limit, t.why, t.busy = t.final.limit, t.final.why, t.final.busy
 	}
 	return outcome, err
 }

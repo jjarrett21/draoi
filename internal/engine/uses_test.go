@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -173,8 +175,8 @@ func ambush(dir string) string {
 const arms = "test -e DIR/held || touch DIR/arm; "
 
 // waitEnds runs g with an ambush set, or that something in the run sets, and has the wait for
-// name end. Then it runs g again with the name free, and requires that this accepts it.
-func waitEnds(t *testing.T, root, dir, name string, interrupt bool, c *squad, look func()) (again *squad) {
+// name end. rerun says whether the goal then needs no more time. Then it runs g again with the name free, and requires that this accepts it.
+func waitEnds(t *testing.T, root, dir, name string, interrupt, rerun bool, c *squad, look func()) (again *squad) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -209,7 +211,11 @@ func waitEnds(t *testing.T, root, dir, name string, interrupt bool, c *squad, lo
 		}
 	} else {
 		endsAs(t, outcome, OutOfBudget, err)
-		wantAll(t, report(t, root), "Outcome: out_of_budget\nNext: raise goal_minutes in GOAL.md", "waited for "+name)
+		next := "raise goal_minutes in GOAL.md"
+		if rerun {
+			next = "run \"draoi run g\" again once " + name + " is free\n"
+		}
+		wantAll(t, report(t, root), "Outcome: out_of_budget\nNext: "+next, "waited for "+name)
 	}
 	look()
 	free()
@@ -261,7 +267,10 @@ func TestUses_WaitEnds(t *testing.T) {
 				if tc.first {
 					write(t, filepath.Join(dir, "arm"), "")
 				}
-				again := waitEnds(t, root, dir, uses, interrupt, c, func() {
+				again := waitEnds(t, root, dir, uses, interrupt, tc.done, c, func() {
+					if !interrupt && tc.status == store.Verifying {
+						wantAll(t, report(t, root), "Attempt 1 passed its check", ". Its work is kept as refs/draoi/g/t/1\n")
+					}
 					if st := state(t, root); st.Status != tc.status || st.Counted != 0 || st.PID != 0 || !interrupt && st.OverLimit != (tc.status == store.Verifying) {
 						t.Errorf("state: %+v", st)
 					}
@@ -306,7 +315,7 @@ func TestUses_WaitEndsLarge(t *testing.T) {
 					write(t, filepath.Join(dir, "arm"), "")
 				}
 				c := ab(map[string][]string{"b review": {in(tc.reviewerB) + finds(t)}})
-				again := waitEnds(t, root, dir, uses, interrupt, c, func() {
+				again := waitEnds(t, root, dir, uses, interrupt, tc.done || tc.reviewerB != "", c, func() {
 					sound(t, root, tc.joined...)
 					if b := taskState(t, root, "b"); b.Counted != 0 || b.Attempt != 1 {
 						t.Errorf("b: %+v", b)
@@ -394,6 +403,81 @@ func TestUses_ForOneStep(t *testing.T) {
 	}
 }
 
+// Finished work joins also when the goal's time or money is used up, one task after the other:
+// a and b passed, and share a name, when their run was stopped.
+func TestUses_FinishedWorkAtTheLimit(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	stopped, runs := large(t, map[string]string{"a": usesLine("fin-shared", "fin-other"), "b": usesLine("fin-shared"), "c": ""}, "budget_usd: 10\n", func(root string) {
+		write(t, filepath.Join(root, "c_test.sh"), proofOf("c")+"if ls [ab]/done 2>/dev/null && ! test -f "+dir+"/free; then\n"+stays(dir, "check")+"fi\n")
+		// Once there is a file meet, which names the folder of a run's signs, a check of one ends
+		// only when the other lane has said that it waits, or that it is over.
+		for me, other := range map[string]string{"a": "b", "b": "a"} {
+			write(t, filepath.Join(root, me+"_test.sh"), "if test -e "+dir+"/meet; then d=$(cat "+dir+"/meet); i=0; until test -e $d/"+other+"-Waiting || test -e $d/"+other+"-the || test -e $d/"+other+"-Done; do i=$((i+1)); test $i -gt 6000 && exit 9; sleep 0.02; done; fi\n"+proofOf(me))
+		}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out := &on{text: "Waiting for another task to join", fn: cancel}
+	c := &squad{scripts: map[string][]string{"c": {makes("c")}}}
+	for _, me := range []string{"a", "b"} {
+		c.scripts[me] = []string{"wait_for " + runs + "/c-Done\n" + makes(me)}
+	}
+	signs := &signs{dir: runs}
+	outcome, err := runWithin(ctx, standard(), stopped, "g", noPersonal, use(c), io.MultiWriter(out, signs))
+	t.Logf("%s\n%v", out, err)
+	endsAs(t, outcome, "", err)
+	sound(t, stopped, "c")
+	write(t, filepath.Join(dir, "free"), "")
+	noTime := func(root string) { setLimits(root, func(l *limits) { l.goal = always(0) }) }
+	goes := func(name string, f func(t *testing.T, root string)) {
+		root := copyOf(t, stopped)
+		for _, task := range []string{"a", "b"} {
+			if st := taskState(t, root, task); st.Status != store.Verifying || st.Attempt != 1 {
+				t.Fatalf("%s: %+v", task, st)
+			}
+		}
+		t.Run(name, func(t *testing.T) { f(t, root) }) // not at once: they share the names
+	}
+	goes("time", func(t *testing.T, root string) {
+		noTime(root)
+		seen := t.TempDir()
+		write(t, filepath.Join(dir, "meet"), seen)
+		outcome, _, err := runLarge(t, context.Background(), root, seen, &squad{})
+		endsAs(t, outcome, Accepted, err)
+		os.Remove(filepath.Join(dir, "meet"))
+		sound(t, root, "a", "b", "c")
+	})
+	goes("money", func(t *testing.T, root string) {
+		changes(t, root, "c", func(st *store.TaskState) { st.CostUSD, st.CostKnown = 10, true })
+		changes(t, root, store.Final, func(st *store.TaskState) { st.CostUSD, st.CostKnown = 10, true })
+		again(t, root, Accepted)
+		sound(t, root, "a", "b", "c")
+	})
+	goes("another goal has both", func(t *testing.T, root string) {
+		noTime(root)
+		free := holdsName(t, "fin-shared")
+		for range 2 {
+			again(t, root, OutOfBudget)
+			sound(t, root, "c")
+		}
+		wantAll(t, report(t, root), "Next: run \"draoi run g\" again once fin-shared is free\n", "waited for fin-shared. Attempt 1 passed its check. Its work is kept as refs/draoi/g/")
+		free()
+		again(t, root, Accepted)
+		sound(t, root, "a", "b", "c")
+	})
+	goes("another goal has one", func(t *testing.T, root string) {
+		noTime(root)
+		free := holdsName(t, "fin-other")
+		again(t, root, OutOfBudget)
+		sound(t, root, "b", "c")
+		wantAll(t, report(t, root), "again once fin-other is free\n", "waited for fin-other. ")
+		free()
+		again(t, root, Accepted)
+		sound(t, root, "a", "b", "c")
+	})
+}
+
 // approve and verify have no limit, so only Ctrl-C ends their wait.
 func TestUses_ApproveAndVerify(t *testing.T) {
 	t.Parallel()
@@ -460,6 +544,15 @@ func TestUses_FreedByKill(t *testing.T) {
 	t.Parallel()
 	t.Run("panic", func(t *testing.T) {
 		t.Parallel()
+		// In a process that collects no garbage, which would close a lock file that is forgotten.
+		if os.Getenv("GOGC") != "off" {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestUses_FreedByKill$/^panic$", "-test.v")
+			cmd.Env = append(os.Environ(), "GOGC=off")
+			if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "--- PASS: TestUses_FreedByKill/panic") {
+				t.Errorf("%v\n%s", err, out)
+			}
+			return
+		}
 		root, dir := large(t, map[string]string{"a": usesLine("freed-panic"), "b": ""}, "", nil)
 		c := &squad{scripts: map[string][]string{"a": {stays(dir, "a")}, "b": {makes("b")}}}
 		c.started = func(task string) {
