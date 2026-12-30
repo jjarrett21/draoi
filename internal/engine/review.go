@@ -252,7 +252,7 @@ func (r *run) over(n int, limit, why string) error {
 	if r.isFinal() {
 		return overLimit{limit, why + ". All checks passed, but the review of the whole goal is not finished"}
 	}
-	return overLimit{limit, fmt.Sprintf("%s. Attempt %d passed its check but its review is not finished. Its work is kept as %s", why, n, r.attemptRef(n))}
+	return overLimit{limit, fmt.Sprintf("%s. Attempt %d passed its check but its review is not finished. %s", why, n, r.outlook(n))}
 }
 
 // scripts runs the scripts that showed a bug in the work of earlier attempts on

@@ -645,7 +645,7 @@ func (r *run) late(outcome Outcome, err error) (Outcome, error) {
 		r.busy = over.name
 	}
 	if r.proven && !r.moved && !r.isFinal() {
-		r.why += fmt.Sprintf(". Attempt %d passed its check. Its work is kept as %s", r.st.Attempt, r.attemptRef(r.st.Attempt))
+		r.why += fmt.Sprintf(". Attempt %d passed its check. %s", r.st.Attempt, r.outlook(r.st.Attempt))
 	}
 	r.say("%s", r.why)
 	return OutOfBudget, r.save()
@@ -762,6 +762,15 @@ func (r *run) attemptRefs() string {
 }
 
 func (r *run) attemptRef(n int) string { return r.attemptRefs() + "/" + strconv.Itoa(n) }
+
+// outlook says what becomes of the work of attempt n, which passed its check. Only a goal with
+// one task has an approval keep it.
+func (r *run) outlook(n int) string {
+	if r.team == nil {
+		return "Its work is kept as " + r.attemptRef(n)
+	}
+	return fmt.Sprintf("The next approval drops its work, and %s stays only for you to look at", r.attemptRef(n))
+}
 
 // free is the number of the next attempt. Only one without a ref is free: whatever is
 // there, the saved state can have forgotten finished work.

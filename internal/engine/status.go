@@ -256,6 +256,8 @@ func (r *run) waitsFor() string {
 		return fmt.Sprintf("waits for %s, which are blocked", names(stuck))
 	case len(missing) > 0:
 		return "waits for " + names(missing)
+	case r.proven && !r.joinable():
+		return fmt.Sprintf("attempt %d passed its check, waits for its review%s", r.st.Attempt, failed)
 	case r.st.Status == store.Running || r.st.Status == store.Verifying:
 		return fmt.Sprintf("attempt %d was interrupted%s", r.st.Attempt, failed)
 	}

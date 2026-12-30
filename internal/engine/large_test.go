@@ -749,6 +749,10 @@ func TestLarge_LimitLeavesChecks(t *testing.T) {
 				for _, r := range rs {
 					wantAll(t, r, "Next: raise "+limit+" in GOAL.md", "What starts again from nothing: a, b, c, d")
 				}
+				const drops = "The next approval drops its work, and refs/draoi/g/a/1 stays only for you to look at"
+				wantAll(t, out, "[a] the ", ". Attempt 1 passed its check but its review is not finished. "+drops)
+				wantAll(t, rs[0], "\n| a | waits for its review |", "Attempt 1 passed its check but did not join. "+drops)
+				wantAll(t, rs[1], "\n  a: attempt 1 passed its check, waits for its review\n")
 				again(t, root, OutOfBudget) // the check runs again, and ends at once
 				if a := taskState(t, root, "a"); a.Status != store.Verifying || a.Counted != 0 {
 					t.Errorf("a: %+v", a)
@@ -1373,7 +1377,7 @@ func TestLarge_InterruptedJoin(t *testing.T) {
 			t.Errorf("%s: %+v, %+v, %v", task, st, ev, err)
 		}
 	}
-	wantAll(t, report(t, root), "Attempt 1 passed its check but did not join. Its work is kept as refs/draoi/g/b/1")
+	wantAll(t, report(t, root), "Attempt 1 passed its check but did not join. The next approval drops its work, and refs/draoi/g/b/1 stays only for you to look at")
 	write(t, filepath.Join(dir, "free"), "")
 	mustApprove(t, root)
 	outcome, _, err = runLarge(t, context.Background(), root, t.TempDir(), &squad{scripts: map[string][]string{"b": {makes("b")}, "c": {makes("c")}, "b review": {finds(t)}, "c review": {finds(t)}}})

@@ -199,8 +199,10 @@ func (r *run) state() string {
 		return "blocked"
 	case r.team.fates[r.task.ID] == barred || r.team.fates[r.task.ID] == waiting && r.st.Base == "":
 		return "not started"
-	case r.proven:
+	case r.joinable():
 		return "waits to join"
+	case r.proven:
+		return "waits for its review"
 	}
 	return "not done"
 }
@@ -244,7 +246,7 @@ func (r *run) standsAt() string {
 	}
 	s := fmt.Sprintf("not done; failed attempts since %s: %d", since(r.st), r.st.Counted)
 	if r.proven {
-		s += fmt.Sprintf(". Attempt %d passed its check but did not join. Its work is kept as %s", r.st.Attempt, r.attemptRef(r.st.Attempt))
+		s += fmt.Sprintf(". Attempt %d passed its check but did not join. %s", r.st.Attempt, r.outlook(r.st.Attempt))
 	}
 	if r.st.Attempt > 0 {
 		s += ". Its files are in " + name(filepath.Dir(r.s.AttemptDir(r.task.ID, r.st.Attempt)))
