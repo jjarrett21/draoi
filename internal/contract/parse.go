@@ -96,6 +96,7 @@ func LoadGoal(root, goalID string, cfg Config) (Goal, error) {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		errs = append(errs, err)
 	}
+	broken := false
 	for _, e := range entries {
 		id := e.Name()
 		if strings.HasPrefix(id, ".") {
@@ -107,9 +108,16 @@ func LoadGoal(root, goalID string, cfg Config) (Goal, error) {
 		}
 		t, err := loadTask(root, goalID, id)
 		errs = append(errs, err)
+		broken = broken || err != nil
 		g.Tasks = append(g.Tasks, t)
 	}
-	errs = append(errs, inFile(dir, validateNames(g)), validateOrder(g), validateOverlap(g), validateCovers(g), validateRisky(cfg, g), validateProof(root, g), validateOnDisk(root, cfg, g))
+	errs = append(errs, inFile(dir, validateNames(g)), validateOrder(g))
+	// Not for a file that may say which task comes first where that was not understood, nor
+	// for more tasks than allowed: it takes the cube of their number.
+	if !broken && len(g.Tasks) <= maxTasks {
+		errs = append(errs, validateOverlap(g))
+	}
+	errs = append(errs, validateCovers(g), validateRisky(cfg, g), validateProof(root, g), validateOnDisk(root, cfg, g))
 
 	if err := errors.Join(errs...); err != nil {
 		return Goal{}, err

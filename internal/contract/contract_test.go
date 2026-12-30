@@ -706,6 +706,20 @@ func TestLoad_Overlap(t *testing.T) {
 			wantProblems(t, several(t, map[string]string{"a": tc.a, "b": tc.b}), tc.want...)
 		})
 	}
+	// One that cannot be read may say which task it waits for.
+	t.Run("one cannot be read", func(t *testing.T) {
+		t.Parallel()
+		wantProblems(t, several(t, map[string]string{"a": owns("lib/"), "b": "depends_on: a\n" + owns("lib/")}),
+			`.draoi/goals/g/tasks/b/TASK.md: "depends_on" must be a list of "- item" lines`)
+	})
+	t.Run("too many tasks", func(t *testing.T) {
+		t.Parallel()
+		tasks := map[string]string{}
+		for i := range 21 {
+			tasks[fmt.Sprintf("t%02d", i)] = owns("lib/")
+		}
+		wantProblems(t, several(t, tasks), ".draoi/goals/g/tasks: 21 tasks, at most 20 are allowed")
+	})
 	t.Run("one after the other, with one between", func(t *testing.T) {
 		t.Parallel()
 		wantProblems(t, several(t, map[string]string{"a": owns("lib/"), "b": after("c") + owns("lib/"), "c": after("a")}))
@@ -738,6 +752,26 @@ func TestLoad_ProofOfAnotherTask(t *testing.T) {
 			wantProblems(t, root, tc.want...)
 		})
 	}
+}
+
+// A goal with one task that was approved before this was looked at stays valid.
+func TestLoad_ProofInAnotherLetterCase(t *testing.T) {
+	t.Parallel()
+	const lines = "owns:\n- A_test.sh\nproof:\n- a_test.sh\n"
+	root := several(t, map[string]string{"a": lines})
+	write(t, root, "a_test.sh", "true\n")
+	if _, err := os.Stat(filepath.Join(root, "A_test.sh")); err == nil {
+		t.Skip("this disk takes both names for one file")
+	}
+	write(t, root, "A_test.sh", "true\n")
+	wantProblems(t, root)
+	wantProblems(t, several(t, map[string]string{"a": strings.Replace(lines, "A_test", "a_test", 1)}),
+		`proof file "a_test.sh" does not exist`, `task "a" cannot own its proof file "a_test.sh"`)
+
+	root = several(t, map[string]string{"a": lines, "b": ""})
+	write(t, root, "a_test.sh", "true\n")
+	write(t, root, "A_test.sh", "true\n")
+	wantProblems(t, root, `task "a" cannot own its proof file "a_test.sh"`)
 }
 
 func TestLoad_SeveralCoverTheRequirements(t *testing.T) {
