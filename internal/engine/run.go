@@ -59,7 +59,7 @@ type run struct {
 	repo   gitx.Repo
 	s      *store.Store
 	build  Builder
-	out    io.Writer
+	out    *terminal
 	// Reads the personal config afresh. An agent can write to that file, so it is
 	// used only where it gives the approved agents.
 	personal func() (contract.Personal, error)
@@ -147,7 +147,7 @@ func runWithin(ctx context.Context, l limits, root, goalID string, personal func
 	}
 	defer unlock()
 
-	r := &run{limits: l, repo: repo, s: s, build: build, personal: personal, out: out, g: g, cfg: cfg, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID, began: time.Now()}
+	r := &run{limits: l, repo: repo, s: s, build: build, personal: personal, out: &terminal{out: out}, g: g, cfg: cfg, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID, began: time.Now()}
 	// An old report must not outlive a run that dies before writing its own.
 	if err := os.Remove(s.ReportPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
@@ -164,15 +164,15 @@ func runWithin(ctx context.Context, l limits, root, goalID string, personal func
 		return "", errors.Join(err, fmt.Errorf("write the report: %w", rerr))
 	}
 	if r.g.BudgetUSD > 0 && unpriced(r.st) {
-		fmt.Fprintf(out, "warning: budget_usd is set%s\n", unenforced)
+		r.out.say("warning: budget_usd is set%s", unenforced)
 	}
 	if err == nil {
-		fmt.Fprintf(out, "Outcome: %s\n", outcome)
+		r.out.say("Outcome: %s", outcome)
 	}
 	if errors.Is(err, context.Canceled) && !errors.Is(err, ErrVoided) {
-		fmt.Fprintf(out, "Interrupted: \"draoi run %s\" continues it\n", goalID)
+		r.out.say("Interrupted: \"draoi run %s\" continues it", goalID)
 	}
-	fmt.Fprintf(out, "Report: %s\n", name(s.ReportPath()))
+	r.out.say("Report: %s", name(s.ReportPath()))
 	return outcome, err
 }
 
@@ -201,7 +201,7 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 			outcome, err, written = "", errors.Join(err, kerr), false
 		}
 		if r.confNote = configNote(r.config, "this run"); r.confNote != "" {
-			fmt.Fprintf(r.out, "warning: %s", r.confNote)
+			r.out.say("warning: %s", r.confNote)
 		}
 		r.warnOthers(ctx) // after the approval is safe: looking at other goals can be slow
 	}
@@ -209,7 +209,7 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 		if r.headNote = headNote(r.repo, r.g, r.cfg, noted(r.rec, r.repo.Root)); r.headNote == "" {
 			note(r.rec, r.repo.Root, headAt{})
 		} else {
-			fmt.Fprintf(r.out, "warning: %s", r.headNote)
+			r.out.say("warning: %s", r.headNote)
 		}
 		// From memory, after every process: an agent can write to the saved record.
 		serr := r.save()
@@ -269,7 +269,7 @@ func (r *run) keepRefs() {
 			note = fmt.Sprintf("something changed or deleted %s during this run, and it could not be put back at %s, the commit of attempt %d: %s", ref, commit, n, name(err.Error()))
 		}
 		r.refNotes = append(r.refNotes, note)
-		fmt.Fprintf(r.out, "warning: %s\n", note)
+		r.say("warning: %s", note)
 	}
 }
 
@@ -376,7 +376,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	// Saved by an earlier run that was stopped or left a process behind.
 	unfinished := r.st.Settings != ""
 	// First, so that nothing left from a killed run is still writing.
-	if err := stopLeftover(&r.st, r.out); err != nil {
+	if err := stopLeftover(&r.st, r.say); err != nil {
 		return "", err
 	}
 	if r.rec, err = r.s.LoadRecord(); err != nil {
@@ -420,7 +420,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		}
 	}
 	settle(&r.st, r.reviews)
-	fmt.Fprint(r.out, unset(r.cfg, used...))
+	r.say("%s", unset(r.cfg, used...))
 	again := fmt.Sprintf("run \"draoi approve %s\"", r.g.ID)
 	if r.tip, err = r.repo.Resolve(r.ref); err != nil {
 		return "", needsApproval{fmt.Errorf("branch draoi/%s: %w: %s", r.g.ID, err, again)}
@@ -463,7 +463,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	if r.st.Baseline && (r.st.Status == store.Running || r.st.Status == store.Verifying) {
 		// Not an attempt: there is nothing to judge, and it runs again if needed.
 		r.note = "The baseline check of an earlier run was interrupted."
-		fmt.Fprintln(r.out, r.note)
+		r.say("%s", r.note)
 		r.st.Status, r.st.Baseline = store.Pending, false
 	}
 	switch r.st.Status {
@@ -676,7 +676,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	r.tries = append(r.tries, tried{n: n, agent: r.maker(), result: "stopped"})
-	fmt.Fprintf(r.out, "Attempt %d\n", n)
+	r.say("Attempt %d", n)
 
 	start := r.tip
 	// Only a counted attempt's commit: a stopped one may not even set up.
@@ -691,7 +691,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	}
 	defer func() {
 		if err := remove(); err != nil {
-			fmt.Fprintf(r.out, "warning: could not remove the attempt worktree: %s\n", name(err.Error()))
+			r.say("warning: could not remove the attempt worktree: %s", name(err.Error()))
 		}
 	}()
 	r.dir = dir
@@ -987,7 +987,7 @@ func (r *run) outOf(limit, why string) (Outcome, error) {
 		r.st.Status = store.Pending
 	}
 	r.st.OverLimit = r.proven
-	fmt.Fprintln(r.out, why)
+	r.say("%s", why)
 	return OutOfBudget, r.save()
 }
 
@@ -1132,7 +1132,7 @@ func (r *run) fail(v verdict, tree string, timedOut bool) (Outcome, error) {
 	if v.clean {
 		r.st.LastCounted = 0
 	}
-	fmt.Fprintf(r.out, "Attempt %d failed\n", r.st.Attempt)
+	r.say("Attempt %d failed", r.st.Attempt)
 	stuck, early := "", r.early()
 	switch {
 	case early:
@@ -1155,9 +1155,12 @@ func (r *run) fail(v verdict, tree string, timedOut bool) (Outcome, error) {
 	// time and money spent stay.
 	r.st.Takeover, r.st.RestartClean, r.st.Counted, r.st.LastCounted = true, true, 0, 0
 	r.st.LastTree, r.st.LastFailureHash, r.st.LastFindings = "", "", ""
-	fmt.Fprintf(r.out, "Taking over: %s starts again from the approved work (%s)\n", second, stuck)
+	r.say("Taking over: %s starts again from the approved work (%s)", second, stuck)
 	return "", r.save()
 }
+
+// say tells the person how the task goes; what is of the whole goal goes to out.say.
+func (r *run) say(format string, args ...any) { r.out.say(format, args...) }
 
 func (r *run) elapsed() float64 { return r.before + time.Since(r.began).Seconds() }
 

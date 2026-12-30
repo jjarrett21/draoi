@@ -73,7 +73,7 @@ func (r *run) others(ctx context.Context, known map[string]other) map[string]oth
 func (r *run) warnOthers(ctx context.Context) {
 	warn := func(warning string) {
 		r.warnings = append(r.warnings, warning)
-		fmt.Fprintf(r.out, "warning: %s\n", warning)
+		r.out.say("warning: %s", warning)
 	}
 	now := r.others(ctx, r.atStart)
 	if now == nil {

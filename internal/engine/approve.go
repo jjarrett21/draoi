@@ -245,7 +245,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		return err
 	}
 	// Before anything runs: an orphan of a killed run could disturb it.
-	if err := stopLeftover(&state, out); err != nil {
+	if err := stopLeftover(&state, (&terminal{out: out}).say); err != nil {
 		return err
 	}
 

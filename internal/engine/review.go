@@ -283,7 +283,7 @@ func (r *run) review(ctx context.Context, n int, commit string) (store.Review, e
 	path := filepath.Join(r.s.AttemptDir(r.task.ID, n), "review.log")
 	var whys []string
 	for {
-		fmt.Fprintf(r.out, "Review of attempt %d\n", n)
+		r.say("Review of attempt %d", n)
 		found, why, err := r.inspect(ctx, n, commit, path)
 		if err != nil {
 			return store.Review{}, err
@@ -296,7 +296,7 @@ func (r *run) review(ctx context.Context, n int, commit string) (store.Review, e
 			return store.Review{}, fmt.Errorf("%w: agent %s did not review attempt %d, and a second try went no better: %s; the output of the last try is in %s",
 				gate.ErrEnvironment, name(r.agents.Review.Name), n, strings.Join(slices.Compact(whys), "; then: "), name(path))
 		}
-		fmt.Fprintf(r.out, "The review does not count: %s\nTrying once more\n", name(why))
+		r.say("The review does not count: %s\nTrying once more", name(why))
 	}
 	for i := range rv.Findings {
 		f := &rv.Findings[i]
@@ -336,7 +336,7 @@ func (r *run) inspect(ctx context.Context, n int, commit, path string) (found []
 	}
 	defer func() {
 		if err := remove(); err != nil {
-			fmt.Fprintf(r.out, "warning: could not remove the review worktree: %s\n", name(err.Error()))
+			r.say("warning: could not remove the review worktree: %s", name(err.Error()))
 		}
 	}()
 	log, err := create(path)

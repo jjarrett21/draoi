@@ -35,7 +35,7 @@ func usablePS() error {
 // stopLeftover stops what earlier runs left recorded: the process one was waiting
 // on when it was killed, and one that could not be stopped before. What may still
 // be alive moves to LeftPID, where no later process overwrites it.
-func stopLeftover(st *store.TaskState, out io.Writer) error {
+func stopLeftover(st *store.TaskState, say func(format string, args ...any)) error {
 	// shortcut: one survivor is kept, so a second one replaces it; keep a list if
 	// unkillable processes turn out to happen more than once.
 	left, leftStart := 0, ""
@@ -49,7 +49,7 @@ func stopLeftover(st *store.TaskState, out io.Writer) error {
 		}
 		err := proc.KillGroup(p.pid, p.start)
 		if errors.Is(err, proc.ErrSurvivors) {
-			fmt.Fprintf(out, "warning: process %d of an earlier run may still be alive: %s\n", p.pid, name(err.Error()))
+			say("warning: process %d of an earlier run may still be alive: %s", p.pid, name(err.Error()))
 			left, leftStart = p.pid, p.start
 		} else if err != nil {
 			return fmt.Errorf("%w: stop process %d of an earlier run: %w", gate.ErrEnvironment, p.pid, err)
@@ -99,7 +99,7 @@ func stopRecorded(repo gitx.Repo, goalID string, out io.Writer) error {
 		if st.PID == 0 && st.LeftPID == 0 {
 			continue
 		}
-		if err := stopLeftover(&st, out); err != nil {
+		if err := stopLeftover(&st, (&terminal{out: out}).say); err != nil {
 			return err
 		}
 		if err := s.SaveTask(t.Name(), st); err != nil {
@@ -174,9 +174,9 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 	}
 	if r.st.Kept != "" {
 		r.note = fmt.Sprintf("Attempt %d does not hold the work that the approval kept, so it is not used.", n)
-		fmt.Fprintln(r.out, r.note)
+		r.say("%s", r.note)
 	} else {
-		fmt.Fprintf(r.out, "Attempt %d was interrupted\n", n)
+		r.say("Attempt %d was interrupted", n)
 		r.tries = append(r.tries, tried{n: n, agent: r.maker(), result: "interrupted"})
 	}
 	r.st.Status, r.st.Kept, r.st.OverLimit = store.Pending, "", false

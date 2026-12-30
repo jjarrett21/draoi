@@ -1310,7 +1310,7 @@ func TestWarnOthers_StopsOnCancel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	var out strings.Builder
-	r := &run{repo: gitx.Repo{Root: root}, s: opened(root), g: contract.Goal{ID: "g"}, out: &out}
+	r := &run{repo: gitx.Repo{Root: root}, s: opened(root), g: contract.Goal{ID: "g"}, out: &terminal{out: &out}}
 	began := time.Now()
 	r.warnOthers(ctx)
 	if took := time.Since(began); took > 5*time.Second {
