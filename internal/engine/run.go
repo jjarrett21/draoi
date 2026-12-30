@@ -84,8 +84,7 @@ type run struct {
 	settings string        // git's settings before anything untrusted ran
 	looked   bool          // lookErr is what unchanged found since the last process
 	lookErr  error
-	began    time.Time
-	before   float64 // seconds spent before this run
+	purse    *purse
 
 	moved    bool              // the goal branch holds passing work: the task is not pending again
 	proven   bool              // an attempt's commit passed its check and failed no gate since: the task is not pending again
@@ -146,7 +145,7 @@ func runWithin(ctx context.Context, l limits, root, goalID string, personal func
 	}
 	defer unlock()
 
-	r := &run{limits: l, repo: repo, s: s, build: build, personal: personal, out: &terminal{out: out}, g: g, cfg: cfg, task: g.Tasks[0], branch: &branch{repo: repo, goal: goalID}, began: time.Now()}
+	r := &run{limits: l, repo: repo, s: s, build: build, personal: personal, out: &terminal{out: out}, g: g, cfg: cfg, task: g.Tasks[0], branch: &branch{repo: repo, goal: goalID}, purse: newPurse(l, g)}
 	// An old report must not outlive a run that dies before writing its own.
 	if err := os.Remove(s.ReportPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
@@ -371,7 +370,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	if r.st, err = r.s.LoadTask(r.task.ID); err != nil {
 		return "", err
 	}
-	r.before = r.st.ElapsedSec
+	r.purse.earlier(r.st.ElapsedSec, r.st.CostUSD)
 	// Saved by an earlier run that was stopped or left a process behind.
 	unfinished := r.st.Settings != ""
 	// First, so that nothing left from a killed run is still writing.
@@ -405,6 +404,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	r.g, r.cfg, r.task, r.dogma = g, cfg, g.Tasks[0], dogma
+	r.purse.bound(g)
 	if r.agents, err = r.approved(r.cfg); err != nil {
 		return "", err
 	}
@@ -529,7 +529,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 // work runs attempts until one decides the outcome.
 func (r *run) work(ctx context.Context) (Outcome, error) {
 	if r.st.Counted == 0 {
-		if limit, why := r.spent(); limit != "" {
+		if limit, why := r.purse.spent(); limit != "" {
 			return r.outOf(limit, why)
 		}
 		if err := r.baseline(ctx); err != nil {
@@ -662,7 +662,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if err := r.unedited(); err != nil {
 		return "", err
 	}
-	if limit, why := r.spent(); limit != "" {
+	if limit, why := r.purse.spent(); limit != "" {
 		return r.outOf(limit, why)
 	}
 	n, err := r.free(ctx)
@@ -788,13 +788,13 @@ func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log
 	if err != nil {
 		return agentEnd{}, err
 	}
-	var budget float64 // 0 = no limit
-	if r.g.BudgetUSD > 0 {
-		budget = r.g.BudgetUSD - r.st.CostUSD
+	budget, ok := r.purse.reserve()
+	if !ok { // to the agent, no money left would read as no limit
+		return agentEnd{limit: "budget_usd", why: fmt.Sprintf("the money limit budget_usd ($%.2f) leaves nothing for %s", r.g.BudgetUSD, what)}, nil
 	}
 	watched, onStart, onEnd, done := r.watch(ctx, r.st.Status)
 	limit := r.limits.attempt(r.g)
-	left := r.limits.goal(r.g) - time.Duration(r.elapsed()*float64(time.Second))
+	left := r.limits.goal(r.g) - time.Duration(r.purse.elapsed()*float64(time.Second))
 	goalCut := left < limit
 	if goalCut {
 		limit = left
@@ -810,6 +810,7 @@ func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log
 		Dir: dir, Prompt: text, Attempt: n, Env: proc.Env(slices.Concat(r.cfg.Env, a.Env)),
 		BudgetUSD: budget, Log: log, OnStart: started, OnEnd: onEnd,
 	})
+	r.purse.settle(budget, res)
 	timedOut := errors.Is(agentErr, context.DeadlineExceeded)
 	if res.CostKnown {
 		r.st.CostUSD += res.CostUSD
@@ -966,17 +967,6 @@ func (r *run) judge(ctx context.Context, kind, title, command, commit, path stri
 		}
 	}
 	return ev, v, nil
-}
-
-// spent names the limit of GOAL.md that is reached, if one is, and says why.
-func (r *run) spent() (limit, why string) {
-	switch {
-	case r.elapsed() >= r.limits.goal(r.g).Seconds():
-		return "goal_minutes", fmt.Sprintf("the time limit goal_minutes (%s) was reached", r.limits.goal(r.g))
-	case r.g.BudgetUSD > 0 && r.st.CostUSD >= r.g.BudgetUSD:
-		return "budget_usd", fmt.Sprintf("the money limit budget_usd ($%.2f) was reached", r.g.BudgetUSD)
-	}
-	return "", ""
 }
 
 // outOf ends the run because a limit of GOAL.md is reached.
@@ -1161,10 +1151,8 @@ func (r *run) fail(v verdict, tree string, timedOut bool) (Outcome, error) {
 // say tells the person how the task goes; what is of the whole goal goes to out.say.
 func (r *run) say(format string, args ...any) { r.out.say(format, args...) }
 
-func (r *run) elapsed() float64 { return r.before + time.Since(r.began).Seconds() }
-
 func (r *run) save() error {
-	r.st.ElapsedSec = r.elapsed()
+	r.st.ElapsedSec = r.purse.elapsed()
 	return errors.Join(r.s.SaveTask(r.task.ID, r.st), r.s.SaveRecord(r.rec))
 }
 

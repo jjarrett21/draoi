@@ -6,7 +6,10 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/jjarrett21/draoi/internal/agent"
+	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gitx"
 )
 
@@ -94,4 +97,86 @@ func (b *branch) move(commit string) error {
 	}
 	b.tip = commit
 	return err
+}
+
+// purse is the time and money that a goal has, for all agents that work on it. What a task
+// is said to have cost is in its own state.
+type purse struct {
+	limits limits
+	began  time.Time // of this run
+
+	mu       sync.Mutex
+	g        contract.Goal // for its goal_minutes and budget_usd
+	before   float64       // seconds spent since approval, up to this run
+	cost     float64       // dollars that agents said they spent since approval
+	reserved float64       // dollars that agents which still run may spend
+}
+
+// newPurse is the purse of g for a run that begins now.
+func newPurse(l limits, g contract.Goal) *purse {
+	return &purse{limits: l, began: time.Now(), g: g}
+}
+
+// earlier says what was spent since approval before this run.
+func (p *purse) earlier(seconds, cost float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.before, p.cost = seconds, cost
+}
+
+// bound has the limits of g apply.
+func (p *purse) bound(g contract.Goal) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.g = g
+}
+
+// elapsed is the seconds spent since approval.
+func (p *purse) elapsed() float64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.before + time.Since(p.began).Seconds()
+}
+
+// spent names the limit of GOAL.md that is reached, if one is, and says why. Money that is
+// only reserved is not spent.
+func (p *purse) spent() (limit, why string) {
+	elapsed := p.elapsed()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch {
+	case elapsed >= p.limits.goal(p.g).Seconds():
+		return "goal_minutes", fmt.Sprintf("the time limit goal_minutes (%s) was reached", p.limits.goal(p.g))
+	case p.g.BudgetUSD > 0 && p.cost >= p.g.BudgetUSD:
+		return "budget_usd", fmt.Sprintf("the money limit budget_usd ($%.2f) was reached", p.g.BudgetUSD)
+	}
+	return "", ""
+}
+
+// reserve sets aside what one agent may spend, all that is left, until settle. 0 with ok is
+// no limit. Without ok nothing is left, and the agent may not start.
+func (p *purse) reserve() (share float64, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.g.BudgetUSD <= 0 {
+		return 0, true
+	}
+	share = p.g.BudgetUSD - p.cost - p.reserved
+	if share <= 0 {
+		return 0, false
+	}
+	p.reserved += share
+	return share, true
+}
+
+// settle gives back the share of an agent that ended, and counts what it said it cost, also
+// if that is more than its share. One that did not say, as when it was killed, counts as
+// nothing: its task's state has that the cost is not known.
+func (p *purse) settle(share float64, res agent.Result) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reserved -= share
+	if res.CostKnown {
+		p.cost += res.CostUSD
+	}
 }

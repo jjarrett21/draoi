@@ -44,7 +44,7 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 		return err
 	}
 	defer unlock()
-	r := &run{limits: standard(), repo: repo, s: s, g: g, began: time.Now()}
+	r := &run{limits: standard(), repo: repo, s: s, g: g, purse: newPurse(standard(), g)}
 	if r.approval, err = s.LoadApproval(); err != nil {
 		return err
 	}
@@ -121,8 +121,9 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 	}
 	if r.st.Status != store.Blocked {
 		next := fmt.Sprintf("run \"draoi run %s\"", r.g.ID)
-		r.before = r.st.ElapsedSec
-		if limit, _ := r.spent(); limit != "" && !r.counts(cleared(r.reviews, r.st.Attempt)) {
+		r.purse.earlier(r.st.ElapsedSec, r.st.CostUSD)
+		r.purse.bound(r.g)
+		if limit, _ := r.purse.spent(); limit != "" && !r.counts(cleared(r.reviews, r.st.Attempt)) {
 			next = r.raise(limit, r.waits())
 		}
 		fmt.Fprintf(out, "Next: %s\n", next)

@@ -180,7 +180,8 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		fmt.Fprintln(&shown, "\nwarning: the accepted work has no review on record. If its check still passes, a yes accepts it without one.")
 	}
 	// The state, approval and evidence as they are before anything runs.
-	was := &run{limits: standard(), repo: r, s: s, g: g, cfg: cfg, task: task, st: state, reviews: reviews, before: state.ElapsedSec, began: time.Now()}
+	was := &run{limits: standard(), repo: r, s: s, g: g, cfg: cfg, task: task, st: state, reviews: reviews, purse: newPurse(standard(), g)}
+	was.purse.earlier(state.ElapsedSec, state.CostUSD)
 	work, why := was.finished(files, removed, old, modes)
 	if work != "" || why != "" {
 		history := "passed its check before a limit ended the run"
@@ -409,7 +410,8 @@ func (r *run) finished(files []file, removed []string, base string, modes bool) 
 	changed, before, err := r.edited(files, removed, modes)
 	limit := ""
 	if err == nil {
-		limit, _ = before.spent()
+		r.purse.bound(before)
+		limit, _ = r.purse.spent()
 	}
 	switch {
 	case !r.st.OverLimit && limit == "" && r.st.Kept == "":
@@ -444,9 +446,9 @@ func (r *run) finished(files []file, removed []string, base string, modes bool) 
 }
 
 // edited names the files that differ from those of the approved commit in more than
-// limits, agents and whether there is a review. before is r with the old goal.
-func (r *run) edited(files []file, removed []string, modes bool) (changed []string, before run, err error) {
-	before = *r
+// limits, agents and whether there is a review. before is the goal as it was approved.
+func (r *run) edited(files []file, removed []string, modes bool) (changed []string, before contract.Goal, err error) {
+	before = r.g
 	var old, now []file
 	for _, f := range files {
 		data, exec, err := r.repo.File(r.approval.BaseCommit, f.path)
@@ -468,7 +470,7 @@ func (r *run) edited(files []file, removed []string, modes bool) (changed []stri
 		}
 		return nil, before, errors.Join(errors.New("they are not the ones that were approved"), err)
 	}
-	before.g = g
+	before = g
 	if !reflect.DeepEqual(lasting(g), lasting(r.g)) {
 		changed = append(changed, goal)
 	}

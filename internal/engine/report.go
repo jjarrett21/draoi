@@ -49,7 +49,7 @@ func (r *run) report(outcome Outcome, failed error) error {
 			next = fmt.Sprintf("branch draoi/%s already holds work that passed the task check; %s", r.g.ID, next)
 		}
 		// Else approving would keep it.
-		if limit, _ := r.spent(); limit == "" && !r.st.OverLimit && r.judging && !r.moved && errors.Is(failed, gate.ErrEnvironment) {
+		if limit, _ := r.purse.spent(); limit == "" && !r.st.OverLimit && r.judging && !r.moved && errors.Is(failed, gate.ErrEnvironment) {
 			next += fmt.Sprintf(", or run \"draoi approve %s\", which drops that attempt and starts again", r.g.ID)
 		}
 	case outcome == Accepted:
@@ -149,7 +149,7 @@ func (r *run) report(outcome Outcome, failed error) error {
 		cost += "\nBudget: budget_usd is set" + unenforced
 	}
 	fmt.Fprintf(&b, "\n## Time and cost\nTime: %s since approval\nCost: %s\n",
-		time.Duration(r.elapsed()*float64(time.Second)).Round(time.Second), cost)
+		time.Duration(r.purse.elapsed()*float64(time.Second)).Round(time.Second), cost)
 
 	return replace(r.s.ReportPath(), b.String())
 }

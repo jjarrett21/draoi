@@ -250,7 +250,7 @@ func (r *run) scripts(ctx context.Context, n int, commit string) (still []string
 			continue
 		}
 		// Work that the branch holds, or that needs no review any more, starts no agent.
-		if limit, why := r.spent(); limit != "" && r.branch.at() != commit && !r.counts(commit) {
+		if limit, why := r.purse.spent(); limit != "" && r.branch.at() != commit && !r.counts(commit) {
 			log.Close()
 			return nil, nil, r.over(n, limit, why)
 		}
@@ -303,7 +303,7 @@ func (r *run) review(ctx context.Context, n int, commit string) (store.Review, e
 		if !f.Blocking() || f.Script == "" {
 			continue
 		}
-		if limit, why := r.spent(); limit != "" {
+		if limit, why := r.purse.spent(); limit != "" {
 			return store.Review{}, r.over(n, limit, why)
 		}
 		// One that cannot be read would fail for ever, whatever the work is.
@@ -327,7 +327,7 @@ func (r *run) review(ctx context.Context, n int, commit string) (store.Review, e
 // found, or why that is not a review. Nothing else it leaves is used.
 func (r *run) inspect(ctx context.Context, n int, commit, path string) (found []store.Finding, why string, err error) {
 	// Before the agent starts: to it, no money left would read as no limit.
-	if limit, why := r.spent(); limit != "" {
+	if limit, why := r.purse.spent(); limit != "" {
 		return nil, "", r.over(n, limit, why)
 	}
 	dir, remove, err := r.repo.AddWorktree(commit)
