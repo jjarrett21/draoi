@@ -38,6 +38,8 @@ func TestMain(m *testing.M) {
 		}())
 	case "hold":
 		hold()
+	case "use":
+		useForever()
 	case "full-disk":
 		fullDisk()
 	case "save-forever":

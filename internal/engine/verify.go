@@ -73,15 +73,19 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 		return false, err
 	}
 
-	var checks []struct{ kind, title, command string }
+	type step struct {
+		kind, title, command, who string
+		uses                      []string
+	}
+	var checks []step
 	for _, task := range g.Order() {
 		title := "task check"
 		if g.Large() {
 			title = "check of task " + task.ID
 		}
-		checks = append(checks, struct{ kind, title, command string }{"task", title, task.Check})
+		checks = append(checks, step{"task", title, task.Check, "task " + task.ID, task.Uses})
 	}
-	checks = append(checks, struct{ kind, title, command string }{"goal", "goal check", g.Check})
+	checks = append(checks, step{"goal", "goal check", g.Check, "the goal check", everyUse(g)})
 	fmt.Fprintf(out, "On commit %s:\n", head)
 	if cfg.Setup != "" {
 		fmt.Fprintf(out, "  setup, before each check: %s\n", name(cfg.Setup))
@@ -98,7 +102,9 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 		}
 		defer os.Remove(log.Name())
 		defer func() { log.Close() }() // it can be replaced
-		ev, err := gate.Check(ctx, repo, g, cfg, gate.CheckSpec{Kind: c.kind, Command: c.command, Commit: head, Timeout: g.CheckTimeout, Log: &log, OnEnd: seal.look})
+		ev, err := gate.Check(ctx, repo, g, cfg, gate.CheckSpec{Kind: c.kind, Command: c.command, Commit: head, Timeout: g.CheckTimeout, Log: &log, OnEnd: seal.look, Hold: func(ctx context.Context) (func(), error) {
+			return store.Use(ctx, c.uses, waits((&terminal{out: out}).say, c.who))
+		}})
 		if err != nil {
 			return false, err
 		}

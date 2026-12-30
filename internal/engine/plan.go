@@ -469,7 +469,9 @@ func (p *planner) prove(ctx context.Context) (why string, err error) {
 	}
 	defer os.Remove(log.Name())
 	defer func() { log.Close() }() // it can be replaced
-	ev, err := gate.Check(ctx, p.repo, g, p.cfg, gate.CheckSpec{Kind: "baseline", Command: task.Check, Commit: commit, Timeout: p.limits.check(g), Log: &log})
+	ev, err := gate.Check(ctx, p.repo, g, p.cfg, gate.CheckSpec{Kind: "baseline", Command: task.Check, Commit: commit, Timeout: p.limits.check(g), Log: &log, Hold: func(ctx context.Context) (func(), error) {
+		return store.Use(ctx, task.Uses, waits((&terminal{out: p.out}).say, "the draft"))
+	}})
 	// The check is the planner's code.
 	if serr := sameSettings(p.repo, p.settings); err != nil || serr != nil {
 		if err != nil && ctx.Err() == nil {

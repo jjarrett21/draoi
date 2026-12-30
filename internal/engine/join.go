@@ -79,7 +79,7 @@ func (r *run) join(ctx context.Context, n int, commit, tree string) (Outcome, er
 			return refuse(verdict{why: why, clean: true}, "its changes are out of scope")
 		}
 		var v verdict
-		if ev, v, err = r.judge(ctx, "task", "task check, joined", r.task.Check, work, filepath.Join(dir, "check.log")); err != nil {
+		if ev, v, err = r.judge(ctx, "task", "task check, joined", r.task.Uses, r.task.Check, work, filepath.Join(dir, "check.log")); err != nil {
 			return "", err
 		}
 		if v.why != "" {
@@ -108,7 +108,7 @@ func (r *run) join(ctx context.Context, n int, commit, tree string) (Outcome, er
 
 // stillPasses runs the check of a task that joined before on commit.
 func (r *run) stillPasses(ctx context.Context, other contract.Task, commit, path string) (verdict, error) {
-	_, v, err := r.judge(ctx, "joined", "check of task "+other.ID, other.Check, commit, path)
+	_, v, err := r.judge(ctx, "joined", "check of task "+other.ID, other.Uses, other.Check, commit, path)
 	if v.why != "" {
 		v.why = fmt.Sprintf("the work breaks task %s, which is done and has to stay so. With both together, %s. The command of that check: %s", other.ID, v.why, name(other.Check))
 	}

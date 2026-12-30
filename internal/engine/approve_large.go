@@ -104,7 +104,7 @@ func (p *part) saveOpen(s *store.Store) error {
 
 // try runs the task's check on commit. p.output is nil after an error that leaves nothing
 // to show.
-func (p *part) try(ctx context.Context, r gitx.Repo, view contract.Goal, cfg contract.Config, commit string, seal *guard) error {
+func (p *part) try(ctx context.Context, r gitx.Repo, view contract.Goal, cfg contract.Config, commit string, seal *guard, out io.Writer) error {
 	log, err := os.CreateTemp("", "draoi-baseline-*")
 	if err != nil {
 		return err
@@ -116,7 +116,9 @@ func (p *part) try(ctx context.Context, r gitx.Repo, view contract.Goal, cfg con
 		kind = "task"
 	}
 	var checkErr error
-	p.ev, checkErr = gate.Check(ctx, r, view, cfg, gate.CheckSpec{Kind: kind, Command: p.task.Check, Commit: commit, Timeout: view.CheckTimeout, Log: &log, OnEnd: seal.look})
+	p.ev, checkErr = gate.Check(ctx, r, view, cfg, gate.CheckSpec{Kind: kind, Command: p.task.Check, Commit: commit, Timeout: view.CheckTimeout, Log: &log, OnEnd: seal.look, Hold: func(ctx context.Context) (func(), error) {
+		return store.Use(ctx, p.task.Uses, waits((&terminal{out: out}).say, "task "+p.task.ID))
+	}})
 	if seal.err != nil {
 		return seal.err
 	}
@@ -497,7 +499,7 @@ func tryAll(ctx context.Context, r gitx.Repo, g, view contract.Goal, cfg contrac
 		if p.was != "" {
 			what = "Accepted task " + id
 		}
-		if err := p.try(ctx, r, t.view, cfg, t.commit, seal); err != nil {
+		if err := p.try(ctx, r, t.view, cfg, t.commit, seal, out); err != nil {
 			if p.output != nil {
 				fmt.Fprintf(out, "%s: the check could not be completed. Output, from setup if setup failed:\n%s", what, block(p.output))
 			}

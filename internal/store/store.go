@@ -192,19 +192,26 @@ func (s *Store) Lock() (unlock func(), err error) {
 	}, nil
 }
 
-// flock takes the lock at path. The OS frees it when this process dies. The file
-// is never deleted: that would allow two holders.
+// flock takes the goal's lock at path.
 func (s *Store) flock(path string, perm fs.FileMode) (unlock func(), err error) {
+	unlock, err = flock(path, 0, perm)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		err = fmt.Errorf("goal %s is already running here or in another worktree of this repo", s.goal)
+	}
+	return unlock, err
+}
+
+// flock takes the lock at path, opened with flag too, or fails at once, with EWOULDBLOCK if
+// it is taken. The OS frees it when this process dies. The file is never deleted: that would
+// allow two holders.
+func flock(path string, flag int, perm fs.FileMode) (unlock func(), err error) {
 	// os.OpenFile sets close-on-exec, so an agent cannot keep the lock after Draoi dies.
-	f, err := safefile.Open(path, os.O_CREATE|os.O_RDWR, perm)
+	f, err := safefile.Open(path, os.O_CREATE|os.O_RDWR|flag, perm)
 	if err != nil {
 		return nil, err
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, fmt.Errorf("goal %s is already running here or in another worktree of this repo", s.goal)
-		}
 		return nil, fmt.Errorf("lock %s: %w", f.Name(), err)
 	}
 	// Unlocked by hand: a child being started holds a copy of f until it execs,

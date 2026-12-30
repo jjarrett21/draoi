@@ -870,7 +870,7 @@ func (p *part) tryAlone(ctx context.Context, r gitx.Repo, s *store.Store, g cont
 			p.attempt, p.was = p.state.Attempt, old
 		}
 	}
-	checkErr := p.try(ctx, r, g, cfg, commit, seal)
+	checkErr := p.try(ctx, r, g, cfg, commit, seal, out)
 	if p.output == nil {
 		return checkErr
 	}

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -169,8 +170,11 @@ type CheckSpec struct {
 	Kind, Command, Commit string
 	Timeout               time.Duration // for setup and for the command, separately
 	Log                   **os.File     // the command's output; a new file at its path, with setup's, if setup fails
-	OnStart               func(pid int)
-	OnEnd                 func() // for setup and for the command; see proc.Cmd
+	// Called after setup, before Timeout begins: it can wait for what the command needs.
+	// free is called once the command's processes are gone.
+	Hold    func(ctx context.Context) (free func(), err error)
+	OnStart func(pid int)
+	OnEnd   func() // for setup and for the command; see proc.Cmd
 	// Called with the worktree once the command has ended, unless ctx stopped it or it
 	// left processes behind.
 	After func(dir string)
@@ -239,6 +243,14 @@ func Check(ctx context.Context, r gitx.Repo, view contract.Goal, cfg contract.Co
 		return store.Evidence{}, err
 	}
 
+	free := func() {}
+	if s.Hold != nil {
+		if free, err = s.Hold(ctx); err != nil {
+			return store.Evidence{}, err
+		}
+	}
+	free = sync.OnceFunc(free)
+	defer free() // after a panic
 	cmdCtx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()
 	ev = store.Evidence{Command: s.Command, Commit: commit, ContractHash: hash, Kind: s.Kind, Start: time.Now().UTC()}
@@ -247,6 +259,7 @@ func Check(ctx context.Context, r gitx.Repo, view contract.Goal, cfg contract.Co
 		log = *s.Log
 	}
 	ev.ExitCode, err = proc.Run(cmdCtx, proc.Cmd{Dir: dir, Argv: proc.Shell(s.Command), Env: proc.Env(cfg.Env), Out: log, OnStart: s.OnStart, OnEnd: s.OnEnd})
+	free()
 	ev.End = time.Now().UTC()
 	switch {
 	case ctx.Err() != nil:

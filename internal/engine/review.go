@@ -283,7 +283,7 @@ func (r *run) scripts(ctx context.Context, n int, commit string) (still []string
 
 func (r *run) script(ctx context.Context, n int, commit string, f store.Finding) (store.Evidence, verdict, error) {
 	path := filepath.Join(r.s.AttemptDir(r.task.ID, n), "finding-"+f.ID+".log")
-	return r.judge(ctx, "finding", "script of finding "+r.id(f.ID), f.Script, commit, path)
+	return r.judge(ctx, "finding", "script of finding "+r.id(f.ID), r.task.Uses, f.Script, commit, path)
 }
 
 // review has the review agent look at attempt n's commit, which passed its checks,

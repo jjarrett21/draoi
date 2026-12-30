@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,9 +24,10 @@ import (
 //
 //  1. team.joining: one join at a time, from reading the tip to moving the branch. Held
 //     while checks run. Waiting for it ends with the context.
-//  2. team.mu: which tasks have joined, together with the tip that has their work.
-//  3. branch.mu: the goal branch in git and where Draoi left it. Held while git runs.
-//  4. gitx has one for the list of the repo's worktrees, held while git adds or removes one.
+//  2. The names that tasks list under "uses", shared by all runs on the computer: see hold.
+//  3. team.mu: which tasks have joined, together with the tip that has their work.
+//  4. branch.mu: the goal branch in git and where Draoi left it. Held while git runs.
+//  5. gitx has one for the list of the repo's worktrees, held while git adds or removes one.
 //
 // Nothing else is locked while one of these is held: purse.mu for time and money, looks.mu
 // for what was seen of git's settings, terminal.mu for the output, and recMu for rec and
@@ -204,6 +206,68 @@ type purse struct {
 	places   int           // how many can run at once; 0 is 1
 	most     int           // the most that places was
 	settled  chan struct{} // closed when one of them ends, if something waits for that
+}
+
+// waitedOut is the error of a wait for a name that goal_minutes ended.
+type waitedOut struct{ why string }
+
+func (e waitedOut) Error() string { return e.why }
+
+// waited returns err as a waitedOut, if nothing else went wrong.
+func waited(err error) (over waitedOut, ok bool) {
+	for {
+		if over, ok = err.(waitedOut); ok {
+			return over, true
+		}
+		joined, many := err.(interface{ Unwrap() []error })
+		if !many || len(joined.Unwrap()) != 1 {
+			return over, false
+		}
+		err = joined.Unwrap()[0]
+	}
+}
+
+// hold takes the names that one step of the task uses, for the caller to free as soon as
+// the step's processes are gone. The wait for them ends with ctx or the goal's time.
+//
+// They are taken last: a lane has its place by then, an agent its share of the money, and a
+// join team.joining. Whoever has a name waits for nothing but further names, which everybody
+// takes in the same order, and for its own step, which has a time limit. So nobody can wait
+// for somebody who waits for them, in this run or in another. Setup has none.
+func (r *run) hold(ctx context.Context, uses []string) (free func(), err error) {
+	timed, cancel := context.WithTimeout(ctx, r.left())
+	defer cancel()
+	who := "task " + r.task.ID
+	if r.isFinal() {
+		who = "the last checks"
+	}
+	free, err = store.Use(timed, uses, waits(r.say, who))
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		err = waitedOut{fmt.Sprintf("the time limit goal_minutes (%s) was reached while %s waited for %s", r.limits.goal(r.g), who, names(uses))}
+	}
+	return free, err
+}
+
+// waits says that who waits for a name.
+func waits(say func(format string, args ...any), who string) func(string) {
+	return func(use string) {
+		say("Waiting for %s for %s: another task on this computer uses it", name(use), who)
+	}
+}
+
+// everyUse is the names of all tasks, which a step has that looks at the whole goal.
+func everyUse(g contract.Goal) []string {
+	var uses []string
+	for _, t := range g.Tasks {
+		uses = append(uses, t.Uses...)
+	}
+	slices.Sort(uses)
+	return slices.Compact(uses)
+}
+
+// left is the time that the goal has left.
+func (w *whole) left() time.Duration {
+	return w.limits.goal(w.g) - time.Duration(w.purse.elapsed()*float64(time.Second))
 }
 
 // newPurse is the purse of g for a run that begins now.

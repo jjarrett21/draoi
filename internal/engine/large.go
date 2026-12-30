@@ -96,6 +96,11 @@ func (t *team) again() string {
 // do has the goal's tasks worked on, and then looks at what that did to the rest.
 func (t *team) do(ctx context.Context) (Outcome, error) {
 	outcome, err := t.proceed(ctx)
+	if over, ok := waited(err); ok { // before any lane started, else the lane says so
+		t.limit, t.why = "goal_minutes", over.why
+		t.out.say("%s", over.why)
+		outcome, err = OutOfBudget, nil
+	}
 	return t.close(ctx, t.all(), func() error { return t.s.SaveJoined(t.joined) }, outcome, err)
 }
 
@@ -220,7 +225,7 @@ func (t *team) read() ([]*run, error) {
 	}
 	var lanes []*run
 	t.fates = map[string]fateOf{}
-	for _, task := range append(t.g.Order(), contract.Task{ID: store.Final}) {
+	for _, task := range append(t.g.Order(), contract.Task{ID: store.Final, Uses: everyUse(t.g)}) {
 		r := &run{whole: t.whole, team: t, task: task, commits: map[int]string{}, trees: map[string]string{}}
 		if r.st, err = t.s.LoadTask(task.ID); err != nil {
 			return nil, err
@@ -369,7 +374,7 @@ func (t *team) holds(ctx context.Context) error {
 		}
 		r.say("Checking that it still passes")
 		r.hash, r.view = hash, view
-		_, v, err := r.judge(ctx, "joined", "check of task "+r.task.ID, r.task.Check, at, t.s.LastCheckLog(r.task.ID, 0))
+		_, v, err := r.judge(ctx, "joined", "check of task "+r.task.ID, r.task.Uses, r.task.Check, at, t.s.LastCheckLog(r.task.ID, 0))
 		if err != nil {
 			return err
 		}

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jjarrett21/draoi/internal/agent"
@@ -174,7 +175,7 @@ func (r *run) again() string { return fmt.Sprintf("\"draoi run %s\" continues it
 
 // do has the goal's one task worked on, and then looks at what that did to the rest.
 func (r *run) do(ctx context.Context) (Outcome, error) {
-	outcome, err := r.proceed(ctx)
+	outcome, err := r.late(r.proceed(ctx))
 	if err != nil && r.judging && ctx.Err() == nil && !gitx.Interrupted(err) {
 		r.st.OverLimit = false // so that an approval drops work that no run gets through
 	}
@@ -626,7 +627,20 @@ func (r *run) ended(outcome Outcome, err error) (Outcome, error) {
 		r.st.Status, r.st.Baseline = store.Pending, false
 		err = errors.Join(err, r.save())
 	}
-	return outcome, err
+	return r.late(outcome, err)
+}
+
+// late has a run that ended as a stop, because its time was over while it waited for a name,
+// end as out of budget. What a stop leaves of the task's state is right for it too.
+func (r *run) late(outcome Outcome, err error) (Outcome, error) {
+	over, ok := waited(err)
+	if !ok {
+		return outcome, err
+	}
+	r.limit, r.why = "goal_minutes", over.why
+	r.st.OverLimit = r.st.OverLimit || r.proven
+	r.say("%s", over.why)
+	return OutOfBudget, r.save()
 }
 
 func (r *run) attempts(ctx context.Context) (Outcome, error) {
@@ -709,7 +723,7 @@ func (r *run) baseline(ctx context.Context) (Outcome, error) {
 	// Recorded, so that a kill here is not taken for an interrupted attempt. The
 	// next save after the check, whoever makes it, clears it.
 	r.st.Baseline = true
-	ev, checkErr := r.check(ctx, "baseline", r.task.Check, r.base, &log)
+	ev, checkErr := r.check(ctx, "baseline", r.task.Uses, r.task.Check, r.base, &log)
 	r.st.Baseline = false
 	output, err := io.ReadAll(io.NewSectionReader(log, 0, math.MaxInt64))
 	if err == nil {
@@ -912,9 +926,19 @@ func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log
 	if !ok { // to the agent, no money left would read as no limit
 		return agentEnd{limit: "budget_usd", why: fmt.Sprintf("the money limit budget_usd ($%.2f) leaves nothing for %s", r.g.BudgetUSD, what)}, nil
 	}
+	free, err := r.hold(ctx, r.task.Uses)
+	if err != nil {
+		r.purse.settle(budget, agent.Result{})
+		if over, ok := waited(err); ok {
+			return agentEnd{limit: "goal_minutes", why: over.why}, nil
+		}
+		return agentEnd{}, err
+	}
+	free = sync.OnceFunc(free)
+	defer free() // after a panic
 	watched, onStart, onEnd, done := r.watch(ctx, r.st.Status)
 	limit := r.limits.attempt(r.g)
-	left := r.limits.goal(r.g) - time.Duration(r.purse.elapsed()*float64(time.Second))
+	left := r.left()
 	goalCut := left < limit
 	if goalCut {
 		limit = left
@@ -930,6 +954,7 @@ func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log
 		Dir: dir, Prompt: text, Attempt: n, Env: proc.Env(slices.Concat(r.cfg.Env, a.Env)),
 		BudgetUSD: budget, Log: log, OnStart: started, OnEnd: onEnd,
 	})
+	free()
 	r.purse.settle(budget, res)
 	timedOut := errors.Is(agentErr, context.DeadlineExceeded)
 	if res.CostKnown {
@@ -990,7 +1015,7 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 		return v, err
 	}
 	dir := r.s.AttemptDir(r.task.ID, n)
-	ev, v, err := r.judge(ctx, "task", "task check", r.task.Check, commit, filepath.Join(dir, "check.log"))
+	ev, v, err := r.judge(ctx, "task", "task check", r.task.Uses, r.task.Check, commit, filepath.Join(dir, "check.log"))
 	if err != nil {
 		return v, err
 	}
@@ -1040,7 +1065,7 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 }
 
 func (r *run) goalCheck(ctx context.Context, n int, commit string) (verdict, error) {
-	ev, v, err := r.judge(ctx, "goal", "goal check", r.g.Check, commit, filepath.Join(r.s.AttemptDir(r.task.ID, n), "goal.log"))
+	ev, v, err := r.judge(ctx, "goal", "goal check", r.task.Uses, r.g.Check, commit, filepath.Join(r.s.AttemptDir(r.task.ID, n), "goal.log"))
 	if err == nil && v.why == "" { // a check that changed the settings proves nothing
 		r.goalEv = ev
 	}
@@ -1085,8 +1110,8 @@ func (r *run) onBranch(commit string) bool {
 }
 
 // judge runs one check on commit for gates, with its log at path. The report calls it
-// title. Once the check has run, the verdict holds its log.
-func (r *run) judge(ctx context.Context, kind, title, command, commit, path string) (ev store.Evidence, v verdict, err error) {
+// title, and it has the names in uses. Once the check has run, the verdict holds its log.
+func (r *run) judge(ctx context.Context, kind, title string, uses []string, command, commit, path string) (ev store.Evidence, v verdict, err error) {
 	log, err := create(path)
 	if err != nil {
 		return ev, v, err
@@ -1096,7 +1121,7 @@ func (r *run) judge(ctx context.Context, kind, title, command, commit, path stri
 			log.Close()
 		}
 	}()
-	ev, checkErr := r.check(ctx, kind, command, commit, &log)
+	ev, checkErr := r.check(ctx, kind, uses, command, commit, &log)
 	// The check runs the agent's code.
 	if err := r.unchanged(); err != nil {
 		return ev, v, errors.Join(err, checkErr)
@@ -1151,7 +1176,7 @@ func (r *run) recheck(ctx context.Context) error {
 		return err
 	}
 	defer func() { log.Close() }() // it can be replaced
-	ev, checkErr := r.check(ctx, "task", r.task.Check, r.branch.at(), &log)
+	ev, checkErr := r.check(ctx, "task", r.task.Uses, r.task.Check, r.branch.at(), &log)
 	if err := errors.Join(r.unchanged(), checkErr); err != nil {
 		// Running again only helps with a problem outside the branch.
 		if errors.Is(err, gate.ErrCheckout) && !errors.Is(err, gate.ErrEnvironment) {
@@ -1178,7 +1203,7 @@ func (r *run) finish(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	defer func() { log.Close() }() // it can be replaced
-	ev, checkErr := r.check(ctx, "goal", r.g.Check, r.branch.at(), &log)
+	ev, checkErr := r.check(ctx, "goal", r.task.Uses, r.g.Check, r.branch.at(), &log)
 	// The goal check can have changed the settings before anything is believed.
 	changed := r.unchanged()
 	// The task stays done, however the goal check went.
@@ -1391,10 +1416,10 @@ func (r *run) setup(ctx context.Context, dir string, log *os.File) error {
 	return err
 }
 
-// check runs gate.Check, recording its processes. Finished work stays accepted
-// while it runs, so that a kill cannot leave it stuck. A failure to save them is the
-// error, whatever the check did.
-func (r *run) check(ctx context.Context, kind, command, commit string, log **os.File) (store.Evidence, error) {
+// check runs gate.Check with the names in uses, recording its processes. Finished work stays
+// accepted while it runs, so that a kill cannot leave it stuck. A failure to save them is
+// the error, whatever the check did.
+func (r *run) check(ctx context.Context, kind string, uses []string, command, commit string, log **os.File) (store.Evidence, error) {
 	status := store.Verifying
 	if r.st.Status == store.Accepted {
 		status = store.Accepted
@@ -1402,6 +1427,7 @@ func (r *run) check(ctx context.Context, kind, command, commit string, log **os.
 	watched, onStart, onEnd, done := r.watch(ctx, status)
 	spec := gate.CheckSpec{
 		Kind: kind, Command: command, Commit: commit, Timeout: r.limits.check(r.g), Log: log, OnStart: onStart, OnEnd: onEnd,
+		Hold: func(ctx context.Context) (func(), error) { return r.hold(ctx, uses) },
 	}
 	if kind == "task" {
 		spec.After = r.keepArtifacts
