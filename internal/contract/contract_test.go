@@ -1,10 +1,12 @@
 package contract
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -60,7 +62,7 @@ func TestLoad_ReadsTaskAndDefaults(t *testing.T) {
 	}
 	want := Goal{
 		ID: "g", Check: "go test ./...", Body: "Ship login.",
-		Attempts: 3, AttemptTimeout: 30 * time.Minute, CheckTimeout: 10 * time.Minute, GoalTimeout: 180 * time.Minute,
+		Attempts: 3, AttemptTimeout: 30 * time.Minute, CheckTimeout: 10 * time.Minute, GoalTimeout: 180 * time.Minute, Parallel: 3,
 		Tasks: []Task{{
 			ID: "t", Check: "go test ./login/...", ExpectFailure: "undefined: Login", Baseline: "fail",
 			Body:  "Add a Login function that ...",
@@ -146,7 +148,7 @@ func TestLoad_Rejects(t *testing.T) {
 		{"no owns", edit(taskPath, "owns:\n  - login/\n", ""), `"owns"`},
 		{"no expect_failure", edit(taskPath, "expect_failure: undefined: Login\n", ""), `"expect_failure"`},
 		{"bad baseline", edit(taskPath, "owns:", "baseline: maybe\nowns:"), `"baseline"`},
-		{"depends_on", edit(taskPath, "owns:", "depends_on:\n- x\nowns:"), "not supported yet"},
+		{"depends_on", edit(taskPath, "owns:", "depends_on:\n- x\nowns:"), `depends on "x"`},
 		{"owns parent", edit(taskPath, "- login/\n", "- ../x\n"), "inside the repo"},
 		{"owns absolute", edit(taskPath, "- login/\n", "- /x\n"), "inside the repo"},
 		{"owns dot prefix", edit(taskPath, "- login/\n", "- ./login/\n"), "inside the repo"},
@@ -192,7 +194,7 @@ func TestLoad_Rejects(t *testing.T) {
 		{"protected quoted", put(configPath, `{"agent":"claude","protected":["'ci/'"]}`), "inside the repo"},
 		{"owns quoted", edit(taskPath, "- login/\n", "- \"login/\"\n"), "inside the repo"},
 		{"owns its proof", edit(taskPath, "- login/\n", "- login/login_test.go\n"), "cannot own its proof"},
-		{"two tasks", put(".draoi/goals/g/tasks/u/TASK.md", goodTask), "not supported yet"},
+		{"two tasks", put(".draoi/goals/g/tasks/u/TASK.md", goodTask), "both own"},
 		{"no tasks", func(t *testing.T, root string) { os.RemoveAll(filepath.Join(root, ".draoi/goals/g/tasks")) }, "no tasks"},
 		{"task name", put(".draoi/goals/g/tasks/Bad_Name/TASK.md", goodTask), "task name"},
 		{"no frontmatter", put(taskPath, "check: x\n"), "frontmatter"},
@@ -605,5 +607,287 @@ func TestPersonal_RefusesRiskyAndCheck(t *testing.T) {
 		if _, err := personalOf(t, `{"agent":"claude","`+key+`":`+value+`}`); err == nil || !strings.Contains(err.Error(), `"`+key+`" cannot be set here`) {
 			t.Errorf("%s: %v", key, err)
 		}
+	}
+}
+
+// several makes a repo whose goal g has these tasks, by name. A task owns a folder of its
+// name unless its lines say what it owns.
+func several(t *testing.T, tasks map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	write(t, root, configPath, goodConfig)
+	write(t, root, goalPath, goodGoal)
+	for name, lines := range tasks {
+		if !strings.Contains(lines, "owns:") {
+			lines += "owns:\n- " + name + "/\n"
+		}
+		if !strings.Contains(lines, "proof:") {
+			lines += "no_proof_reason: a test\n"
+		}
+		write(t, root, taskFile("g", name), "---\ncheck: true\nbaseline: pass\n"+lines+"---\nDo it.\n")
+	}
+	return root
+}
+
+// wantProblems loads goal g and wants exactly these problems, one a line.
+func wantProblems(t *testing.T, root string, want ...string) {
+	t.Helper()
+	_, _, err := Load(root, "g")
+	var got []string
+	if err != nil {
+		got = strings.Split(err.Error(), "\n")
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("problems:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func after(names ...string) string { return "depends_on:\n- " + strings.Join(names, "\n- ") + "\n" }
+
+func TestLoad_DependsOn(t *testing.T) {
+	t.Parallel()
+	const circle = "tasks wait for each other in a circle: "
+	many := map[string]string{}
+	for i := range 21 {
+		many[fmt.Sprintf("t%02d", i)] = ""
+	}
+	twenty := map[string]string{}
+	for i := range 20 {
+		twenty[fmt.Sprintf("t%02d", i)] = ""
+	}
+	for name, tc := range map[string]struct {
+		tasks map[string]string
+		want  []string
+	}{
+		"unknown":         {map[string]string{"a": "", "b": after("a", "x")}, []string{`task "b" depends on "x", which is not a task of this goal`}},
+		"itself":          {map[string]string{"a": after("a"), "b": ""}, []string{`task "a" depends on itself`}},
+		"itself, alone":   {map[string]string{"a": after("a")}, []string{`task "a" depends on itself`}},
+		"circle of two":   {map[string]string{"a": after("b"), "b": after("a")}, []string{circle + "a waits for b, b waits for a"}},
+		"circle of three": {map[string]string{"a": after("b"), "b": after("c"), "c": after("a")}, []string{circle + "a waits for b, b waits for c, c waits for a"}},
+		"named twice":     {map[string]string{"a": after("b"), "b": after("a", "a")}, []string{circle + "a waits for b, b waits for a"}},
+		"circle behind a": {map[string]string{"a": after("c"), "b": after("c"), "c": after("b")}, []string{circle + "c waits for b, b waits for c"}},
+		"all at once": {map[string]string{"a": after("b", "x"), "b": after("a"), "c": after("c"), "d": after("e"), "e": after("d")}, []string{
+			`task "a" depends on "x", which is not a task of this goal`, `task "c" depends on itself`,
+			circle + "a waits for b, b waits for a", circle + "d waits for e, e waits for d"}},
+		"diamond":   {map[string]string{"a": "", "b": after("a"), "c": after("a"), "d": after("b", "c")}, nil},
+		"20 tasks":  {twenty, nil},
+		"21 tasks":  {many, []string{".draoi/goals/g/tasks: 21 tasks, at most 20 are allowed"}},
+		"final":     {map[string]string{"a": "", "final": ""}, []string{`.draoi/goals/g/tasks: "final" cannot be the name of one of several tasks: findings about the whole goal have it`}},
+		"one final": {map[string]string{"final": ""}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			wantProblems(t, several(t, tc.tasks), tc.want...)
+		})
+	}
+}
+
+func TestLoad_Overlap(t *testing.T) {
+	t.Parallel()
+	owns := func(paths ...string) string { return "owns:\n- " + strings.Join(paths, "\n- ") + "\n" }
+	both := func(paths string) []string {
+		return []string{`tasks "a" and "b" could run at the same time, and both own ` + paths + `: let one depend on the other, or share the paths out`}
+	}
+	for name, tc := range map[string]struct {
+		a, b string
+		want []string
+	}{
+		"same file":                {owns("x.go"), owns("y.go", "x.go"), both(`["x.go"]`)},
+		"folder around it":         {owns("lib/"), owns("lib/x.go"), both(`["lib/x.go"]`)},
+		"folder around it, turned": {owns("lib/in/"), owns("lib/"), both(`["lib/in/"]`)},
+		"folder and its name":      {owns("lib/"), owns("lib"), both(`["lib"]`)},
+		"other letter case":        {owns("Lib/"), owns("lib/x.go"), both(`["lib/x.go"]`)},
+		"two of them":              {owns("x.go", "lib/"), owns("x.go", "lib/y.go"), both(`["x.go" "lib/y.go"]`)},
+		"apart":                    {owns("lib/"), owns("lib2/", "lib.go"), nil},
+		"one after the other":      {owns("lib/"), after("a") + owns("lib/"), nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			wantProblems(t, several(t, map[string]string{"a": tc.a, "b": tc.b}), tc.want...)
+		})
+	}
+	t.Run("one after the other, with one between", func(t *testing.T) {
+		t.Parallel()
+		wantProblems(t, several(t, map[string]string{"a": owns("lib/"), "b": after("c") + owns("lib/"), "c": after("a")}))
+	})
+}
+
+// A proof file is nobody's to change, whichever task has it.
+func TestLoad_ProofOfAnotherTask(t *testing.T) {
+	t.Parallel()
+	const proof = "proof:\n- a_test.sh\n"
+	for name, tc := range map[string]struct {
+		b, goal string
+		want    []string
+	}{
+		"both list it":      {proof, "", nil},
+		"folder around it":  {"owns:\n- sub/\nproof:\n- sub/b_test.sh\n", "", nil},
+		"owned":             {"owns:\n- a_test.sh\n", "", []string{`task "b" cannot own "a_test.sh", a proof file of task "a"`}},
+		"owned, comes last": {after("a") + "owns:\n- a_test.sh\n", "", []string{`task "b" cannot own "a_test.sh", a proof file of task "a"`}},
+		"of the goal":       {"owns:\n- goal_test.sh\n", "proof:\n- goal_test.sh\n", []string{`task "b" cannot own its proof file "goal_test.sh"`}},
+		"other letter case": {"owns:\n- A_test.sh\n", "", []string{`task "b" cannot own "a_test.sh", a proof file of task "a"`,
+			`.draoi/goals/g/tasks/b/TASK.md: "owns" path "A_test.sh" exists on disk with a different case`}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := several(t, map[string]string{"a": proof, "b": tc.b})
+			write(t, root, goalPath, strings.Replace(goodGoal, "---\n", "---\n"+tc.goal, 1))
+			for _, file := range []string{"a_test.sh", "sub/b_test.sh", "goal_test.sh"} {
+				write(t, root, file, "true\n")
+			}
+			wantProblems(t, root, tc.want...)
+		})
+	}
+}
+
+func TestLoad_SeveralCoverTheRequirements(t *testing.T) {
+	t.Parallel()
+	root := several(t, map[string]string{"a": "covers:\n- R2\n", "b": "covers:\n- R1\n- R2\n"})
+	const three = "---\nrequirements:\n- R1: One\n- R2: Two\n- R3: Three\n"
+	write(t, root, goalPath, strings.Replace(goodGoal, "---\n", three, 1))
+	wantProblems(t, root, `no task covers requirement "R3"`)
+	write(t, root, goalPath, strings.Replace(goodGoal, "---\n", strings.Replace(three, "- R3: Three\n", "", 1), 1))
+	wantProblems(t, root)
+}
+
+func TestLoad_Uses(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		uses []string
+		want string
+	}{
+		"none":        {nil, ""},
+		"five":        {[]string{"tdd", "web-app", "3", "d", "e"}, ""},
+		"six":         {[]string{"a", "b", "c", "d", "e", "f"}, `"uses" lists 6 names, at most 5 are allowed`},
+		"path":        {[]string{"../tdd"}, `"uses" item "../tdd": use only a-z, 0-9 and -`},
+		"letter case": {[]string{"TDD"}, `"uses" item "TDD": use only a-z, 0-9 and -`},
+	} {
+		root := repo(t)
+		if tc.uses != nil {
+			write(t, root, taskPath, strings.Replace(goodTask, "---\n", "---\nuses:\n- "+strings.Join(tc.uses, "\n- ")+"\n", 1))
+		}
+		g, _, err := Load(root, "g")
+		if tc.want != "" {
+			if err == nil || err.Error() != taskPath+": "+tc.want {
+				t.Errorf("%s: error = %v, want %q", name, err, tc.want)
+			}
+		} else if err != nil || !slices.Equal(g.Tasks[0].Uses, tc.uses) {
+			t.Errorf("%s: %+v, %v", name, g.Tasks, err)
+		}
+	}
+}
+
+func TestLoad_Parallel(t *testing.T) {
+	t.Parallel()
+	for line, want := range map[string]int{"": 3, "parallel: 1\n": 1, "parallel: 10\n": 10, "parallel: 0\n": 0, "parallel: 11\n": 0, "parallel: -1\n": 0, "parallel: two\n": 0} {
+		root := repo(t)
+		write(t, root, goalPath, strings.Replace(goodGoal, "---\n", "---\n"+line, 1))
+		g, _, err := Load(root, "g")
+		if want == 0 {
+			if err == nil || !strings.Contains(err.Error(), `GOAL.md: "parallel" must be`) {
+				t.Errorf("%q: error = %v", line, err)
+			}
+		} else if err != nil || g.Parallel != want {
+			t.Errorf("%q: %d, %v", line, g.Parallel, err)
+		}
+	}
+}
+
+func TestGoal_View(t *testing.T) {
+	t.Parallel()
+	root := several(t, map[string]string{
+		"a": "proof:\n- a_test.sh\n- both_test.sh\n", "b": "proof:\n- b_test.sh\n- both_test.sh\n", "c": after("a", "b"),
+	})
+	write(t, root, goalPath, "---\ncheck: true\nproof:\n- goal_test.sh\n---\n")
+	proofs := []string{"a_test.sh", "b_test.sh", "both_test.sh", "goal_test.sh"}
+	for _, file := range proofs {
+		write(t, root, file, "true\n")
+	}
+	load := func() Goal {
+		t.Helper()
+		g, _, err := Load(root, "g")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	g, whole := load(), load()
+	if !g.Large() || (Goal{Tasks: g.Tasks[:1]}).Large() {
+		t.Error("Large is wrong")
+	}
+	all := []string{"a", "b", "c"}
+	if v := g.View(all, true); !reflect.DeepEqual(v, whole) || mustHash(t, root, v) != mustHash(t, root, g) {
+		t.Errorf("the view of everything is %+v", v)
+	}
+	if v := g.View(all, false); mustHash(t, root, v) == mustHash(t, root, g) || len(v.Proof) != 0 {
+		t.Errorf("a view that is not final has %q", v.Proof)
+	}
+
+	v := g.View([]string{"a"}, false)
+	if got := v.ProofFiles(); !slices.Equal(got, []string{"a_test.sh", "both_test.sh"}) || len(v.Tasks) != 3 {
+		t.Errorf("view of a: proof %q, %d tasks", got, len(v.Tasks))
+	}
+	for _, file := range []string{"b_test.sh", "goal_test.sh"} {
+		if err := os.Remove(filepath.Join(root, file)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Hash(root, g); err == nil {
+		t.Error("the whole goal is hashed without its proof")
+	}
+	last := mustHash(t, root, v)
+	for _, file := range []string{"a_test.sh", "both_test.sh", configPath, goalPath, taskFile("g", "a"), taskFile("g", "b"), taskFile("g", "c"), dogmaFile} {
+		write(t, root, file, "changed "+file)
+		h := mustHash(t, root, v)
+		if h == last {
+			t.Errorf("editing %s did not change the hash of the view", file)
+		}
+		last = h
+	}
+
+	// What a caller does with a view or an order is not seen in the goal.
+	for _, tasks := range [][]Task{g.View(all, true).Tasks, g.Order()} {
+		for i := range tasks {
+			task := &tasks[i]
+			for _, list := range [][]string{task.Proof, task.Owns, task.DependsOn} {
+				for i := range list {
+					list[i] = "x"
+				}
+			}
+			task.ID = "x"
+		}
+	}
+	g.View(all, true).Proof[0] = "x"
+	if !reflect.DeepEqual(g, whole) {
+		t.Errorf("the goal changed: %+v", g)
+	}
+}
+
+func TestGoal_Order(t *testing.T) {
+	t.Parallel()
+	g := Goal{Tasks: []Task{
+		{ID: "e"}, {ID: "a", DependsOn: []string{"d"}}, {ID: "b"}, {ID: "c", DependsOn: []string{"a", "b"}}, {ID: "d"},
+	}}
+	var order []string
+	for _, task := range g.Order() {
+		order = append(order, task.ID)
+	}
+	if want := []string{"b", "d", "a", "c", "e"}; !slices.Equal(order, want) {
+		t.Errorf("order %q, want %q", order, want)
+	}
+	if g.Tasks[0].ID != "e" {
+		t.Error("the goal is sorted too")
+	}
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{{"a", "c", true}, {"d", "c", true}, {"c", "d", false}, {"a", "b", false}, {"b", "a", false}, {"a", "a", false}, {"x", "a", false}, {"a", "x", false}} {
+		if got := g.Before(tc.a, tc.b); got != tc.want {
+			t.Errorf("Before(%q, %q) = %v", tc.a, tc.b, got)
+		}
+	}
+	circle := Goal{Tasks: []Task{{ID: "a", DependsOn: []string{"b"}}, {ID: "b", DependsOn: []string{"a", "x"}}}}
+	if circle.Before("c", "a") || len(circle.Order()) != 2 {
+		t.Error("a circle is not left")
 	}
 }

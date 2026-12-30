@@ -410,6 +410,9 @@ func (p *planner) prove(ctx context.Context) (why string, err error) {
 		return why, nil
 	}
 	g, err := contract.LoadGoal(p.dir, id, p.cfg)
+	if err == nil {
+		err = refuseLarge(g) // a task can have come after tooMuch looked
+	}
 	if err != nil {
 		return err.Error(), nil
 	}

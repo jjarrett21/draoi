@@ -134,6 +134,9 @@ func runWithin(ctx context.Context, l limits, root, goalID string, personal func
 		}
 		return "", needsApproval{err}
 	}
+	if err := refuseLarge(g); err != nil {
+		return "", err
+	}
 	s, err := open(repo, goalID)
 	if err != nil {
 		return "", err

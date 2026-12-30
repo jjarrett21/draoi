@@ -58,6 +58,83 @@ func (g Goal) ProofFiles() []string {
 	return slices.Compact(files)
 }
 
+// Large reports whether g has more than one task.
+func (g Goal) Large() bool { return len(g.Tasks) > 1 }
+
+// View is a copy of g in which only tasks have proof, and g itself only if final: what a
+// commit holds that has the work of no other task yet. All tasks stay in it.
+func (g Goal) View(tasks []string, final bool) Goal {
+	g = g.clone()
+	if !final {
+		g.Proof = nil
+	}
+	for i := range g.Tasks {
+		if !slices.Contains(tasks, g.Tasks[i].ID) {
+			g.Tasks[i].Proof = nil
+		}
+	}
+	return g
+}
+
+// clone shares no memory with g.
+func (g Goal) clone() Goal {
+	g.Proof, g.Requirements, g.Tasks = slices.Clone(g.Proof), slices.Clone(g.Requirements), slices.Clone(g.Tasks)
+	for i := range g.Tasks {
+		t := &g.Tasks[i]
+		for _, list := range []*[]string{&t.Proof, &t.Owns, &t.Reads, &t.DependsOn, &t.Covers, &t.Artifacts, &t.Uses} {
+			*list = slices.Clone(*list)
+		}
+	}
+	return g
+}
+
+// Before reports whether task b depends on task a, directly or not.
+func (g Goal) Before(a, b string) bool {
+	seen := map[string]bool{} // a goal that is still to be validated can have a circle
+	var waits func(id string) bool
+	waits = func(id string) bool {
+		seen[id] = true
+		i := slices.IndexFunc(g.Tasks, func(t Task) bool { return t.ID == id })
+		return i >= 0 && slices.ContainsFunc(g.Tasks[i].DependsOn, func(d string) bool { return d == a || !seen[d] && waits(d) })
+	}
+	return waits(b)
+}
+
+// Order returns a copy of the tasks, each after those it depends on, and by name where
+// that leaves a choice.
+func (g Goal) Order() []Task {
+	left := g.clone().Tasks
+	slices.SortFunc(left, func(a, b Task) int { return strings.Compare(a.ID, b.ID) })
+	var order []Task
+	for len(left) > 0 {
+		i := slices.IndexFunc(left, func(t Task) bool {
+			return !slices.ContainsFunc(left, func(o Task) bool { return slices.Contains(t.DependsOn, o.ID) })
+		})
+		i = max(i, 0) // a circle, which LoadGoal refuses
+		order = append(order, left[i])
+		left = slices.Delete(left, i, i+1)
+	}
+	return order
+}
+
+// multiFold holds the case foldings to several ASCII letters, which the
+// strings package leaves alone and APFS does not.
+var multiFold = strings.NewReplacer(
+	"\u00df", "ss", // sharp s; its capital lowers to it
+	"\ufb00", "ff", "\ufb01", "fi", "\ufb02", "fl", "\ufb03", "ffi", "\ufb04", "ffl",
+	"\ufb05", "st", "\ufb06", "st",
+)
+
+// Fold returns paths in a form that is the same for every letter case.
+func Fold(paths ...string) []string {
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		p = strings.ToLower(strings.ToUpper(p)) // upper first folds letters such as the long s
+		out[i] = multiFold.Replace(p)
+	}
+	return out
+}
+
 func validateConfig(c Config) []error {
 	var errs []error
 	if c.Agent == "fake" && len(c.FakeScript) == 0 {
@@ -119,6 +196,9 @@ func validateGoal(g Goal) []error {
 	if !(g.BudgetUSD >= 0 && g.BudgetUSD <= math.MaxFloat64) {
 		errs = append(errs, errors.New(`"budget_usd" must be 0 or a positive number`))
 	}
+	if g.Parallel < 1 || g.Parallel > 10 {
+		errs = append(errs, errors.New(`"parallel" must be from 1 to 10`))
+	}
 	seen := map[string]bool{}
 	for _, q := range g.Requirements {
 		if !validRequirement(q.ID) || q.Text == "" {
@@ -131,8 +211,11 @@ func validateGoal(g Goal) []error {
 	return append(errs, validatePaths("proof", g.Proof)...)
 }
 
-// maxArtifacts is how many artifacts a task may list.
-const maxArtifacts = 20
+const (
+	maxTasks     = 20
+	maxArtifacts = 20
+	maxUses      = 5
+)
 
 func validateTask(t Task) []error {
 	var errs []error
@@ -157,8 +240,13 @@ func validateTask(t Task) []error {
 	if t.Body == "" {
 		errs = append(errs, errors.New("no instructions below the frontmatter"))
 	}
-	if len(t.DependsOn) > 0 {
-		errs = append(errs, errors.New(`"depends_on" is not supported yet`))
+	if len(t.Uses) > maxUses {
+		errs = append(errs, fmt.Errorf(`"uses" lists %d names, at most %d are allowed`, len(t.Uses), maxUses))
+	}
+	for _, name := range t.Uses {
+		if !validName(name) {
+			errs = append(errs, fmt.Errorf(`"uses" item %q: use only a-z, 0-9 and -`, name))
+		}
 	}
 	if len(t.Artifacts) > maxArtifacts {
 		errs = append(errs, fmt.Errorf(`"artifacts" lists %d files, at most %d are kept`, len(t.Artifacts), maxArtifacts))
@@ -187,6 +275,102 @@ func validatePaths(key string, paths []string) []error {
 		}
 	}
 	return errs
+}
+
+func validateNames(g Goal) []error {
+	var errs []error
+	if len(g.Tasks) == 0 {
+		errs = append(errs, errors.New("no tasks"))
+	}
+	if len(g.Tasks) > maxTasks {
+		errs = append(errs, fmt.Errorf("%d tasks, at most %d are allowed", len(g.Tasks), maxTasks))
+	}
+	if g.Large() && slices.ContainsFunc(g.Tasks, func(t Task) bool { return t.ID == "final" }) {
+		errs = append(errs, errors.New(`"final" cannot be the name of one of several tasks: findings about the whole goal have it`))
+	}
+	return errs
+}
+
+// validateOrder requires that "depends_on" names other tasks of g and that no tasks wait
+// for each other.
+func validateOrder(g Goal) error {
+	var errs, circles []error
+	needs := map[string][]string{} // without what is reported here, and each once
+	for _, t := range g.Tasks {
+		needs[t.ID] = nil
+	}
+	for _, t := range g.Tasks {
+		for i, d := range t.DependsOn {
+			_, known := needs[d]
+			switch {
+			case slices.Contains(t.DependsOn[:i], d):
+			case d == t.ID:
+				errs = append(errs, fmt.Errorf("task %q depends on itself", t.ID))
+			case !known:
+				errs = append(errs, fmt.Errorf("task %q depends on %q, which is not a task of this goal", t.ID, d))
+			default:
+				needs[t.ID] = append(needs[t.ID], d)
+			}
+		}
+	}
+	done := map[string]bool{}
+	var visit func(chain []string)
+	visit = func(chain []string) { // each task of chain waits for the next one
+		last := chain[len(chain)-1]
+		for _, d := range needs[last] {
+			if i := slices.Index(chain, d); i >= 0 {
+				var waits []string
+				for j, id := range chain[i:] {
+					next := d
+					if i+j+1 < len(chain) {
+						next = chain[i+j+1]
+					}
+					waits = append(waits, id+" waits for "+next)
+				}
+				circles = append(circles, errors.New("tasks wait for each other in a circle: "+strings.Join(waits, ", ")))
+			} else if !done[d] {
+				visit(append(chain, d))
+			}
+		}
+		done[last] = true
+	}
+	for _, t := range g.Tasks {
+		if !done[t.ID] {
+			visit([]string{t.ID})
+		}
+	}
+	return errors.Join(append(errs, circles...)...)
+}
+
+// validateOverlap lets two tasks own the same path only if one comes before the other.
+func validateOverlap(g Goal) error {
+	var errs []error
+	for i, a := range g.Tasks {
+		for _, b := range g.Tasks[i+1:] {
+			if g.Before(a.ID, b.ID) || g.Before(b.ID, a.ID) {
+				continue
+			}
+			var both []string
+			lowA, lowB := Fold(a.Owns...), Fold(b.Owns...)
+			for j, p := range lowA {
+				for k, q := range lowB {
+					path := b.Owns[k]
+					if !Covers([]string{p}, q) {
+						if path = a.Owns[j]; !Covers([]string{q}, p) {
+							continue
+						}
+					}
+					if !slices.Contains(both, path) {
+						both = append(both, path)
+					}
+				}
+			}
+			if len(both) > 0 {
+				errs = append(errs, fmt.Errorf("tasks %q and %q could run at the same time, and both own %q: let one depend on the other, or share the paths out", a.ID, b.ID, both))
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // validateCovers requires the tasks to cover the goal's requirements, and nothing else.
@@ -240,8 +424,16 @@ func validateProof(root string, g Goal) error {
 			errs = append(errs, fmt.Errorf("proof file: %w", err))
 		}
 		for _, t := range g.Tasks {
-			if slices.Contains(t.Owns, p) {
+			// The letter case counts for one task, so that no approval of old is refused.
+			// The scope gate ignores it for all.
+			if !slices.Contains(t.Owns, p) && !(g.Large() && slices.Contains(Fold(t.Owns...), Fold(p)[0])) {
+				continue
+			}
+			i := slices.IndexFunc(g.Tasks, func(o Task) bool { return slices.Contains(o.Proof, p) })
+			if slices.Contains(t.Proof, p) || slices.Contains(g.Proof, p) {
 				errs = append(errs, fmt.Errorf("task %q cannot own its proof file %q", t.ID, p))
+			} else {
+				errs = append(errs, fmt.Errorf("task %q cannot own %q, a proof file of task %q", t.ID, p, g.Tasks[i].ID))
 			}
 		}
 	}
@@ -283,8 +475,14 @@ func validateOnDisk(root string, c Config, g Goal) error {
 	check("protected", c.Protected)
 	check("risky", c.Risky)
 	for _, t := range g.Tasks {
+		n := len(errs)
 		check("owns", t.Owns)
 		check("reads", t.Reads)
+		if g.Large() { // several can have the same path
+			for i, err := range errs[n:] {
+				errs[n+i] = fmt.Errorf("%s: %w", taskFile(g.ID, t.ID), err)
+			}
+		}
 	}
 	return errors.Join(errs...)
 }

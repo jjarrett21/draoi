@@ -43,6 +43,14 @@ func open(repo gitx.Repo, goalID string) (*store.Store, error) {
 	return store.Open(repo.Root, common, goalID)
 }
 
+// refuseLarge is for every command that loads a goal, before it does anything else.
+func refuseLarge(g contract.Goal) error {
+	if g.Large() {
+		return needsApproval{fmt.Errorf("goal %s has %d tasks: goals with several tasks are not supported yet", g.ID, len(g.Tasks))}
+	}
+	return nil
+}
+
 // Approve shows a goal under root, asks on in, and on a yes commits what it
 // showed to the goal branch, once that commit has behaved as the task expects.
 // The user's checkout is only read, apart from Draoi's own files under .draoi/.
@@ -56,6 +64,9 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	g, _, err := contract.Load(root, goalID)
 	if err != nil {
 		return needsApproval{err}
+	}
+	if err := refuseLarge(g); err != nil {
+		return err
 	}
 	s, err := open(r, goalID)
 	if err != nil {

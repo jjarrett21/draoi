@@ -24,6 +24,7 @@ type Task struct {
 	Proof, Owns, Reads, DependsOn                           []string
 	Covers                                                  []string // ids of the goal's requirements
 	Artifacts                                               []string // files the check leaves for the person to look at
+	Uses                                                    []string // names of skills
 }
 
 // Requirement is one thing that must be true when the goal is done.
@@ -38,6 +39,7 @@ type Goal struct {
 	GoalTimeout     time.Duration
 	BudgetUSD       float64
 	ReviewOff       bool
+	Parallel        int // how many tasks may run at the same time
 	Requirements    []Requirement
 	Tasks           []Task
 }
@@ -107,13 +109,7 @@ func LoadGoal(root, goalID string, cfg Config) (Goal, error) {
 		errs = append(errs, err)
 		g.Tasks = append(g.Tasks, t)
 	}
-	switch {
-	case len(g.Tasks) == 0:
-		errs = append(errs, fmt.Errorf("%s: no tasks", dir))
-	case len(g.Tasks) > 1:
-		errs = append(errs, fmt.Errorf("%s: %d tasks: multi-task goals are not supported yet", dir, len(g.Tasks)))
-	}
-	errs = append(errs, validateCovers(g), validateRisky(cfg, g), validateProof(root, g), validateOnDisk(root, cfg, g))
+	errs = append(errs, inFile(dir, validateNames(g)), validateOrder(g), validateOverlap(g), validateCovers(g), validateRisky(cfg, g), validateProof(root, g), validateOnDisk(root, cfg, g))
 
 	if err := errors.Join(errs...); err != nil {
 		return Goal{}, err
@@ -171,7 +167,7 @@ func LoadConfig(root string) (Config, error) {
 
 // loadGoal gives a goal without a check of its own defaultCheck.
 func loadGoal(root, id, defaultCheck string) (Goal, error) {
-	g := Goal{ID: id, Attempts: 3, AttemptTimeout: 30 * time.Minute, CheckTimeout: 10 * time.Minute, GoalTimeout: 180 * time.Minute}
+	g := Goal{ID: id, Attempts: 3, AttemptTimeout: 30 * time.Minute, CheckTimeout: 10 * time.Minute, GoalTimeout: 180 * time.Minute, Parallel: 3}
 	file := goalFile(id)
 	f, err := readFrontmatter(root, file)
 	if err != nil {
@@ -189,6 +185,9 @@ func loadGoal(root, id, defaultCheck string) (Goal, error) {
 	g.Proof = f.list("proof")
 	if v, ok := f.number("attempts"); ok {
 		g.Attempts = v
+	}
+	if v, ok := f.number("parallel"); ok {
+		g.Parallel = v
 	}
 	for key, d := range map[string]*time.Duration{
 		"attempt_minutes": &g.AttemptTimeout,
@@ -242,6 +241,7 @@ func loadTask(root, goal, id string) (Task, error) {
 	t.DependsOn = f.list("depends_on")
 	t.Covers = f.list("covers")
 	t.Artifacts = f.list("artifacts")
+	t.Uses = f.list("uses")
 	return t, inFile(file, append(f.finish(), validateTask(t)...))
 }
 

@@ -32,6 +32,9 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 	if err != nil {
 		return needsApproval{err}
 	}
+	if err := refuseLarge(g); err != nil {
+		return err
+	}
 	s, err := open(repo, goalID)
 	if err != nil {
 		return err

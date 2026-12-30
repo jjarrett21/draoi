@@ -106,21 +106,21 @@ func paths(dir string) map[string]bool {
 func Scope(changed []string, g contract.Goal, t contract.Task, cfg contract.Config) error {
 	// The deny rules ignore case: on macOS an added Login_test.go overwrites
 	// login_test.go at checkout.
-	// shortcut: fold covers every alias spelled with ASCII on one side, not
+	// shortcut: Fold covers every alias spelled with ASCII on one side, not
 	// Unicode normalization or other non-ASCII foldings, which can alias a
 	// non-ASCII name. Check's ErrCheckout guard catches those.
 	draoi := []string{".draoi/"}
-	proofs := fold(append(g.ProofFiles(), t.Proof...)...)
-	protected := fold(cfg.Protected...)
+	proofs := contract.Fold(append(g.ProofFiles(), t.Proof...)...)
+	protected := contract.Fold(cfg.Protected...)
 
 	rules := []string{"under .draoi/", "proof files", "protected paths", "outside owns"}
 	found := make([][]string, len(rules))
 	for _, file := range changed {
-		low := fold(file)[0]
+		low := contract.Fold(file)[0]
 		owned := contract.Covers(t.Owns, file)
 		// A protected path needs an owns entry that is itself protected.
 		granted := slices.ContainsFunc(t.Owns, func(o string) bool {
-			return contract.Covers([]string{o}, file) && contract.Covers(protected, fold(o)[0])
+			return contract.Covers([]string{o}, file) && contract.Covers(protected, contract.Fold(o)[0])
 		})
 		var i int
 		switch {
@@ -148,23 +148,6 @@ func Scope(changed []string, g contract.Goal, t contract.Task, cfg contract.Conf
 		return nil
 	}
 	return fmt.Errorf("changes out of scope:\n%s", strings.Join(bad, "\n"))
-}
-
-// multiFold holds the case foldings to several ASCII letters, which the
-// strings package leaves alone and APFS does not.
-var multiFold = strings.NewReplacer(
-	"\u00df", "ss", // sharp s; its capital lowers to it
-	"\ufb00", "ff", "\ufb01", "fi", "\ufb02", "fl", "\ufb03", "ffi", "\ufb04", "ffl",
-	"\ufb05", "st", "\ufb06", "st",
-)
-
-func fold(paths ...string) []string {
-	out := make([]string, len(paths))
-	for i, p := range paths {
-		p = strings.ToLower(strings.ToUpper(p)) // upper first folds letters such as the long s
-		out[i] = multiFold.Replace(p)
-	}
-	return out
 }
 
 // names joins file names, which an agent chooses, so that none can forge part of

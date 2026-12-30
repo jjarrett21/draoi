@@ -26,6 +26,9 @@ func Verify(ctx context.Context, root, goalID string, out io.Writer) (passed boo
 	if err != nil {
 		return false, needsApproval{err}
 	}
+	if err := refuseLarge(g); err != nil {
+		return false, err
+	}
 	s, err := open(repo, goalID)
 	if err != nil {
 		return false, err
