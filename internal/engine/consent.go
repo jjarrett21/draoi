@@ -46,7 +46,8 @@ func consent(ctx context.Context, repo gitx.Repo, cfg contract.Config, agents []
 }
 
 // consentTo is what a consent covers in the repo at root: as the person sees it, and its
-// hash. All that is hashed is shown, and also what else of the repo reaches the agents. The order of agents does not count, nor that roles share one.
+// hash. All that is hashed is shown, and also what else of the repo reaches the agents. The
+// order of agents does not count, nor that roles share one.
 func consentTo(root string, cfg contract.Config, agents []contract.Agent) (shown []byte, hash string, err error) {
 	agents = slices.Clone(agents)
 	slices.SortStableFunc(agents, func(a, b contract.Agent) int { return cmp.Compare(a.Name, b.Name) })

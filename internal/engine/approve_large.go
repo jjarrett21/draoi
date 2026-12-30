@@ -19,8 +19,9 @@ import (
 )
 
 // approvedRef has all files that the last approval of a goal with several tasks covers, as
-// the goal branch lacks the proof of open tasks, or has an older version of it. No task can have this name. An agent can
-// move it, so what it holds counts only if its hash is Approval.Hash.
+// the goal branch lacks the proof of open tasks, or has an older version of it. No task can
+// have this name. An agent can move it, so what it holds counts only if its hash is
+// Approval.Hash.
 func approvedRef(goal string) string { return "refs/draoi/" + goal + "/_approved" }
 
 // part is a task as an approval finds it, and what the approval makes of it.
@@ -48,7 +49,8 @@ func (p *part) load(s *store.Store, reviewOff bool) (err error) {
 	return err
 }
 
-// restore saves the task's state, reviews and what shows its work passing as p has them, if that is not what is saved.
+// restore saves the task's state, reviews and what shows its work passing as p has them, if
+// that is not what is saved.
 func (p *part) restore(s *store.Store, reviewOff bool) (err error) {
 	if now, e := s.LoadTask(p.task.ID); e != nil || now != p.state {
 		err = s.SaveTask(p.task.ID, p.state)
