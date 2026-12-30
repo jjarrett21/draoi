@@ -32,7 +32,7 @@ type part struct {
 	// that its review is for. "" is a task that starts over.
 	attempt int
 	was     string
-	proof   store.Evidence // that it passed, as saved before anything ran
+	proof   store.Evidence // that it passed: as saved before anything ran, then what keep saves
 
 	ev     store.Evidence
 	output []byte // of its check; nil if none ran
@@ -73,6 +73,8 @@ func (p *part) keep(s *store.Store, commit, hash string, reviewOff bool) error {
 	p.state.Settings = "" // approving accepts git's settings as they are
 	p.state.Unpriced = false
 	p.state.Uncosted = p.state.Uncosted && p.state.CostKnown // the budget is new to the agents that ran
+	// For restore, which must not mix the old with the new.
+	p.proof = p.ev
 	err := errors.Join(s.SaveTask(p.task.ID, p.state), s.SaveEvidence(p.task.ID, p.attempt, p.ev))
 	if reviewOff {
 		return err
@@ -153,8 +155,14 @@ func acceptedOn(r gitx.Repo, s *store.Store, g contract.Goal, joined store.Joine
 			list = append(list, j)
 		}
 	}
-	if joined.Next != nil && joined.Next.Commit == old { // stopped before it was in the list
-		add(*joined.Next)
+	if joined.Next != nil { // stopped before it was in the list
+		on, err := r.Descends(old, joined.Next.Commit)
+		if gitx.Interrupted(err) {
+			return nil, err
+		}
+		if on { // not if the commit is unknown
+			add(*joined.Next)
+		}
 	}
 	if g.Large() && len(list) == 0 {
 		gone, err := lone(r, s, g.ID, old, removed)
@@ -244,6 +252,8 @@ type earlier struct {
 	from      string   // the commit that has that version
 	put       []file   // those of stay that the goal branch has in another version, or not at all
 	foreign   []string // those of stay that are not as they were where the branch left HEAD
+	gone      []string // what becomes of the tests that only the earlier approval had
+	clear     []string // what the commit is built without, before its files are written
 }
 
 // earlierProof looks at base, the goal branch at old if there is one. An older version stays
@@ -251,6 +261,7 @@ type earlier struct {
 func earlierProof(r gitx.Repo, s *store.Store, g, view contract.Goal, files []file, list []store.Join, base, old string) (e earlier, err error) {
 	e.from = base
 	left := base
+	var before []string
 	if old != "" {
 		head, err := r.Head()
 		if err != nil {
@@ -271,6 +282,9 @@ func earlierProof(r gitx.Repo, s *store.Store, g, view contract.Goal, files []fi
 		// to be one that an agent committed on the way.
 		if len(tasks) < 2 && !passes(r, s, g, list, old) {
 			e.from = left
+			if before, err = proofAt(r, old, g.ID); err != nil {
+				return e, err
+			}
 		}
 	}
 	on, err := r.Files(base)
@@ -284,13 +298,14 @@ func earlierProof(r gitx.Repo, s *store.Store, g, view contract.Goal, files []fi
 		}
 		i := slices.IndexFunc(files, func(f file) bool { return f.path == p })
 		data, exec, err := r.File(e.from, p)
-		if err != nil && !errors.Is(err, gitx.ErrNoRef) {
+		if err != nil && !noFile(err) {
 			return e, err
 		}
 		same := err == nil && sameText(data, files[i].data)
 		if err != nil || same {
 			if slices.Contains(on, p) {
 				e.off = append(e.off, p)
+				e.clear = append(e.clear, p)
 				e.committed = e.committed || same
 			}
 			continue
@@ -299,6 +314,9 @@ func earlierProof(r gitx.Repo, s *store.Store, g, view contract.Goal, files []fi
 		e.stay = append(e.stay, f)
 		if e.from != base {
 			e.put = append(e.put, f)
+			if slices.Contains(on, p) {
+				e.clear = append(e.clear, p)
+			}
 		}
 		if e.from != left {
 			if was, _, err := r.File(left, p); err != nil || !sameText(was, data) {
@@ -306,7 +324,41 @@ func earlierProof(r gitx.Repo, s *store.Store, g, view contract.Goal, files []fi
 			}
 		}
 	}
+	for _, p := range before {
+		if slices.Contains(g.ProofFiles(), p) || slices.Contains(fixed, p) || !slices.Contains(on, p) {
+			continue
+		}
+		data, exec, err := r.File(left, p)
+		if err != nil && !noFile(err) {
+			return e, err
+		}
+		if err != nil {
+			e.gone = append(e.gone, name(p)+": is taken off the goal branch")
+		} else if now, _, err := r.File(base, p); err == nil && sameText(now, data) {
+			continue
+		} else {
+			e.gone = append(e.gone, name(p)+": goes back to the version of commit "+left)
+			e.put = append(e.put, file{p, data, exec})
+		}
+		e.clear = append(e.clear, p)
+	}
 	return e, nil
+}
+
+func noFile(err error) bool { return errors.Is(err, gitx.ErrNoRef) || errors.Is(err, gitx.ErrNotFile) }
+
+// proofAt lists the proof that a goal has at commit, or nothing if the goal is not valid there.
+func proofAt(r gitx.Repo, commit, goal string) ([]string, error) {
+	dir, remove, err := checkout(r, commit)
+	if err != nil {
+		return nil, err
+	}
+	defer remove()
+	g, _, err := contract.Load(dir, goal)
+	if err != nil {
+		return nil, nil
+	}
+	return g.ProofFiles(), nil
 }
 
 func sameText(a, b []byte) bool { return bytes.Equal(contract.LF(a), contract.LF(b)) }
@@ -338,6 +390,9 @@ func (e earlier) show(out io.Writer, g contract.Goal) {
 		if e.committed {
 			fmt.Fprintln(out, "If other tests need one of these files, change it without committing it. The goal branch then keeps the version from before.")
 		}
+	}
+	if len(e.gone) > 0 {
+		fmt.Fprintf(out, "\nTests of the earlier approval that no task lists now, and that fail without its work:\n  %s\n", strings.Join(e.gone, "\n  "))
 	}
 	if len(e.stay) > 0 {
 		fmt.Fprintf(out, "\nTests that the goal branch has in an older version for now, that of commit %s:\n", e.from)
@@ -414,7 +469,7 @@ func tryAll(ctx context.Context, r gitx.Repo, g, view contract.Goal, cfg contrac
 			if p.output != nil {
 				fmt.Fprintf(out, "%s: the check could not be completed. Output, from setup if setup failed:\n%s", what, block(p.output))
 			}
-			return fmt.Errorf("task %s: %w", id, err)
+			return errors.Join(append(problems, fmt.Errorf("task %s: %w", id, err))...)
 		}
 		if p.ev.ContractHash != t.hash {
 			return mismatch(errors.New("contract hash differs"))
@@ -450,10 +505,11 @@ func tryAll(ctx context.Context, r gitx.Repo, g, view contract.Goal, cfg contrac
 
 // showTasks says of each task what its file means for the work, and in which order it goes.
 func showTasks(out io.Writer, g contract.Goal, cfg contract.Config) {
-	risky := false
+	risky, waits := false, false
 	for _, t := range g.Order() {
 		fmt.Fprintf(out, "\nTask %s\n  check, now and after every attempt: %s\n", t.ID, name(t.Check))
 		if len(t.DependsOn) > 0 {
+			waits = true
 			fmt.Fprintf(out, "  waits for: %s\n", names(t.DependsOn))
 		}
 		if len(t.Uses) > 0 {
@@ -470,6 +526,9 @@ func showTasks(out io.Writer, g contract.Goal, cfg contract.Config) {
 				fmt.Fprintf(out, "    %s\n", name(q))
 			}
 		}
+	}
+	if waits {
+		fmt.Fprintln(out, "\nWhile a task waits for others, its check may fail for any reason. When it starts, its check has to do what its TASK.md says.")
 	}
 	if risky && g.ReviewOff {
 		fmt.Fprintf(out, "\n%s\n", riskyUnreviewed)

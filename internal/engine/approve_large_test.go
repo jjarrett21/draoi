@@ -158,6 +158,7 @@ func TestApproveLarge_Shows(t *testing.T) {
 		"\nTask c\n  check, now and after every attempt: sh c_test.sh\n  waits for: a\n  uses: emulator, port\n  owns: c/\n  RISKY: owns risky paths: c/pay/\n  covers:\n    R2: Two\n",
 		"\nTask d\n  check, now and after every attempt: sh d_test.sh\n  waits for: b, a\n",
 		"Order of the work: first: a, b; after a: c; after a, b: d\nAt most 2 tasks at the same time (parallel). They share the goal's time and money.\n",
+		"\nWhile a task waits for others, its check may fail for any reason. When it starts, its check has to do what its TASK.md says.\n",
 		"attempts 3 for each task", "WARNING: review is off", "b can be a folder",
 	)
 	for _, file := range []string{"a_test.sh", "goal_test.sh", taskFile("g", "c"), goalPath} {
@@ -252,6 +253,17 @@ func TestApproveLarge_Baselines(t *testing.T) {
 			t.Errorf("%v\n%s", err, out)
 		}
 		unchanged(t, root, before)
+	})
+	t.Run("environment, after a problem", func(t *testing.T) {
+		t.Parallel()
+		root, _ := largeRepo(t, map[string]string{"a": "", "b": ""})
+		write(t, filepath.Join(root, "a_test.sh"), "exit 7\n")
+		write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":["true"],"setup":"test ! -e b_test.sh || exit 3"}`)
+		_, err := approve(root, "y\n")
+		wantError(t, err, "task a: baseline: ", "different reason (exit code 7)", "task b: ", "failed with exit code 3")
+		if !errors.Is(err, gate.ErrEnvironment) {
+			t.Errorf("err = %v", err)
+		}
 	})
 }
 
@@ -380,6 +392,41 @@ func TestApproveLarge_OlderProof(t *testing.T) {
 			has(t, root, helper)
 		})
 	}
+	// The failing test of a task that is gone would fail the goal's check for good.
+	t.Run("split into others", func(t *testing.T) {
+		t.Parallel()
+		root := setup(t, "a")
+		edit(t, taskFile("g", "a"), "  - a_test.sh\n", "  - a_test.sh\n  - new_test.sh\n")(root)
+		write(t, filepath.Join(root, "new_test.sh"), "exit 1\n")
+		left := git(t, root, "rev-parse", "HEAD")
+		mustApprove(t, root)
+		dropTask(t, root, "a")
+		addTask(t, root, "b", "")
+		addTask(t, root, "c", "")
+		out := mustApprove(t, root)
+		wantAll(t, out, "\nTests of the earlier approval that no task lists now, and that fail without its work:\n  a_test.sh: goes back to the version of commit "+left+"\n  new_test.sh: is taken off the goal branch\n")
+		if strings.Contains(out, "WARNING") {
+			t.Error(out)
+		}
+		has(t, root, helper)
+		if slices.Contains(onBranch(t, root), "new_test.sh") {
+			t.Error("new_test.sh is still on the branch")
+		}
+	})
+	t.Run("a link", func(t *testing.T) {
+		t.Parallel()
+		root := setup(t, "a", "c")
+		outside := filepath.Join(t.TempDir(), "outside")
+		write(t, outside, "outside\n")
+		body := read(t, filepath.Join(root, "a_test.sh"))
+		shellOut(t, root, "ln -sf '"+outside+"' a_test.sh && git add a_test.sh && git commit -qm link && rm a_test.sh")
+		write(t, filepath.Join(root, "a_test.sh"), body)
+		wantAll(t, mustApprove(t, root), off)
+		has(t, root, "")
+		if read(t, outside) != "outside\n" {
+			t.Error("wrote through the link")
+		}
+	})
 	t.Run("grown, and there was none", func(t *testing.T) {
 		t.Parallel()
 		root, _ := largeRepo(t, map[string]string{"a": ""})
@@ -495,12 +542,89 @@ func TestApproveLarge_KeepsAccepted(t *testing.T) {
 		states(t, root, map[string]store.TaskState{"a": {Status: store.Accepted, Attempt: 2}, "b": b})
 
 		// One that did not get to the branch counts for nothing.
-		joined.Next.Commit = git(t, root, "rev-parse", goalBranch+"~1")
+		joined.Next.Commit = git(t, root, "commit-tree", goalBranch+"^{tree}", "-p", goalBranch, "-m", "x")
 		if err := errors.Join(s.SaveJoined(store.Joined{Next: joined.Next}), s.SaveTask("a", again(2)), s.SaveTask("b", again(3))); err != nil {
 			t.Fatal(err)
 		}
 		_, err = approve(root, "y\n")
 		wantError(t, err, "task a: ", "task b: ", "already passes", "may already hold finished work")
+	})
+	// The branch can have gone on from there before anything took the join into the list.
+	for name, goOn := range map[string]func(t *testing.T, root string){
+		"a stopped join, and a commit by hand": func(t *testing.T, root string) {
+			commitOnBranch(t, root, func(dir string) { write(t, filepath.Join(dir, "a/more"), "") })
+		},
+		"a stopped join, and a stopped approval": func(t *testing.T, root string) {
+			edit(t, goalPath, "The goal.", "The goal, better.")(root)
+			dir := filepath.Join(root, ".draoi/goals/g")
+			saved := filepath.Join(t.TempDir(), "g")
+			shellOut(t, root, "cp -R '"+dir+"' '"+saved+"'")
+			mustApprove(t, root)
+			shellOut(t, root, "rm -r '"+dir+"' && cp -R '"+saved+"' '"+dir+"' && rm '"+dir+"/approval.json'")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, _, _ := ready(t)
+			s := opened(root)
+			joined, err := s.LoadJoined()
+			if err != nil {
+				t.Fatal(err)
+			}
+			joined.Next, joined.List = &joined.List[1], joined.List[:1]
+			if err := errors.Join(s.SaveJoined(joined), s.SaveTask("a", store.TaskState{Status: store.Verifying, Attempt: 2})); err != nil {
+				t.Fatal(err)
+			}
+			goOn(t, root)
+			mustApprove(t, root)
+			joinedAs(t, root, store.Join{Task: "b", Attempt: 3}, store.Join{Task: "a", Attempt: 2})
+		})
+	}
+	// Once the branch has moved, all that is saved is of the new approval.
+	t.Run("saving fails", func(t *testing.T) {
+		t.Parallel()
+		root, a, b := ready(t)
+		edit(t, goalPath, "review: off\n", "")(root)
+		s := opened(root)
+		for task, n := range map[string]int{"a": 2, "b": 3} {
+			ev, err := s.LoadEvidence(task, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SaveReviews(task, store.Reviews{List: []store.Review{{Attempt: n, Commit: ev.Commit, ContractHash: "h", By: "second", Done: true}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		log := s.BaselineLog("c")
+		if err := os.Remove(log); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(log, "x"), "")
+		_, err := approve(root, "y\n")
+		wantError(t, err, "baseline.log")
+		notApproved(t, root)
+		at := tip(t, root)
+		joined, err := s.LoadJoined()
+		if want := []store.Join{{Task: "b", Attempt: 3, Commit: at}, {Task: "a", Attempt: 2, Commit: at}}; err != nil || !slices.Equal(joined.List, want) {
+			t.Errorf("joined %+v, %v; want %+v", joined, err, want)
+		}
+		if got := git(t, root, "rev-parse", "refs/draoi/g/_approved^"); got != git(t, root, "rev-parse", at+"^") {
+			t.Error("the ref is not of the approval that moved the branch")
+		}
+		states(t, root, map[string]store.TaskState{"a": a, "b": b, "c": again(4), store.Final: again(2)})
+		for task, n := range map[string]int{"a": 2, "b": 3} {
+			ev, err := s.LoadEvidence(task, n)
+			rs, rerr := s.LoadReviews(task)
+			if err != nil || rerr != nil || ev.Commit != at || settled(rs, at) < 0 {
+				t.Errorf("%s: evidence %+v, reviews %+v, %v, %v; the branch is at %s", task, ev, rs, err, rerr, at)
+			}
+		}
+		if err := os.RemoveAll(log); err != nil {
+			t.Fatal(err)
+		}
+		if out := mustApprove(t, root); strings.Contains(out, "without a review on record") {
+			t.Error(out)
+		}
 	})
 	t.Run("a check fails", func(t *testing.T) {
 		t.Parallel()
@@ -682,17 +806,19 @@ func TestApproveLarge_EditWhileAsking(t *testing.T) {
 func TestApproveLarge_Interrupt(t *testing.T) {
 	t.Parallel()
 	root, _ := largeRepo(t, map[string]string{"a": "", "b": "", "c": ""})
+	edit(t, goalPath, "review: off\n", "")(root) // so that reviews are put back
 	mustApprove(t, root)
 	joins(t, root, "a", 2)
 	s := opened(root)
-	if err := s.SaveReviews("b", store.Reviews{}); err != nil {
+	if err := errors.Join(s.SaveReviews("a", store.Reviews{List: []store.Review{{Attempt: 2, By: "second", Done: true}}}),
+		s.SaveTask(store.Final, store.TaskState{Status: store.Blocked, Attempt: 3})); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	started, third := filepath.Join(t.TempDir(), "started"), filepath.Join(t.TempDir(), "third")
 	// What it writes about any task is put back.
-	write(t, filepath.Join(root, "b_test.sh"), "cd '"+root+"/.draoi/goals/g' && echo x > joined.json && echo x > tasks/a/state.json && echo x > tasks/c/state.json && echo x > tasks/a/attempts/2/evidence.json && echo > '"+started+"' && sleep 60\n")
+	write(t, filepath.Join(root, "b_test.sh"), "cd '"+root+"/.draoi/goals/g' && echo x > joined.json && echo x > tasks/a/state.json && echo x > tasks/c/state.json && echo x > tasks/a/attempts/2/evidence.json && echo x > tasks/a/review.json && echo x > tasks/.final/state.json && echo x > tasks/.final/review.json && echo > '"+started+"' && sleep 60\n")
 	write(t, filepath.Join(root, "c_test.sh"), "echo > '"+third+"'\n")
 	before := snapshot(t, root)
 	done := make(chan error, 1)
@@ -722,6 +848,32 @@ func TestApproveLarge_ForgedApproval(t *testing.T) {
 	notApproved(t, root)
 	if tip(t, root) != head {
 		t.Error("the branch moved")
+	}
+}
+
+// The ref with all approved files is of the approval in force.
+func TestApproveLarge_FailsAfterTheChecks(t *testing.T) {
+	t.Parallel()
+	for name, sabotage := range map[string]string{
+		"the branch moved": "git update-ref refs/heads/draoi/g HEAD",
+		"the ref too":      "git update-ref refs/draoi/g/_approved HEAD && git update-ref refs/heads/draoi/g HEAD",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, _ := largeRepo(t, map[string]string{"a": "", "b": ""})
+			mustApprove(t, root)
+			approval, ref := read(t, filepath.Join(root, ".draoi/goals/g/approval.json")), git(t, root, "rev-parse", "refs/draoi/g/_approved")
+			write(t, filepath.Join(root, "b_test.sh"), "(cd '"+root+"' && "+sabotage+")\n"+proofOf("b"))
+			if _, err := approve(root, "y\n"); err == nil {
+				t.Fatal("approved")
+			}
+			if read(t, filepath.Join(root, ".draoi/goals/g/approval.json")) != approval {
+				t.Error("the approval changed")
+			}
+			if got := git(t, root, "rev-parse", "refs/draoi/g/_approved"); got != ref {
+				t.Errorf("the ref is at %s, want %s", got, ref)
+			}
+		})
 	}
 }
 

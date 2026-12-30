@@ -151,6 +151,11 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	if err != nil && !errors.Is(err, gitx.ErrNoRef) {
 		return err
 	}
+	// One that cannot be read is not put back: an approval trusts only its hash.
+	wasApproved, err := r.CommitAt(approvedRef(goalID))
+	if gitx.Interrupted(err) {
+		return err
+	}
 	base, from := old, "branch draoi/"+goalID
 	if base == "" {
 		from = "your HEAD"
@@ -207,7 +212,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		fmt.Fprintf(&shown, "\nwarning: %s", moved)
 	}
 	if old != "" {
-		if err := showBranch(&shown, r, g, cfg, files, removed, old, rec.Tip, moved != ""); err != nil {
+		if err := showBranch(&shown, r, g, cfg, files, slices.Concat(removed, early.clear), old, rec.Tip, moved != ""); err != nil {
 			return err
 		}
 	}
@@ -285,6 +290,11 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		if now, e := s.LoadJoined(); e != nil || !reflect.DeepEqual(now, joined) {
 			err = errors.Join(err, s.SaveJoined(joined))
 		}
+		if wasApproved != "" {
+			if now, e := r.CommitAt(approvedRef(goalID)); e != nil || now != wasApproved {
+				err = errors.Join(err, r.PutBack(approvedRef(goalID), wasApproved))
+			}
+		}
 		return err
 	}
 	// Before anything runs: an orphan of a killed run could disturb it.
@@ -294,6 +304,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		}
 	}
 
+	removed = append(removed, early.clear...) // files has the approved versions
 	commit, err := build(r, files, removed, base, goalID)
 	if err != nil {
 		return err
@@ -308,7 +319,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 
 	all, viewHash := commit, hash
 	if g.Large() {
-		if commit, viewHash, err = partial(r, files, view, early.put, slices.Concat(removed, early.off), base, modes); err != nil {
+		if commit, viewHash, err = partial(r, files, view, early.put, removed, base, modes); err != nil {
 			return err
 		}
 		if err := tryAll(ctx, r, g, view, cfg, files, parts, kept, commit, viewHash, old != "", modes, seal, out); err != nil {
@@ -331,11 +342,6 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 			fmt.Fprintf(out, "\nwarning: the work of attempt %d could not be kept, so the goal starts again from the approved work: %s\n", was.st.Attempt, name(err.Error()))
 		}
 	}
-	if g.Large() {
-		if err := r.PutBack(approvedRef(goalID), all); err != nil {
-			return err
-		}
-	}
 	// Approval is saved last, so a stop from here on leaves the goal unapproved.
 	if err := moveUnapproved(s, seal.want, func() error { return r.MoveRef(ref, commit, old) }); err != nil {
 		return err
@@ -346,7 +352,12 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 			joined.List = append(joined.List, store.Join{Task: j.Task, Attempt: j.Attempt, Commit: commit})
 		}
 	}
+	// From here on, a failure keeps what is new, in all that is saved.
 	err = s.SaveJoined(joined)
+	if g.Large() {
+		wasApproved = all
+		err = errors.Join(err, r.PutBack(approvedRef(goalID), all))
+	}
 	for _, p := range parts {
 		if p.was != "" {
 			err = errors.Join(err, p.keep(s, commit, viewHash, g.ReviewOff))
@@ -552,6 +563,9 @@ func (f file) equal(o file) bool {
 	return f.path == o.path && f.exec == o.exec && bytes.Equal(f.data, o.data)
 }
 
+// errLink means that the path itself is a symlink, and is behind none.
+var errLink = errors.New("is a symlink")
+
 // lstat is os.Lstat for rel under root that refuses to pass through, or end at,
 // a symlink, so that neither a read nor a write can leave root. A missing path
 // is fs.ErrNotExist.
@@ -563,6 +577,8 @@ func lstat(root, rel string) (fs.FileInfo, error) {
 		switch {
 		case err != nil:
 			return nil, err
+		case info.Mode()&fs.ModeSymlink != 0 && i == len(parts)-1:
+			return nil, fmt.Errorf("%s %w", name(sub), errLink)
 		case info.Mode()&fs.ModeSymlink != 0:
 			return nil, fmt.Errorf("%s is a symlink", name(sub))
 		case i == len(parts)-1:
@@ -783,7 +799,8 @@ func build(r gitx.Repo, files []file, removed []string, base, goalID string) (co
 
 	for _, p := range removed {
 		_, err := lstat(dir, p) // never through a symlink
-		if err == nil {
+		// The repo's own test can be one, and this removes only the link. Draoi makes none.
+		if err == nil || errors.Is(err, errLink) && !strings.HasPrefix(p, ".draoi/") {
 			err = os.Remove(filepath.Join(dir, p))
 		}
 		if err != nil {

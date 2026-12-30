@@ -35,6 +35,10 @@ type Repo struct{ Root string }
 
 var ErrNoRef = errors.New("no such ref")
 
+// ErrNotFile means that a commit has a link, a folder or a submodule where a file was
+// asked for.
+var ErrNotFile = errors.New("not a regular file")
+
 // ErrRefAbove means that a ref has the name of a folder above the ref asked for, so git
 // can keep no ref there. Its text says how to delete it.
 var ErrRefAbove = errors.New("a ref is in the way")
@@ -633,7 +637,7 @@ func (r Repo) Files(commit string) ([]string, error) {
 }
 
 // File returns what a regular file at path holds in commit, and whether it is executable
-// there. ErrNoRef means that there is no such file.
+// there. ErrNoRef means that there is no such file, ErrNotFile that it is something else.
 func (r Repo) File(commit, path string) (data []byte, exec bool, err error) {
 	out, err := r.git("ls-tree", "-l", "-z", "--full-tree", commit, "--", path)
 	if err != nil {
@@ -645,7 +649,7 @@ func (r Repo) File(commit, path string) (data []byte, exec bool, err error) {
 		return nil, false, fmt.Errorf("%w: %s in %s", ErrNoRef, path, commit)
 	}
 	if len(fields) != 4 || !strings.HasPrefix(fields[0], "100") {
-		return nil, false, fmt.Errorf("%s in %s is not a regular file", path, commit)
+		return nil, false, fmt.Errorf("%s in %s is %w", path, commit, ErrNotFile)
 	}
 	if size, err := strconv.Atoi(fields[3]); err != nil || size > safefile.MaxFile {
 		return nil, false, fmt.Errorf("%s in %s is too large", path, commit)
