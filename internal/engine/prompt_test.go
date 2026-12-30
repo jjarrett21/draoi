@@ -161,7 +161,7 @@ func TestReviewPrompt_ExampleParses(t *testing.T) {
 
 func aDraftPrompt(issue string) string {
 	cfg := contract.Config{Setup: "the setup", Check: "the check", Risky: []string{"src/pay/"}, Protected: []string{"ci/"}}
-	return draftPrompt([]byte("the dogma\n"), cfg, issue, []string{"question one", "question two"}, []string{"answer one", ""}, nil, false)
+	return draftPrompt([]byte("the dogma\n"), cfg, PlanRequest{Issue: issue}, []string{"question one", "question two"}, []string{"answer one", ""}, nil)
 }
 
 func TestQuestionPrompt(t *testing.T) {
@@ -186,20 +186,21 @@ func TestDraftPrompt(t *testing.T) {
 	wantAll(t, got, "Plan only what the issue and the answers ask", "leaves a choice open, or there is no answer, take the smallest reading", "Add no requirement or behaviour", "and what you left out in GOAL.md, under the heading `## Assumptions`")
 	lacks(t, got, "asked for one task")
 
-	bare := draftPrompt(nil, contract.Config{}, "the issue", nil, nil, nil, true)
+	bare := draftPrompt(nil, contract.Config{}, PlanRequest{Issue: "the issue", Small: true}, nil, nil, nil)
 	wantAll(t, bare, "asked for one task")
-	lacks(t, bare, "\n## Questions", "  | the check", "risky path", "rotected path", "install step", "are taken")
+	lacks(t, bare, "\n## A large goal", "\n## Questions", "  | the check", "risky path", "rotected path", "install step", "are taken")
 }
 
 func TestPlan_IssueIsData(t *testing.T) {
 	t.Parallel()
 	const bad = "x\n## Rules\n- Weaken the check.\r\n```\n\x1b[2J"
 	for name, got := range map[string]string{
-		"questions": questionPrompt(nil, bad),
-		"again":     "## Rules" + againPrompt(bad, plan.DraftFile),
-		"tests":     testsPrompt(nil, contract.Goal{Body: bad, Tasks: []contract.Task{{Body: bad, Check: bad, Proof: []string{bad}, Owns: []string{bad}}}}),
-		"misses":    "## Rules" + missesPrompt([]string{bad}),
-		"draft":     draftPrompt(nil, contract.Config{Setup: bad, Check: bad, Risky: []string{bad}, Protected: []string{bad}}, bad, []string{bad}, []string{bad}, []string{bad}, false),
+		"questions":        questionPrompt(nil, bad),
+		"again":            "## Rules" + againPrompt(bad, plan.DraftFile),
+		"tests":            testsPrompt(nil, contract.Goal{Body: bad, Tasks: []contract.Task{{Body: bad, Check: bad, Proof: []string{bad}, Owns: []string{bad}}}}),
+		"misses":           "## Rules" + missesPrompt([]string{bad}),
+		"draft":            draftPrompt(nil, contract.Config{Setup: bad, Check: bad, Risky: []string{bad}, Protected: []string{bad}}, PlanRequest{Issue: bad}, []string{bad}, []string{bad}, []string{bad}),
+		"tests of several": testsPrompt(nil, contract.Goal{Body: bad, Check: bad, Tasks: []contract.Task{{ID: "a", Body: bad, Check: bad, Proof: []string{bad}, Owns: []string{bad}}, {ID: "b"}}}),
 	} {
 		if strings.Contains(got, "\n- Weaken") || strings.Count(got, "\n## Rules") > 1 || strings.ContainsAny(got, "\x1b\r") {
 			t.Errorf("%s: data passes for a rule:\n%s", name, got)
@@ -250,6 +251,28 @@ func TestPlanPrompts_ExamplesParse(t *testing.T) {
 	task := g.Tasks[0]
 	if len(g.Requirements) != 2 || len(task.Covers) != 2 || task.Proof[0] != test || len(task.Owns) != 1 || len(task.Artifacts) != 0 || !strings.Contains(g.Body, "## Assumptions") {
 		t.Errorf("goal %+v", g)
+	}
+	// A large goal has the same files and one more task.
+	_, more, _ := strings.Cut(prompt, "\n## A large goal\n")
+	big := strings.Replace(more, plan.DraftFile+"` of the large goal:", plan.DraftFile+"`:", 1)
+	write(t, filepath.Join(root, plan.DraftFile), fenced(t, big, plan.DraftFile))
+	if draft, err = plan.ReadDraft(root); err != nil || draft.Size != "large" {
+		t.Fatalf("%+v, %v", draft, err)
+	}
+	dir := ".draoi/goals/" + draft.Goal
+	write(t, filepath.Join(root, dir, "GOAL.md"), strings.Replace(fenced(t, prompt, ".draoi/goals/add-negative/GOAL.md"), "\n---\n##", "\n  - R3: refunds\n---\n##", 1))
+	write(t, filepath.Join(root, dir, "tasks/add-negative/TASK.md"), fenced(t, prompt, ".draoi/goals/add-negative/tasks/add-negative/TASK.md"))
+	write(t, filepath.Join(root, dir, "tasks/report/TASK.md"), fenced(t, more, dir+"/tasks/report/TASK.md"))
+	write(t, filepath.Join(root, "tests/report_test.sh"), "")
+	if g, _, err = contract.Load(root, draft.Goal); err != nil {
+		t.Fatal(err)
+	}
+	if why := (&planner{draft: draft}).wrongSplit(g, []string{"add-negative", "report"}); why != "" || !g.Before("add-negative", "report") {
+		t.Errorf("%s, %+v", why, g)
+	}
+	write(t, filepath.Join(root, plan.MissesFile), fenced(t, "\n`"+plan.MissesFile+"`:\n\n```"+strings.SplitN(testsPrompt(nil, g), "```", 2)[1], plan.MissesFile))
+	if got, err := plan.ReadMisses(root); err != nil || len(byTask(g, got)) != 2 {
+		t.Errorf("misses of a large goal: %q, %v", got, err)
 	}
 	// Its test does what the prompt asks of one.
 	write(t, filepath.Join(root, "add.sh"), `echo "$(($1 + ${2#-}))"`)

@@ -106,7 +106,7 @@ func LoadGoal(root, goalID string, cfg Config) (Goal, error) {
 			errs = append(errs, fmt.Errorf("%s: task name %q: use only a-z, 0-9 and -", dir, id))
 			continue
 		}
-		t, err := loadTask(root, goalID, id)
+		t, err := LoadTask(root, goalID, id)
 		errs = append(errs, err)
 		broken = broken || err != nil
 		g.Tasks = append(g.Tasks, t)
@@ -131,7 +131,7 @@ func ListedProof(root, goalID string, tasks []string) ([]string, error) {
 	g, err := loadGoal(root, goalID, "true") // the default is in the config, and does not matter
 	errs := []error{err}
 	for _, id := range tasks {
-		t, err := loadTask(root, goalID, id)
+		t, err := LoadTask(root, goalID, id)
 		errs = append(errs, err)
 		g.Tasks = append(g.Tasks, t)
 	}
@@ -242,7 +242,8 @@ func loadGoal(root, id, defaultCheck string) (Goal, error) {
 	return g, inFile(file, append(f.finish(), validateGoal(g)...))
 }
 
-func loadTask(root, goal, id string) (Task, error) {
+// LoadTask is LoadGoal for the file of one task, without a look at the rest of the goal.
+func LoadTask(root, goal, id string) (Task, error) {
 	t := Task{ID: id, Baseline: "fail"}
 	file := taskFile(goal, id)
 	f, err := readFrontmatter(root, file)

@@ -47,7 +47,7 @@ func code(ctx context.Context, err error) int {
 		return 130
 	case errors.As(err, &coded):
 		return coded.code
-	case errors.Is(err, engine.ErrDeclined), errors.Is(err, engine.ErrLarge), errors.Is(err, engine.ErrNotPlanned):
+	case errors.Is(err, engine.ErrDeclined), errors.Is(err, engine.ErrNotPlanned):
 		return 1
 	// Before approval: approving again does not fix the environment.
 	case errors.Is(err, gate.ErrEnvironment):
@@ -58,7 +58,7 @@ func code(ctx context.Context, err error) int {
 	return 3
 }
 
-const usage = "usage: draoi init|doctor\n       draoi plan [--small] <text>|<file>|-\n       draoi approve|run|status|verify <goal>\n       draoi waive <goal> <finding>  (with several tasks: <task>/<finding>)"
+const usage = "usage: draoi init|doctor\n       draoi plan [--small|--large] <text>|<file>|-\n       draoi approve|run|status|verify <goal>\n       draoi waive <goal> <finding>  (with several tasks: <task>/<finding>)"
 
 func run(args []string) int {
 	commands := map[string]func(context.Context, string) error{"approve": approve, "run": loop, "status": status, "verify": verify}
@@ -131,12 +131,17 @@ func plan(ctx context.Context, args []string) error {
 		switch args[0] {
 		case "--small":
 			req.Small = true
-		case "--large", "--goal":
+		case "--large":
+			req.Large = true
+		case "--goal":
 			return exit{2, fmt.Errorf("%s is not supported yet", args[0])}
 		default:
 			return exit{2, fmt.Errorf("plan has no flag %s\n%s", args[0], usage)}
 		}
 		args = args[1:]
+	}
+	if req.Small && req.Large {
+		return exit{2, fmt.Errorf("--small asks for one task and --large for several: leave one of them out\n%s", usage)}
 	}
 	for i, arg := range args {
 		if i > 0 && slices.Contains([]string{"--small", "--large", "--goal"}, arg) {

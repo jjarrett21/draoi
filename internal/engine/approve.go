@@ -43,14 +43,6 @@ func open(repo gitx.Repo, goalID string) (*store.Store, error) {
 	return store.Open(repo.Root, common, goalID)
 }
 
-// refuseLarge is for plan, which cannot take on a goal with several tasks yet.
-func refuseLarge(g contract.Goal) error {
-	if g.Large() {
-		return needsApproval{fmt.Errorf("goal %s has %d tasks: goals with several tasks are not supported yet", g.ID, len(g.Tasks))}
-	}
-	return nil
-}
-
 // Approve shows a goal under root, asks on in, and on a yes commits what it
 // showed to the goal branch, once that commit has behaved as the task expects. Of several
 // tasks, the branch gets the proof only of those whose work it has.

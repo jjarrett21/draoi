@@ -107,7 +107,7 @@ func TestReadDraft(t *testing.T) {
 	const good = `{"goal": "login-session", "size": "small", "why": "One file.", "split": []}`
 	for body, want := range map[string]Draft{
 		good: {Goal: "login-session", Size: "small", Why: "One file.", Split: []string{}},
-		`{"split": ["a", "b"], "why": "w", "size": "large", "goal": "g"}`: {Goal: "g", Size: "large", Why: "w", Split: []string{"a", "b"}},
+		`{"split": ["a: one", "b"], "why": "w", "size": "large", "goal": "g"}`: {Goal: "g", Size: "large", Why: "w", Split: []string{"a: one", "b"}},
 	} {
 		if got, err := ReadDraft(written(t, DraftFile, body)); err != nil || !reflect.DeepEqual(got, want) {
 			t.Errorf("%s: %+v, %v", body, got, err)

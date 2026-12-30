@@ -18,6 +18,8 @@ type guard struct {
 	want   store.Seen
 	cancel context.CancelFunc
 	err    error // set once the approval was changed and removed
+	// For plan, which has no approval: what else must stay as it is. Its error is err.
+	also func() error
 }
 
 func newGuard(ctx context.Context, s *store.Store, goalID string) (context.Context, *guard) {
@@ -27,6 +29,13 @@ func newGuard(ctx context.Context, s *store.Store, goalID string) (context.Conte
 
 // look voids an approval that is not as it was, and then stops what runs.
 func (g *guard) look() {
+	if g.also != nil {
+		if err := g.also(); err != nil {
+			g.err = err
+			g.cancel()
+		}
+		return
+	}
 	if !g.s.SeeApproval().Same(g.want) {
 		g.err = void(g.s, g.goal, nil)
 		g.want = store.Seen{}

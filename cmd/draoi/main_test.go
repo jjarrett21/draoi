@@ -114,14 +114,16 @@ func TestRefusals(t *testing.T) {
 		{[]string{"init", "g"}, 2, "draoi init"},
 		{[]string{"doctor"}, 3, "not in a git"},
 		{[]string{"doctor", "g"}, 2, "doctor"},
-		{[]string{"plan"}, 2, "draoi plan [--small]"},
-		{[]string{"plan", "--small"}, 2, "draoi plan [--small]"},
+		{[]string{"plan"}, 2, "draoi plan [--small|--large]"},
+		{[]string{"plan", "--small"}, 2, "draoi plan [--small|--large]"},
 		{[]string{"plan", "--smal", "x"}, 2, "--smal"},
-		{[]string{"plan", "--large", "x"}, 2, "not supported yet"},
+		{[]string{"plan", "--large"}, 2, "draoi plan [--small|--large]"},
+		{[]string{"plan", "--large", "--small", "x"}, 2, "leave one of them out"},
+		{[]string{"plan", "fix login", "--large"}, 2, "--large goes before the text"},
 		{[]string{"plan", "--goal", "g", "x"}, 2, "not supported yet"},
 		{[]string{"plan", "fix login", "--small"}, 2, "--small goes before the text"},
 		{[]string{"plan", "-", "--small"}, 2, "--small goes before the text"},
-		{[]string{"plan", "-", "x"}, 2, "draoi plan [--small]"},
+		{[]string{"plan", "-", "x"}, 2, "draoi plan [--small|--large]"},
 	} {
 		cmd := exec.Command(bin, c.args...)
 		cmd.Dir = dir
@@ -1072,8 +1074,13 @@ fi
 	}
 
 	write(t, filepath.Join(told, "size"), "large")
-	write(t, filepath.Join(told, "split"), `["the server","the page"]`)
-	if code, _, out := planned(t, root, "", "\n", "fix it"); code != 1 || !strings.Contains(out, "  | the server\n  | the page\n") {
+	write(t, filepath.Join(told, "split"), `["login: the server","page: the page"]`)
+	if code, _, out := planned(t, root, "", "\n", "--small", "fix it"); code != 1 || !strings.Contains(out, "asked for one task") || !strings.Contains(out, "  | login: the server\n  | page: the page\n") {
+		t.Errorf("exit %d:\n%s", code, out)
+	}
+	write(t, filepath.Join(told, "size"), "small")
+	write(t, filepath.Join(told, "split"), "[]")
+	if code, _, out := planned(t, root, "", "\n", "--large", "fix it"); code != 1 || !strings.Contains(out, "asked for several tasks") || !strings.Contains(string(readFile(t, filepath.Join(told, "draft"))), "asked for several tasks") {
 		t.Errorf("exit %d:\n%s", code, out)
 	}
 

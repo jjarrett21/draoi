@@ -132,12 +132,17 @@ func history(t *testing.T, root string) string {
 // nothing to be left of the planner, and no change to the checkout if there is an error.
 func planWith(t *testing.T, root, typed string, small bool, steps ...step) (p *planAgent, tty, out string, err error) {
 	t.Helper()
+	return planFor(t, root, typed, PlanRequest{Issue: "the issue", Small: small}, steps...)
+}
+
+func planFor(t *testing.T, root, typed string, req PlanRequest, steps ...step) (p *planAgent, tty, out string, err error) {
+	t.Helper()
 	before, was := snapshot(t, root), history(t, root)
 	p = &planAgent{}
 	p.steps = append(p.steps, steps...)
 	screen := &console{Reader: strings.NewReader("y\n" + typed)}
 	var printed strings.Builder
-	err = planWithin(context.Background(), limitsOf(root), root, PlanRequest{Issue: "the issue", Small: small}, contract.Personal{}, use(p), screen, &printed)
+	err = planWithin(context.Background(), limitsOf(root), root, req, contract.Personal{}, use(p), screen, &printed)
 	t.Logf("%v\nterminal:\n%s\noutput:\n%s", err, screen, &printed)
 	if err != nil {
 		unchanged(t, root, before)
@@ -379,30 +384,6 @@ func TestPlan_PlantedFiles(t *testing.T) {
 	_, tty, _, err := planWith(t, root, "", false, nothing, nothing)
 	wantError(t, err, "it left no "+plan.QuestionsFile)
 	lacks(t, tty, "Say yes?")
-}
-
-func TestPlan_Large(t *testing.T) {
-	t.Parallel()
-	large := leaves(plan.DraftFile, `{"goal":"g","size":"large","why":"Two parts.","split":["the server\u001b[2J","the page"]}`)
-	split := []string{`  | the server\x1b[2J` + "\n", "  | the page\n"}
-	p, _, out, err := planWith(t, planRepo(t, claudeOnly), "", false, asks(), large)
-	if !errors.Is(err, ErrLarge) {
-		t.Fatal(err)
-	}
-	wantAll(t, err.Error(), append(split, "--small")...)
-	wantAll(t, out, "large", "Two parts.")
-	lacks(t, p.prompts[1], "asked for one task")
-
-	p, _, out, err = planWith(t, planRepo(t, claudeOnly), "", true, asks(), large, drafts())
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantAll(t, p.prompts[1], "asked for one task")
-	wantAll(t, p.prompts[2], append(split, "The person asked for one task")...)
-	if _, _, out, err = planWith(t, planRepo(t, claudeOnly), "", true, asks(), large, large, large); !errors.Is(err, ErrNotPlanned) {
-		t.Error(err)
-	}
-	wantAll(t, out, "  | the page\n")
 }
 
 func TestPlan_Environment(t *testing.T) {

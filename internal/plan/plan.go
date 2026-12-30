@@ -25,8 +25,8 @@ const (
 	MaxMiss      = 1 << 10
 )
 
-// Draft is what the planner says of the goal it wrote. Split is the tasks that a large
-// one needs, and is empty for a small one.
+// Draft is what the planner says of the goal it wrote. Split has a sentence for each task of a
+// large one, which is to begin with the task's name and a colon, and is empty for a small one.
 type Draft struct {
 	Goal, Size, Why string
 	Split           []string
