@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/jjarrett21/draoi/internal/safefile"
@@ -58,6 +59,16 @@ func realFolders(paths ...string) error {
 	return nil
 }
 
+// registries has a lock for each repo, by its common folder. To add or list worktrees git
+// reads the registration of every one, and fails on one that is half made or half gone.
+// Nothing else is locked while one of these is held.
+var registries sync.Map
+
+func registry(common string) *sync.Mutex {
+	mu, _ := registries.LoadOrStore(common, new(sync.Mutex))
+	return mu.(*sync.Mutex)
+}
+
 func lockPath(cache, name string) string { return filepath.Join(cache+".locks", name+".lock") }
 
 // AddWorktree checks commit out, detached, in a new folder under the cache.
@@ -96,6 +107,9 @@ func (r Repo) AddWorktree(commit string) (dir string, remove func() error, err e
 		return "", nil, err
 	}
 	remove = func() error {
+		mu := registry(common)
+		mu.Lock()
+		defer mu.Unlock()
 		err := drop(common, dir)
 		if err == nil {
 			// The agent may have moved the folder, leaving a registration that
@@ -109,7 +123,11 @@ func (r Repo) AddWorktree(commit string) (dir string, remove func() error, err e
 		return err
 	}
 	// Relative paths would hide the worktree from PruneWorktrees.
-	if _, err := r.git("-c", "worktree.useRelativePaths=false", "worktree", "add", "--detach", dir, commit); err != nil {
+	mu := registry(common)
+	mu.Lock()
+	_, err = r.git("-c", "worktree.useRelativePaths=false", "worktree", "add", "--detach", dir, commit)
+	mu.Unlock()
+	if err != nil {
 		return "", nil, errors.Join(err, remove())
 	}
 	return dir, remove, nil

@@ -370,7 +370,14 @@ type listed struct {
 }
 
 func (r Repo) worktrees() ([]listed, error) {
+	common, err := r.CommonDir()
+	if err != nil {
+		return nil, err
+	}
+	mu := registry(common)
+	mu.Lock()
 	out, err := r.git("worktree", "list", "--porcelain", "-z")
+	mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -739,8 +746,17 @@ func (r Repo) File(commit, path string) (data []byte, exec bool, err error) {
 	return b.Bytes(), fields[0] == "100755", err
 }
 
-// Replay commits what from..commit changed on top of onto, which also comes from from.
-// Nothing is checked out. It is an error if both changed the same path in two ways.
+// Conflict is the error of a Replay where both sides changed the same paths.
+type Conflict struct {
+	Paths []string
+	err   error
+}
+
+func (c Conflict) Error() string { return c.err.Error() }
+func (c Conflict) Unwrap() error { return c.err }
+
+// Replay commits what from..commit changed on top of onto, which has what from has.
+// Nothing is checked out. It is a Conflict if both changed the same path in two ways.
 func (r Repo) Replay(commit, from, onto, message string) (string, error) {
 	tmp, err := os.MkdirTemp("", "draoi-index-")
 	if err != nil {
@@ -753,6 +769,14 @@ func (r Repo) Replay(commit, from, onto, message string) (string, error) {
 	}
 	tree, err := r.run(r.Root, env, "write-tree") // fails on a path that did not merge
 	if err != nil {
+		if out, lerr := r.run(r.Root, env, "ls-files", "-u", "-z"); lerr == nil && out != "" {
+			var paths []string
+			for _, entry := range nulList(out) {
+				_, path, _ := strings.Cut(entry, "\t")
+				paths = append(paths, path)
+			}
+			return "", Conflict{slices.Compact(paths), err}
+		}
 		return "", err
 	}
 	return r.run(r.Root, env, "commit-tree", tree, "-p", onto, "-m", message)

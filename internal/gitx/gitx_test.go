@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -1635,4 +1636,31 @@ func TestOffline(t *testing.T) {
 	if _, err := r.Offline().Resolve("refs/heads/gone"); !errors.Is(err, ErrNotHere) || errors.Is(err, ErrNoRef) {
 		t.Errorf("a ref to a missing commit: %v", err)
 	}
+}
+
+// Lanes add, remove and list worktrees at once.
+func TestWorktree_SeveralAtOnce(t *testing.T) {
+	r := newRepo(t)
+	commit := head(t, r)
+	var all sync.WaitGroup
+	for i := range 8 {
+		all.Add(1)
+		go func() {
+			defer all.Done()
+			for range 8 {
+				_, remove, err := r.AddWorktree(commit)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if err := r.MoveRef(fmt.Sprintf("refs/heads/x%d", i), commit, ""); err != nil && !strings.Contains(err.Error(), "already exists") {
+					t.Error(err)
+				}
+				if err := remove(); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+	}
+	all.Wait()
 }
