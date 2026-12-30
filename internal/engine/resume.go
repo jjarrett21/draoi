@@ -117,8 +117,8 @@ func stopRecorded(repo gitx.Repo, goalID string, out io.Writer) error {
 func (r *run) resume(ctx context.Context) (Outcome, error) {
 	n, base := r.st.Attempt, r.approval.BaseCommit
 	commit := r.commits[n]
-	moved := commit != "" && commit != base && r.tip == commit
-	if !moved && r.tip != base {
+	moved := commit != "" && commit != base && r.branch.at() == commit
+	if !moved && r.branch.at() != base {
 		return "", r.void(needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s: Draoi did not put it there", r.g.ID, base)})
 	}
 	if moved && !r.lets(commit) { // Draoi saves the review before it moves the branch
@@ -166,7 +166,7 @@ func (r *run) resume(ctx context.Context) (Outcome, error) {
 			return r.fail(v, tree, false)
 		}
 		held := needsApproval{fmt.Errorf("branch draoi/%s is at the work of attempt %d, which does not pass: %s\nlook at it, move the branch back with \"git update-ref %s %s\", then run \"draoi approve %s\"",
-			r.g.ID, n, v.why, r.ref, base, r.g.ID)}
+			r.g.ID, n, v.why, r.branch.ref(), base, r.g.ID)}
 		if ours {
 			return "", held // Draoi put it there: a later run may find that it passes
 		}
@@ -208,16 +208,10 @@ func (r *run) accept(commit string) (Outcome, error) {
 	if err := errors.Join(r.s.SaveEvidence(r.task.ID, r.st.Attempt, r.taskEv), r.s.SaveGoalEvidence(r.goalEv)); err != nil {
 		return "", err
 	}
-	if r.tip != commit {
-		if err := r.repo.MoveRef(r.ref, commit, r.tip); err != nil {
-			// git can report a failure for a move that it made.
-			if at, e := r.repo.Resolve(r.ref); e == nil && at == commit {
-				r.tip = commit
-			}
-			return "", err
-		}
+	if err := r.branch.move(commit); err != nil {
+		return "", err
 	}
-	r.moved, r.held, r.tip = true, true, commit
+	r.moved, r.held = true, true
 	r.tries[len(r.tries)-1].result = "passed"
 	r.st.Status, r.st.Reason = store.Accepted, ""
 	if r.rec.Tip != "" { // only an approval, which shows the branch, makes up for a lost one

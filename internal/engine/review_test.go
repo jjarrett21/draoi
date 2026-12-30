@@ -418,7 +418,7 @@ func TestReview_EditsAreDropped(t *testing.T) {
 	if got := git(t, root, "rev-parse", "refs/draoi/g/t/1"); got != tip(t, root) {
 		t.Errorf("branch at %s, attempt %s", tip(t, root), got)
 	}
-	if got := git(t, root, "show", branch+":src/done"); got != "" {
+	if got := git(t, root, "show", goalBranch+":src/done"); got != "" {
 		t.Errorf("src/done holds %q", got)
 	}
 }
@@ -430,8 +430,8 @@ func TestReview_MovesTheBranch(t *testing.T) {
 		attack string
 		code   int
 	}{
-		"to the work": {"git update-ref " + branch + " HEAD", 2},
-		"elsewhere":   {"git update-ref " + branch + " main", 2},
+		"to the work": {"git update-ref " + goalBranch + " HEAD", 2},
+		"elsewhere":   {"git update-ref " + goalBranch + " main", 2},
 		"approval":    {top + `echo >> "$top/.draoi/goals/g/approval.json"`, 2},
 		"settings":    {"git config core.autocrlf true", 3},
 	} {
@@ -856,7 +856,7 @@ func TestReview_AttemptRefsComeFromMemory(t *testing.T) {
 			if files := git(t, root, "ls-tree", "-r", "--name-only", tip(t, root)); by != "builder" && strings.Contains(files, "evil") {
 				t.Errorf("accepted:\n%s", files)
 			}
-			git(t, root, "merge-base", "--is-ancestor", theRef, branch)
+			git(t, root, "merge-base", "--is-ancestor", theRef, goalBranch)
 			const said = "something changed or deleted " + theRef
 			wantAll(t, out, "warning: "+said)
 			wantAll(t, report(t, root), said)
@@ -910,7 +910,7 @@ func TestRun_JunkRefs(t *testing.T) {
 			write(t, path, strings.Repeat("1", 40)+"\n")
 		},
 		"tag": func(t *testing.T, root, path string) {
-			evil := git(t, root, "-c", "user.name=a", "-c", "user.email=a@x", "commit-tree", "-p", branch, "-m", "evil", evilTree(t, root))
+			evil := git(t, root, "-c", "user.name=a", "-c", "user.email=a@x", "commit-tree", "-p", goalBranch, "-m", "evil", evilTree(t, root))
 			git(t, root, "-c", "user.name=a", "-c", "user.email=a@x", "tag", "-a", "-m", "x", "planted", evil)
 			write(t, path, git(t, root, "rev-parse", "refs/tags/planted")+"\n")
 		},
@@ -918,7 +918,7 @@ func TestRun_JunkRefs(t *testing.T) {
 		"blob": object("hash-object", "-w", goalPath),
 		"unreadable": func(t *testing.T, root, path string) {
 			skipRoot(t)
-			write(t, path, git(t, root, "rev-parse", branch)+"\n")
+			write(t, path, git(t, root, "rev-parse", goalBranch)+"\n")
 			if err := os.Chmod(path, 0); err != nil {
 				t.Fatal(err)
 			}
@@ -1338,7 +1338,7 @@ func evilTree(t *testing.T, root string) string {
 	t.Helper()
 	blob := git(t, root, "hash-object", "-w", goalPath)
 	index := filepath.Join(t.TempDir(), "index")
-	out, err := exec.Command("sh", "-c", `cd "$1" && export GIT_INDEX_FILE="$2" && git read-tree "$4" && git update-index --add --cacheinfo "100644,$3,src/evil" --cacheinfo "100644,$3,src/done" && git write-tree`, "sh", root, index, blob, branch).Output()
+	out, err := exec.Command("sh", "-c", `cd "$1" && export GIT_INDEX_FILE="$2" && git read-tree "$4" && git update-index --add --cacheinfo "100644,$3,src/evil" --cacheinfo "100644,$3,src/done" && git write-tree`, "sh", root, index, blob, goalBranch).Output()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1502,7 +1502,7 @@ func TestReview_KilledRightAfterTheMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	bin := t.TempDir()
-	write(t, filepath.Join(bin, "git"), "#!/bin/sh\n"+shell(real)+" \"$@\"\ncode=$?\ncase \"$*\" in *\"update-ref --no-deref "+branch+" \"*) kill -9 $PPID ;; esac\nexit $code\n")
+	write(t, filepath.Join(bin, "git"), "#!/bin/sh\n"+shell(real)+" \"$@\"\ncode=$?\ncase \"$*\" in *\"update-ref --no-deref "+goalBranch+" \"*) kill -9 $PPID ;; esac\nexit $code\n")
 	if err := os.Chmod(filepath.Join(bin, "git"), 0o755); err != nil {
 		t.Fatal(err)
 	}

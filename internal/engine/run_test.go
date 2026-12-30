@@ -194,7 +194,7 @@ func attemptFile(root string, n int, name string) string {
 	return filepath.Join(root, ".draoi/goals/g/tasks/t/attempts", fmt.Sprint(n), name)
 }
 
-func tip(t *testing.T, root string) string { return git(t, root, "rev-parse", branch) }
+func tip(t *testing.T, root string) string { return git(t, root, "rev-parse", goalBranch) }
 
 // saysAccepted reports whether r has the word anywhere but in the one line that every
 // report of a goal without review has.
@@ -491,8 +491,8 @@ func TestRun_MovedGoalBranchStops(t *testing.T) {
 		goal   goal
 		script string
 	}{
-		"by the agent":      {goal{}, "git update-ref " + branch + " main && " + good},
-		"by the goal check": {goal{goalCheck: "git update-ref " + branch + " main"}, good},
+		"by the agent":      {goal{}, "git update-ref " + goalBranch + " main && " + good},
+		"by the goal check": {goal{goalCheck: "git update-ref " + goalBranch + " main"}, good},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

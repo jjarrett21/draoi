@@ -233,7 +233,7 @@ func TestTakeover_IsGuardedLikeTheBuilder(t *testing.T) {
 		want   error
 	}{
 		"approval": {top + `echo >> "$top/.draoi/goals/g/approval.json" && ` + good, ErrVoided},
-		"branch":   {"git update-ref " + branch + " main && " + good, ErrVoided},
+		"branch":   {"git update-ref " + goalBranch + " main && " + good, ErrVoided},
 		"settings": {"git config core.autocrlf true && " + good, gate.ErrEnvironment},
 		"contract": {top + `echo more >> "$top/` + goalPath + `" && ` + bad, ErrNeedsApproval},
 	} {
@@ -284,7 +284,7 @@ func TestTakeover_IsShownAndMustBeInstalled(t *testing.T) {
 func TestGoalCheck_FailureIsRepaired(t *testing.T) {
 	t.Parallel()
 	seen := filepath.Join(t.TempDir(), "seen")
-	root := approved(t, goal{goalCheck: "git rev-parse " + branch + " >> " + seen + "; test ! -e src/extra || { echo goal says no; exit 1; }"},
+	root := approved(t, goal{goalCheck: "git rev-parse " + goalBranch + " >> " + seen + "; test ! -e src/extra || { echo goal says no; exit 1; }"},
 		good+" && touch src/extra", "test -f src/done && rm src/extra")
 	base := tip(t, root)
 	mustRun(t, root, Accepted, 2)
@@ -292,7 +292,7 @@ func TestGoalCheck_FailureIsRepaired(t *testing.T) {
 		t.Errorf("the branch during each goal check, want twice %s:\n%s", base, got)
 	}
 	_, failure, _ := strings.Cut(read(t, attemptFile(root, 2, "prompt.md")), "\n## Last failure\n")
-	wantAll(t, failure, "the goal check failed with exit code 1; its command: git rev-parse "+branch, "  | goal says no")
+	wantAll(t, failure, "the goal check failed with exit code 1; its command: git rev-parse "+goalBranch, "  | goal says no")
 	wantAll(t, read(t, attemptFile(root, 1, "goal.log")), "goal says no")
 	if st := state(t, root); st.Counted != 1 || st.Status != store.Accepted {
 		t.Errorf("state = %+v", st)
@@ -420,7 +420,7 @@ func TestGoalCheck_ResumeRunsIt(t *testing.T) {
 			mustRun(t, root, Accepted, 1)
 			first := tip(t, root)
 			if !c.moved {
-				git(t, root, "update-ref", branch, base)
+				git(t, root, "update-ref", goalBranch, base)
 			}
 			if !c.evidence {
 				if err := os.Remove(filepath.Join(root, ".draoi/goals/g/evidence.json")); err != nil {

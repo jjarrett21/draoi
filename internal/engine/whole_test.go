@@ -1,10 +1,13 @@
 package engine
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/jjarrett21/draoi/internal/gitx"
 )
 
 // together calls f from n goroutines at once, and waits for them.
@@ -51,5 +54,37 @@ func TestTerminal_SaysWholeLines(t *testing.T) {
 	}
 	if len(lines) != 1200 || len(count) != 17 || count["ended"] != 400 || count["two of 7"] != 50 {
 		t.Errorf("%d lines: %v", len(lines), count)
+	}
+}
+
+// While one task moves the goal branch, the others see it moved in full or not at all.
+func TestBranch_MovedWhileOthersLook(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	first := git(t, root, "rev-parse", "HEAD")
+	second := git(t, root, "commit-tree", first+"^{tree}", "-p", first, "-m", "x")
+	git(t, root, "update-ref", goalBranch, first)
+	b := &branch{repo: gitx.Repo{Root: root}, goal: "g"}
+	if err := b.find(); err != nil || b.at() != first {
+		t.Fatalf("found at %s: %v", b.at(), err)
+	}
+	together(4, func(i int) {
+		for n := range 10 {
+			if i == 0 {
+				if err := b.move([]string{second, first}[n%2]); err != nil {
+					t.Error(err)
+				}
+			} else if err := b.stayed(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+
+	git(t, root, "update-ref", goalBranch, second)
+	if err := b.stayed(); !errors.Is(err, errMoved) {
+		t.Errorf("another's move is not seen: %v", err)
+	}
+	if err := b.move(git(t, root, "commit-tree", first+"^{tree}", "-m", "y")); err == nil || b.at() != first || tip(t, root) != second {
+		t.Errorf("moved over another's move: at %s, %v", b.at(), err)
 	}
 }

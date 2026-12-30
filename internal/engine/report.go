@@ -93,7 +93,7 @@ func (r *run) report(outcome Outcome, failed error) error {
 
 	commit := ""
 	if outcome == Accepted {
-		commit = r.tip
+		commit = r.branch.at()
 	}
 	r.reportRequirements(&b, commit)
 

@@ -31,7 +31,7 @@ func mergeCommands(t *testing.T, s string) string {
 
 // follow types commands at the top of root, and requires the branch to be merged
 // and nothing to be left over.
-func follow(t *testing.T, root, branch, commands string) {
+func follow(t *testing.T, root, goalBranch, commands string) {
 	t.Helper()
 	cmd := exec.Command("sh", "-xc", commands)
 	cmd.Dir = root
@@ -40,7 +40,7 @@ func follow(t *testing.T, root, branch, commands string) {
 	if err != nil {
 		t.Fatalf("the last step failed: %v", err)
 	}
-	git(t, root, "merge-base", "--is-ancestor", branch, "main")
+	git(t, root, "merge-base", "--is-ancestor", goalBranch, "main")
 	if left := git(t, root, "status", "--porcelain", "--untracked-files=all"); left != "" {
 		t.Errorf("left over:\n%s", left)
 	}

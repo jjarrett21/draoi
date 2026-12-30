@@ -76,9 +76,8 @@ type run struct {
 	atStart  map[string]other // the other goals, before anything ran
 	config   contract.Seen    // the personal config, before anything ran
 	warnings []string
-	ran      bool   // setup, an agent or a check may have run
-	ref      string // the goal branch
-	tip      string // where the goal branch is, as far as this run has moved it
+	ran      bool // setup, an agent or a check may have run
+	branch   *branch
 	st       store.TaskState
 	rec      store.Record
 	reviews  store.Reviews // unless GOAL.md turns review off
@@ -147,7 +146,7 @@ func runWithin(ctx context.Context, l limits, root, goalID string, personal func
 	}
 	defer unlock()
 
-	r := &run{limits: l, repo: repo, s: s, build: build, personal: personal, out: &terminal{out: out}, g: g, cfg: cfg, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID, began: time.Now()}
+	r := &run{limits: l, repo: repo, s: s, build: build, personal: personal, out: &terminal{out: out}, g: g, cfg: cfg, task: g.Tasks[0], branch: &branch{repo: repo, goal: goalID}, began: time.Now()}
 	// An old report must not outlive a run that dies before writing its own.
 	if err := os.Remove(s.ReportPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
@@ -193,7 +192,7 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 		}
 		// Only now that the approval is gone: git can be made to wait.
 		if errors.Is(err, ErrVoided) && !errors.Is(err, errMoved) {
-			if stray := r.stayed(); !gitx.Interrupted(stray) {
+			if stray := r.branch.stayed(); !gitx.Interrupted(stray) {
 				err = errors.Join(err, stray)
 			}
 		}
@@ -343,11 +342,11 @@ func (r *run) remember() error {
 // approval file is what it loaded. What cannot be read is not intact, except that
 // stopped is set if only an interrupt kept git from reading the branch.
 func (r *run) intact() (ok bool, stopped error) {
-	at, err := r.repo.Resolve(r.ref)
+	at, tip, err := r.branch.look()
 	if gitx.Interrupted(err) {
 		stopped = err
 	}
-	return (stopped != nil || err == nil && at == r.tip) && r.s.SeeApproval().Same(r.saved), stopped
+	return (stopped != nil || err == nil && at == tip) && r.s.SeeApproval().Same(r.saved), stopped
 }
 
 // void removes the approval, which can no longer be trusted, and returns cause
@@ -422,7 +421,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	settle(&r.st, r.reviews)
 	r.say("%s", unset(r.cfg, used...))
 	again := fmt.Sprintf("run \"draoi approve %s\"", r.g.ID)
-	if r.tip, err = r.repo.Resolve(r.ref); err != nil {
+	if err := r.branch.find(); err != nil {
 		return "", needsApproval{fmt.Errorf("branch draoi/%s: %w: %s", r.g.ID, err, again)}
 	}
 	// Before anything is saved: if this stops the run, the next one finds all as it was.
@@ -481,15 +480,15 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 			return "", needsApproval{why}
 		}
 		ev, err := r.s.LoadEvidence(r.task.ID, r.st.Attempt)
-		if err != nil || ev.Kind != "task" || !ev.Proves(r.tip, r.approval.Hash) {
+		if err != nil || ev.Kind != "task" || !ev.Proves(r.branch.at(), r.approval.Hash) {
 			return refuse(errors.Join(fmt.Errorf("task %s is marked done, but its saved evidence does not prove branch draoi/%s: %s", r.task.ID, r.g.ID, again), err))
 		}
-		if why, _, err := r.inScope(r.tip); err != nil {
+		if why, _, err := r.inScope(r.branch.at()); err != nil {
 			return "", err
 		} else if why != "" {
 			return refuse(fmt.Errorf("branch draoi/%s holds work the task may not do: %s\n%s", r.g.ID, why, again))
 		}
-		if !r.lets(r.tip) {
+		if !r.lets(r.branch.at()) {
 			return refuse(fmt.Errorf("task %s is marked done, but %s: %s", r.task.ID, r.noReview(), again))
 		}
 		r.moved = true
@@ -499,7 +498,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		return r.finish(ctx)
 	}
 
-	if r.tip != r.approval.BaseCommit {
+	if r.branch.at() != r.approval.BaseCommit {
 		why := needsApproval{fmt.Errorf("branch draoi/%s is not at the approved commit %s: Draoi did not put it there: %s", r.g.ID, r.approval.BaseCommit, again)}
 		if unfinished { // stopped in its baseline check, or left a process
 			return "", r.void(why)
@@ -512,7 +511,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 		}
 	}
 	// MoveRef would refuse too, but only after the work is done.
-	if at, err := r.repo.CheckedOut(r.ref); err != nil {
+	if at, err := r.repo.CheckedOut(r.branch.ref()); err != nil {
 		return "", err
 	} else if at != "" {
 		return "", fmt.Errorf("branch draoi/%s is checked out in %s: switch that folder to another branch", r.g.ID, name(at))
@@ -609,7 +608,7 @@ func (r *run) baseline(ctx context.Context) error {
 	// Recorded, so that a kill here is not taken for an interrupted attempt. The
 	// next save after the check, whoever makes it, clears it.
 	r.st.Baseline = true
-	ev, checkErr := r.check(ctx, "baseline", r.task.Check, r.tip, &log)
+	ev, checkErr := r.check(ctx, "baseline", r.task.Check, r.branch.at(), &log)
 	r.st.Baseline = false
 	output, err := io.ReadAll(io.NewSectionReader(log, 0, math.MaxInt64))
 	if err == nil {
@@ -678,7 +677,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	r.tries = append(r.tries, tried{n: n, agent: r.maker(), result: "stopped"})
 	r.say("Attempt %d", n)
 
-	start := r.tip
+	start := r.branch.at()
 	// Only a counted attempt's commit: a stopped one may not even set up.
 	if r.st.LastCounted > 0 && !r.st.RestartClean {
 		if commit := r.commits[r.st.LastCounted]; commit != "" { // one lost earlier leaves the goal branch
@@ -704,7 +703,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	defer log.Close()
 	if err := r.setup(ctx, dir, log); err != nil {
 		// The commit may be why. Saved with the reset to pending.
-		if start != r.tip && errors.Is(err, gate.ErrEnvironment) {
+		if start != r.branch.at() && errors.Is(err, gate.ErrEnvironment) {
 			r.st.RestartClean = true
 		}
 		return "", err
@@ -750,7 +749,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if err != nil {
 		return "", err
 	}
-	if ok, err := r.repo.Descends(commit, r.tip); err != nil {
+	if ok, err := r.repo.Descends(commit, r.branch.at()); err != nil {
 		return "", err
 	} else if !ok {
 		return r.fail(verdict{why: "the attempt's commit does not descend from the goal branch: history was rewritten", clean: true}, tree, false)
@@ -825,7 +824,7 @@ func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log
 	if err := r.unchanged(); err != nil {
 		return agentEnd{}, errors.Join(err, ctx.Err())
 	}
-	if err := r.stayed(); err != nil {
+	if err := r.branch.stayed(); err != nil {
 		return agentEnd{}, err
 	}
 	switch {
@@ -870,7 +869,7 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 		return v, err
 	}
 	// A failure does not replace what shows why Draoi moved the branch to commit.
-	if ev.Commit != "" && (v.why == "" || r.tip != commit) {
+	if ev.Commit != "" && (v.why == "" || r.branch.at() != commit) {
 		r.taskEv = ev
 		if err := r.s.SaveEvidence(r.task.ID, n, ev); err != nil {
 			v.log.Close()
@@ -892,7 +891,7 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 		}
 		if len(still) > 0 {
 			// A failure does not replace the review that let Draoi move the branch.
-			if r.tip != commit {
+			if r.branch.at() != commit {
 				err = r.record(store.Review{Attempt: n, Commit: commit, ContractHash: r.approval.Hash, Takeover: r.st.Takeover, Still: still})
 			}
 			v := r.refuse("the scripts of earlier findings still fail", pick(unresolved(r.reviews), still))
@@ -908,7 +907,7 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 		r.goalEv = ev
 	}
 	// resume has seen to it that work which the branch holds has a review.
-	if err != nil || v.why != "" || r.g.ReviewOff || r.tip == commit {
+	if err != nil || v.why != "" || r.g.ReviewOff || r.branch.at() == commit {
 		return v, err
 	}
 	v.log.Close()
@@ -949,7 +948,7 @@ func (r *run) judge(ctx context.Context, kind, title, command, commit, path stri
 	if err := r.unchanged(); err != nil {
 		return ev, v, errors.Join(err, checkErr)
 	}
-	if err := r.stayed(); err != nil {
+	if err := r.branch.stayed(); err != nil {
 		return ev, v, errors.Join(err, checkErr)
 	}
 	if errors.Is(checkErr, gate.ErrCheckout) && !errors.Is(checkErr, gate.ErrEnvironment) {
@@ -1010,7 +1009,7 @@ func (r *run) recheck(ctx context.Context) error {
 		return err
 	}
 	defer func() { log.Close() }() // it can be replaced
-	ev, checkErr := r.check(ctx, "task", r.task.Check, r.tip, &log)
+	ev, checkErr := r.check(ctx, "task", r.task.Check, r.branch.at(), &log)
 	if err := errors.Join(r.unchanged(), checkErr); err != nil {
 		// Running again only helps with a problem outside the branch.
 		if errors.Is(err, gate.ErrCheckout) && !errors.Is(err, gate.ErrEnvironment) {
@@ -1018,11 +1017,11 @@ func (r *run) recheck(ctx context.Context) error {
 		}
 		return err
 	}
-	if err := r.stayed(); err != nil {
+	if err := r.branch.stayed(); err != nil {
 		return err
 	}
 	r.checks = append(r.checks, checked{"task check", ev, path})
-	if !ev.Proves(r.tip, r.approval.Hash) {
+	if !ev.Proves(r.branch.at(), r.approval.Hash) {
 		return needsApproval{fmt.Errorf("branch draoi/%s no longer passes: the task check %s", r.g.ID, describe(ev, r.approval.Hash))}
 	}
 	return nil
@@ -1037,7 +1036,7 @@ func (r *run) finish(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	defer func() { log.Close() }() // it can be replaced
-	ev, checkErr := r.check(ctx, "goal", r.g.Check, r.tip, &log)
+	ev, checkErr := r.check(ctx, "goal", r.g.Check, r.branch.at(), &log)
 	// The goal check can have changed the settings before anything is believed.
 	changed := r.unchanged()
 	// The task stays done, however the goal check went.
@@ -1045,14 +1044,14 @@ func (r *run) finish(ctx context.Context) (Outcome, error) {
 	if err := errors.Join(changed, r.save(), checkErr); err != nil {
 		return "", err
 	}
-	if err := r.stayed(); err != nil {
+	if err := r.branch.stayed(); err != nil {
 		return "", err
 	}
 	r.checks = append(r.checks, checked{"goal check", ev, path})
 	if err := r.s.SaveGoalEvidence(ev); err != nil {
 		return "", err
 	}
-	if !ev.Proves(r.tip, r.approval.Hash) {
+	if !ev.Proves(r.branch.at(), r.approval.Hash) {
 		output, err := tail(log)
 		if err != nil {
 			return "", err
@@ -1267,18 +1266,4 @@ func sameSettings(r gitx.Repo, before string) error {
 		err = fmt.Errorf("%w: git settings changed during the run: look at %s", gate.ErrEnvironment, settingsFiles)
 	}
 	return err
-}
-
-var errMoved = errors.New("moved during the run")
-
-// stayed fails if something else moved the goal branch.
-func (r *run) stayed() error {
-	at, err := r.repo.Resolve(r.ref)
-	if err == nil && at != r.tip {
-		err = fmt.Errorf("it is now at %s: Draoi did not put it there", at)
-	}
-	if err != nil {
-		return needsApproval{fmt.Errorf("branch draoi/%s %w: it was at %s: %w: look at it, then run \"draoi approve %s\"", r.g.ID, errMoved, r.tip, err, r.g.ID)}
-	}
-	return nil
 }

@@ -590,7 +590,7 @@ func TestWaive_RefSwapped(t *testing.T) {
 	root := approvedReview(t, goal{}, list(good, "true", "test ! -e src/evil"), nil, list(finds(t, aBug("empty", "")), "", finds(t)))
 	stopAt(t, root, "Taking over")
 	mustWaive(t, root, "1-1")
-	evil := git(t, root, "-c", "user.name=a", "-c", "user.email=a@x", "commit-tree", "-p", branch, "-m", "evil", evilTree(t, root))
+	evil := git(t, root, "-c", "user.name=a", "-c", "user.email=a@x", "commit-tree", "-p", goalBranch, "-m", "evil", evilTree(t, root))
 	git(t, root, "update-ref", "refs/draoi/g/t/2", evil)
 	_, calls, _, _ := runCrew(t, context.Background(), root)
 	if _, err := os.Stat(attemptFile(root, 2, "check.log")); err == nil || calls["second"] == 0 {

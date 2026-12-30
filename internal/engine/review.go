@@ -164,7 +164,7 @@ func (r *run) disbelieve() error {
 		return nil
 	}
 	for i := range r.reviews.List {
-		if rv := &r.reviews.List[i]; rv.Commit != r.tip {
+		if rv := &r.reviews.List[i]; rv.Commit != r.branch.at() {
 			rv.ContractHash = ""
 		}
 	}
@@ -226,7 +226,7 @@ func (r *run) refused(n int, commit, tree string) (verdict, bool, error) {
 			return r.refuse("the review found problems that block the work", found), true, nil
 		}
 		v := r.refuse(fmt.Sprintf("the same work as attempt %d, which a review refused", rv.Attempt), found)
-		if r.tip == commit {
+		if r.branch.at() == commit {
 			return v, true, nil
 		}
 		return v, true, r.record(store.Review{Attempt: n, Commit: commit, ContractHash: r.approval.Hash, Takeover: r.st.Takeover, Still: idsOf(found)})
@@ -250,7 +250,7 @@ func (r *run) scripts(ctx context.Context, n int, commit string) (still []string
 			continue
 		}
 		// Work that the branch holds, or that needs no review any more, starts no agent.
-		if limit, why := r.spent(); limit != "" && r.tip != commit && !r.counts(commit) {
+		if limit, why := r.spent(); limit != "" && r.branch.at() != commit && !r.counts(commit) {
 			log.Close()
 			return nil, nil, r.over(n, limit, why)
 		}

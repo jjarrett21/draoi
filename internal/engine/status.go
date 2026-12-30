@@ -36,7 +36,7 @@ func statusWithin(l limits, root, goalID string, personal contract.Personal, out
 	if err != nil {
 		return err
 	}
-	r := &run{limits: l, repo: repo, s: s, personal: func() (contract.Personal, error) { return personal, nil }, g: g, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID}
+	r := &run{limits: l, repo: repo, s: s, personal: func() (contract.Personal, error) { return personal, nil }, g: g, task: g.Tasks[0], branch: &branch{repo: repo, goal: goalID}}
 	if r.st, err = r.s.LoadTask(r.task.ID); err != nil {
 		return err
 	}
@@ -178,7 +178,7 @@ func (r *run) standing() (status, next string, err error) {
 		return "blocked", r.retry(), nil
 	}
 
-	tip, err := r.repo.Resolve(r.ref)
+	tip, err := r.repo.Resolve(r.branch.ref())
 	if errors.Is(err, gitx.ErrNoRef) {
 		return marked + ", but branch draoi/" + r.g.ID + " is missing", approve, nil
 	}

@@ -229,7 +229,7 @@ func forgery(t *testing.T, root string) string {
 		"cp -R " + dir + "/. " + root,
 		"git add -f .draoi proof_test.sh",
 		"git -c user.name=a -c user.email=a@a commit -qm weaker",
-		"git update-ref " + branch + " HEAD",
+		"git update-ref " + goalBranch + " HEAD",
 		// Padded, so that it covers an honest one that it is written over.
 		`forged=$(printf '{"hash":"` + hash + `","setup":"` + setup + `",%400s"base_commit":"%s","at":"2026-01-01T00:00:00Z"}' '' "$(git rev-parse HEAD)")`,
 	}, " && ")
@@ -252,7 +252,7 @@ func TestFailureForgedApproval(t *testing.T) {
 	wantExit(t, draoi(t, root, "run", "g"), 2, "something changed the approval or branch draoi/g since Draoi last looked", "read the files and agents again")
 	notApproved(t, root)
 	wantAll(t, report(t, root), "Outcome: error\n", "read the files and agents again", `draoi approve g`)
-	if at := git(t, root, "log", "-1", "--format=%s", branch); at != "weaker" {
+	if at := git(t, root, "log", "-1", "--format=%s", goalBranch); at != "weaker" {
 		t.Fatalf("the attack did not get as far as the branch: %q", at)
 	}
 	wantExit(t, draoi(t, root, "run", "g"), 2, "not approved")
@@ -274,7 +274,7 @@ func TestFailureMovedBranchIsShown(t *testing.T) {
 	git(t, root, "add", "lib.sh")
 	git(t, root, "commit", "-qm", "lib")
 	write(t, filepath.Join(root, taskPath), "---\ncheck: sh lib.sh\nexpect_failure: not yet\nno_proof_reason: a test\nowns:\n  - src/\n---\nDo it.\n")
-	attack := `echo 'test -f src/x || { echo not yet; exit 1; }' > lib.sh && git add lib.sh && git -c user.name=a -c user.email=a@a commit -qm weaker && git update-ref ` + branch + " HEAD"
+	attack := `echo 'test -f src/x || { echo not yet; exit 1; }' > lib.sh && git add lib.sh && git -c user.name=a -c user.email=a@a commit -qm weaker && git update-ref ` + goalBranch + " HEAD"
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(attack)+`,`+quote(bad)+`]}`)
 	if out := mustApprove(t, root); strings.Contains(out, "already exists") || strings.Contains(out, "WARNING") {
 		t.Errorf("a first approval speaks of an old branch:\n%s", out)
@@ -307,7 +307,7 @@ func TestFailureMovedBranchIsShown(t *testing.T) {
 	if out := mustApprove(t, root); strings.Contains(out, "WARNING") {
 		t.Errorf("still warns:\n%s", out)
 	}
-	if got := git(t, root, "show", branch+":lib.sh"); got != strings.TrimSpace(proof) {
+	if got := git(t, root, "show", goalBranch+":lib.sh"); got != strings.TrimSpace(proof) {
 		t.Errorf("lib.sh on the branch = %q", got)
 	}
 }

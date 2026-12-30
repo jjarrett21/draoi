@@ -24,9 +24,9 @@ import (
 )
 
 const (
-	branch   = "refs/heads/draoi/g"
-	taskPath = ".draoi/goals/g/tasks/t/TASK.md"
-	goalPath = ".draoi/goals/g/GOAL.md"
+	goalBranch = "refs/heads/draoi/g"
+	taskPath   = ".draoi/goals/g/tasks/t/TASK.md"
+	goalPath   = ".draoi/goals/g/GOAL.md"
 )
 
 func git(t *testing.T, dir string, args ...string) string {
@@ -276,16 +276,16 @@ func TestApprove_CommitsProofBeforeWork(t *testing.T) {
 	if !ok || strings.Contains(notIncluded, "proof_test.sh") || !strings.Contains(notIncluded, "notes.txt") {
 		t.Errorf("not-included list is wrong:\n%s", out)
 	}
-	if got := git(t, root, "show", branch+":proof_test.sh"); got != strings.TrimSpace(proof) {
+	if got := git(t, root, "show", goalBranch+":proof_test.sh"); got != strings.TrimSpace(proof) {
 		t.Errorf("proof on the branch = %q", got)
 	}
-	if got := git(t, root, "ls-tree", branch, "proof_test.sh"); !strings.HasPrefix(got, "100755 ") {
+	if got := git(t, root, "ls-tree", goalBranch, "proof_test.sh"); !strings.HasPrefix(got, "100755 ") {
 		t.Errorf("executable bit lost: %s", got)
 	}
-	if got := git(t, root, "ls-tree", "-r", "--name-only", branch); got != ".draoi/.gitignore\n.draoi/config.json\n"+goalPath+"\n"+taskPath+"\nbase.txt\nproof_test.sh" {
+	if got := git(t, root, "ls-tree", "-r", "--name-only", goalBranch); got != ".draoi/.gitignore\n.draoi/config.json\n"+goalPath+"\n"+taskPath+"\nbase.txt\nproof_test.sh" {
 		t.Errorf("branch holds:\n%s", got)
 	}
-	if got := git(t, root, "show", branch+":base.txt"); got != "base" {
+	if got := git(t, root, "show", goalBranch+":base.txt"); got != "base" {
 		t.Errorf("an uncommitted edit was included: %q", got)
 	}
 	if git(t, root, "rev-parse", "HEAD") != head || git(t, root, "symbolic-ref", "HEAD") != "refs/heads/main" || git(t, root, "ls-files", "-s") != index {
@@ -313,7 +313,7 @@ func TestApprove_CommitsProofBeforeWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.Hash != hash || a.BaseCommit != git(t, root, "rev-parse", branch) || a.At.IsZero() {
+	if a.Hash != hash || a.BaseCommit != git(t, root, "rev-parse", goalBranch) || a.At.IsZero() {
 		t.Errorf("approval = %+v, hash %s", a, hash)
 	}
 	if st, err := s.LoadTask("t"); err != nil || st.Status != store.Pending {
@@ -376,7 +376,7 @@ func TestApprove_AgainAfterEdit(t *testing.T) {
 	if second.Hash == first.Hash || second.BaseCommit == first.BaseCommit {
 		t.Errorf("approval not updated: %+v then %+v", first, second)
 	}
-	if git(t, root, "rev-parse", branch+"~1") != first.BaseCommit {
+	if git(t, root, "rev-parse", goalBranch+"~1") != first.BaseCommit {
 		t.Error("the second approval does not build on the goal branch")
 	}
 	st, err := s.LoadTask("t")
@@ -569,7 +569,7 @@ func accepted(t *testing.T) (root string, s *store.Store, st store.TaskState) {
 	if err := s.SaveTask("t", st); err != nil {
 		t.Fatal(err)
 	}
-	passing := store.Evidence{Command: "sh proof_test.sh", Commit: git(t, root, "rev-parse", branch), ContractHash: "h", Kind: "task"}
+	passing := store.Evidence{Command: "sh proof_test.sh", Commit: git(t, root, "rev-parse", goalBranch), ContractHash: "h", Kind: "task"}
 	if err := s.SaveEvidence("t", st.Attempt, passing); err != nil {
 		t.Fatal(err)
 	}
@@ -592,7 +592,7 @@ func TestApprove_AcceptedStillPasses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ev.Kind != "task" || !ev.Proves(git(t, root, "rev-parse", branch), a.Hash) || a.BaseCommit != ev.Commit {
+	if ev.Kind != "task" || !ev.Proves(git(t, root, "rev-parse", goalBranch), a.Hash) || a.BaseCommit != ev.Commit {
 		t.Errorf("evidence = %+v, approval %+v", ev, a)
 	}
 }
@@ -681,7 +681,7 @@ func TestApprove_BranchWithoutSharedHistory(t *testing.T) {
 	t.Parallel()
 	root, _ := newRepo(t)
 	alone := git(t, root, "commit-tree", "HEAD^{tree}", "-m", "alone")
-	git(t, root, "update-ref", branch, alone)
+	git(t, root, "update-ref", goalBranch, alone)
 	commitOnBranch(t, root, func(dir string) { write(t, filepath.Join(dir, "base.txt"), "changed\n") })
 	out, err := approve(root, "n\n")
 	if !errors.Is(err, ErrDeclined) {
@@ -803,7 +803,7 @@ func TestApprove_AcceptedAfterAStop(t *testing.T) {
 	if err := s.SaveTask("t", st); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SaveEvidence("t", 2, store.Evidence{Commit: git(t, root, "rev-parse", branch), Kind: "task"}); err != nil {
+	if err := s.SaveEvidence("t", 2, store.Evidence{Commit: git(t, root, "rev-parse", goalBranch), Kind: "task"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -882,7 +882,7 @@ func reapproval(t *testing.T, sabotage string) (root string, s *store.Store, app
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(root, "proof_test.sh"), "(cd '"+root+"' && "+sabotage+")\n"+proof)
-	return root, opened(root), string(b), git(t, root, "rev-parse", branch)
+	return root, opened(root), string(b), git(t, root, "rev-parse", goalBranch)
 }
 
 func intact(t *testing.T, root, approval, head string) {
@@ -891,7 +891,7 @@ func intact(t *testing.T, root, approval, head string) {
 	if err != nil || string(b) != approval {
 		t.Errorf("approval = %q, %v; want %q", b, err, approval)
 	}
-	if got := git(t, root, "rev-parse", branch); got != head {
+	if got := git(t, root, "rev-parse", goalBranch); got != head {
 		t.Errorf("branch = %s, want %s", got, head)
 	}
 }
@@ -933,7 +933,7 @@ func TestApprove_CompletesAnOldGitignore(t *testing.T) {
 		"attempts/*/goal.log", "attempts/*/finding-*.log", "attempts/*/artifacts"} {
 		want += "/goals/*/tasks/*/" + name + "\n"
 	}
-	if got := git(t, root, "show", branch+":.draoi/.gitignore"); got != strings.TrimSpace(want) {
+	if got := git(t, root, "show", goalBranch+":.draoi/.gitignore"); got != strings.TrimSpace(want) {
 		t.Errorf("gitignore on the branch = %q", got)
 	}
 }
@@ -955,7 +955,7 @@ func TestApprove_ForgedApprovalIsRemoved(t *testing.T) {
 			}
 			notApproved(t, root)
 			os.Chmod(filepath.Join(root, ".git/worktrees"), 0o755)
-			if got := git(t, root, "rev-parse", branch); got != head {
+			if got := git(t, root, "rev-parse", goalBranch); got != head {
 				t.Errorf("the branch moved to %s", got)
 			}
 		})
@@ -1040,7 +1040,7 @@ func TestApprove_RemovedDogma(t *testing.T) {
 	if list := removedList(out); !strings.Contains(list, ".draoi/DOGMA.md") || strings.Index(out, list) > strings.Index(out, "[y/N]") {
 		t.Errorf("removal not shown before the question:\n%s", out)
 	}
-	if got := git(t, root, "ls-tree", "-r", "--name-only", branch); strings.Contains(got, "DOGMA") {
+	if got := git(t, root, "ls-tree", "-r", "--name-only", goalBranch); strings.Contains(got, "DOGMA") {
 		t.Errorf("branch holds:\n%s", got)
 	}
 }
@@ -1057,7 +1057,7 @@ func TestApprove_RenamedTask(t *testing.T) {
 	if !strings.Contains(removedList(out), taskPath) {
 		t.Errorf("removal not shown:\n%s", out)
 	}
-	got := git(t, root, "ls-tree", "-r", "--name-only", branch)
+	got := git(t, root, "ls-tree", "-r", "--name-only", goalBranch)
 	if strings.Contains(got, taskPath) || !strings.Contains(got, "tasks/u/TASK.md") {
 		t.Errorf("branch holds:\n%s", got)
 	}
@@ -1151,7 +1151,7 @@ func TestVerify_DroppedExecutableBit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	commit := git(t, root, "rev-parse", branch)
+	commit := git(t, root, "rev-parse", goalBranch)
 	if err := verify(r, g, commit, hash, files, true); err != nil {
 		t.Fatal(err)
 	}
@@ -1280,8 +1280,8 @@ func TestApprove_PersonalNotCommitted(t *testing.T) {
 	t.Parallel()
 	root, _ := newRepo(t)
 	approveAs(t, root, person(t, `{"agents":{"zebra":{"use":"claude","model":"quagga","env":["OKAPI"]}},"roles":{"build":"zebra"}}`))
-	for _, file := range strings.Split(git(t, root, "ls-tree", "-r", "--name-only", branch), "\n") {
-		content := git(t, root, "show", branch+":"+file)
+	for _, file := range strings.Split(git(t, root, "ls-tree", "-r", "--name-only", goalBranch), "\n") {
+		content := git(t, root, "show", goalBranch+":"+file)
 		for _, s := range []string{"zebra", "quagga", "OKAPI"} {
 			if strings.Contains(file+content, s) {
 				t.Errorf("%s holds %q", file, s)
@@ -1391,7 +1391,7 @@ func TestApprove_AfterLimit(t *testing.T) {
 		if tip(t, root) != kept || git(t, root, "diff", "--name-only", on, kept) != "src/done" {
 			t.Error("the branch does not hold the approved files and the work")
 		}
-		wantAll(t, git(t, root, "show", branch+":"+goalPath), "goal_minutes: 90")
+		wantAll(t, git(t, root, "show", goalBranch+":"+goalPath), "goal_minutes: 90")
 	})
 	t.Run("approved twice, with other agents and no review", func(t *testing.T) {
 		t.Parallel()
@@ -1559,7 +1559,7 @@ func TestApprove_AfterLimit(t *testing.T) {
 		"ref deleted": {func(t *testing.T, root, _, _ string) { git(t, root, "update-ref", "-d", theRef) }, theRef},
 		"ref moved":   {func(t *testing.T, root, base, _ string) { git(t, root, "update-ref", theRef, base) }, "does not show"},
 		"branch moved": {func(t *testing.T, root, _, _ string) {
-			git(t, root, "update-ref", branch, git(t, root, "commit-tree", branch+"^{tree}", "-p", branch, "-m", "x"))
+			git(t, root, "update-ref", goalBranch, git(t, root, "commit-tree", goalBranch+"^{tree}", "-p", goalBranch, "-m", "x"))
 		}, "branch"},
 		// Saved files can say that anything passed.
 		"out of scope": {func(t *testing.T, root, base, work string) {
@@ -1591,7 +1591,7 @@ func TestApprove_AfterLimit(t *testing.T) {
 				}
 				os.Chmod(filepath.Join(root, "proof_test.sh"), 0o644)
 				os.Remove(reviewsFile)
-				git(t, root, "update-ref", branch, base)
+				git(t, root, "update-ref", goalBranch, base)
 				git(t, root, "update-ref", theRef, work)
 			}()
 			c.change(t, root, base, work)

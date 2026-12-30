@@ -60,7 +60,7 @@ func TestResume_AroundTheBranchMove(t *testing.T) {
 			mustRun(t, root, Accepted, 1)
 			commit := tip(t, root)
 			if !moved {
-				git(t, root, "update-ref", branch, base)
+				git(t, root, "update-ref", goalBranch, base)
 			}
 			setState(t, root, func(st *store.TaskState) { st.Status = store.Verifying })
 			if err := os.Remove(filepath.Join(root, ".draoi/goals/g/evidence.json")); err != nil {
@@ -91,7 +91,7 @@ func forged(t *testing.T, root, script string, status store.Status, moveBranch b
 	git(t, root, "worktree", "remove", "--force", dir)
 	git(t, root, "update-ref", "refs/draoi/g/t/1", commit)
 	if moveBranch {
-		git(t, root, "update-ref", branch, commit)
+		git(t, root, "update-ref", goalBranch, commit)
 	}
 	s := opened(root)
 	approval, err := s.LoadApproval()
@@ -412,7 +412,7 @@ func TestStatus(t *testing.T) {
 	good := tip(t, root)
 	commitOnBranch(t, root, func(dir string) { write(t, filepath.Join(dir, "src/more"), "x") })
 	notAccepted("does not prove", "draoi approve g")
-	git(t, root, "update-ref", branch, good)
+	git(t, root, "update-ref", goalBranch, good)
 
 	goalEvidence := filepath.Join(root, ".draoi/goals/g/evidence.json")
 	saved := read(t, goalEvidence)
@@ -728,7 +728,7 @@ func TestResume_SetupFailsOnTheAttempt(t *testing.T) {
 	root := approved(t, goal{setup: "test ! -e " + flag}, good)
 	base := tip(t, root)
 	mustRun(t, root, Accepted, 1)
-	git(t, root, "update-ref", branch, base)
+	git(t, root, "update-ref", goalBranch, base)
 	setState(t, root, func(st *store.TaskState) { st.Status = store.Verifying })
 	write(t, flag, "")
 	_, calls, err := runGoal(t, root)

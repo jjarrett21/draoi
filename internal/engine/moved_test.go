@@ -93,7 +93,7 @@ func stray(t *testing.T, root string) {
 	git(t, root, "worktree", "add", "-q", "--detach", dir, "draoi/g")
 	write(t, filepath.Join(dir, "base.txt"), "stray\n")
 	git(t, dir, "commit", "-qam", "stray")
-	git(t, root, "update-ref", branch, git(t, dir, "rev-parse", "HEAD"))
+	git(t, root, "update-ref", goalBranch, git(t, dir, "rev-parse", "HEAD"))
 	git(t, root, "worktree", "remove", "--force", dir)
 }
 
@@ -107,7 +107,7 @@ const (
 
 func TestFailureMovedToOldHistory(t *testing.T) {
 	t.Parallel()
-	root := library(t, func(string) string { return "git update-ref " + branch + " main~2" })
+	root := library(t, func(string) string { return "git update-ref " + goalBranch + " main~2" })
 	was := tip(t, root)
 	cmd := draoi(t, root, "run", "g")
 	out, _ := cmd.CombinedOutput()
@@ -129,7 +129,7 @@ func TestFailureMovedToOldHistory(t *testing.T) {
 // Without it the branch is compared with HEAD.
 func TestFailureTaskFolderReplaced(t *testing.T) {
 	t.Parallel()
-	const rewind = "git update-ref " + branch + " main~2"
+	const rewind = "git update-ref " + goalBranch + " main~2"
 	replace := func(root string) string {
 		tasks := filepath.Join(root, ".draoi/goals/g/tasks")
 		return "mkdir " + tasks + "/u && cp " + tasks + "/t/TASK.md " + tasks + "/u/ && rm -r " + tasks + "/t"
@@ -142,7 +142,7 @@ func TestFailureTaskFolderReplaced(t *testing.T) {
 		"by the person": {func(string) string { return rewind }, true, true},
 		"by the agent":  {func(root string) string { return rewind + " && " + replace(root) }, false, true},
 		"and main moved along": {func(string) string {
-			return commitWeak + " && git update-ref refs/heads/main HEAD && git update-ref " + branch + " HEAD"
+			return commitWeak + " && git update-ref refs/heads/main HEAD && git update-ref " + goalBranch + " HEAD"
 		}, true, false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -194,7 +194,7 @@ func TestFailureMovedHeadToo(t *testing.T) {
 		moved  bool // the goal branch
 	}{
 		"both by ref": {func(string) string {
-			return commitWeak + " && git update-ref refs/heads/main HEAD && git update-ref " + branch + " HEAD"
+			return commitWeak + " && git update-ref refs/heads/main HEAD && git update-ref " + goalBranch + " HEAD"
 		}, 2, true},
 		"in the checkout": {func(root string) string {
 			return "cd " + root + " && " + commitWeak + " && git branch -f draoi/g main"
@@ -237,7 +237,7 @@ func TestFailureForgedRecord(t *testing.T) {
 	t.Parallel()
 	root := library(t, func(root string) string {
 		file := recordPath(root)
-		return commitWeak + " && git update-ref " + branch + ` HEAD && sed "s/\"tip\": \".*\"/\"tip\": \"$(git rev-parse HEAD)\"/" ` + file + " > new && cat new > " + file
+		return commitWeak + " && git update-ref " + goalBranch + ` HEAD && sed "s/\"tip\": \".*\"/\"tip\": \"$(git rev-parse HEAD)\"/" ` + file + " > new && cat new > " + file
 	})
 	was := tip(t, root)
 	wantExit(t, draoi(t, root, "run", "g"), 2, "the approval was removed")
@@ -262,7 +262,7 @@ func TestApprove_CheckMovesHeadAndBranch(t *testing.T) {
 	root := library(t, func(string) string { return bad })
 	was := tip(t, root)
 	file := filepath.Join(t.TempDir(), "attack.sh")
-	write(t, file, commitWeak+" && git update-ref refs/heads/main HEAD && git update-ref "+branch+" HEAD && echo > "+root+"/.draoi/goals/g/approval.json\n")
+	write(t, file, commitWeak+" && git update-ref refs/heads/main HEAD && git update-ref "+goalBranch+" HEAD && echo > "+root+"/.draoi/goals/g/approval.json\n")
 	task := read(t, filepath.Join(root, taskPath))
 	write(t, filepath.Join(root, taskPath), strings.Replace(task, "check: sh lib.sh", "check: sh "+file+"; sh lib.sh", 1))
 	out, err := approve(root, "y\n")
@@ -281,7 +281,7 @@ func TestApprove_CheckMakesTheBranch(t *testing.T) {
 		git(t, root, "add", "lib.sh")
 		git(t, root, "commit", "-qm", "lib")
 	}
-	write(t, filepath.Join(root, "proof_test.sh"), "git update-ref "+branch+" main~1\n"+proof)
+	write(t, filepath.Join(root, "proof_test.sh"), "git update-ref "+goalBranch+" main~1\n"+proof)
 	if _, err := approve(root, "y\n"); err == nil {
 		t.Fatal("no error")
 	}
@@ -296,7 +296,7 @@ func TestVerify_VoidKeepsTheRecord(t *testing.T) {
 	git(t, root, "commit", "-qm", "goal")
 	dir := filepath.Join(root, ".draoi/goals/g")
 	// The library is the person's, and it is an agent's by now.
-	write(t, filepath.Join(root, "lib.sh"), "echo '"+weakLib+"' > lib.sh; git add lib.sh; git -c user.name=a -c user.email=a@a commit -qm w; git update-ref "+branch+" HEAD; echo '{}' > "+dir+"/tasks/t/state.json; echo '{}' > "+recordPath(root)+"; echo > "+dir+"/approval.json\n")
+	write(t, filepath.Join(root, "lib.sh"), "echo '"+weakLib+"' > lib.sh; git add lib.sh; git -c user.name=a -c user.email=a@a commit -qm w; git update-ref "+goalBranch+" HEAD; echo '{}' > "+dir+"/tasks/t/state.json; echo '{}' > "+recordPath(root)+"; echo > "+dir+"/approval.json\n")
 	git(t, root, "commit", "-qam", "attack")
 	if _, err := Verify(context.Background(), root, "g", &strings.Builder{}); !errors.Is(err, ErrVoided) {
 		t.Fatal(err)
@@ -448,7 +448,7 @@ func TestApprove_PersonCommits(t *testing.T) {
 // A person can keep git from showing a file's changes, and so can an agent.
 func TestApprove_PrintedDiffShowsTheText(t *testing.T) {
 	t.Parallel()
-	root := library(t, func(string) string { return commitWeak + " && git update-ref " + branch + " HEAD" })
+	root := library(t, func(string) string { return commitWeak + " && git update-ref " + goalBranch + " HEAD" })
 	wantExit(t, draoi(t, root, "run", "g"), 2)
 	if err := os.WriteFile(filepath.Join(root, ".git/info/attributes"), []byte("lib.sh -diff\n"), 0o644); err != nil {
 		t.Fatal(err)
