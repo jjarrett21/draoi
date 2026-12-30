@@ -241,6 +241,21 @@ func (p *part) unedited(r gitx.Repo, s *store.Store, goal string, attempt int, f
 	return true, nil
 }
 
+// staysDone finds which tasks of g stay accepted when it is approved on top of base, where its
+// branch, at old, has the accepted work of list. early is what becomes of the proof of the others.
+func staysDone(r gitx.Repo, s *store.Store, g contract.Goal, files []file, parts []*part, list []store.Join, base, old string, modes bool) (kept []string, early earlier, err error) {
+	for _, j := range list {
+		i := slices.IndexFunc(parts, func(p *part) bool { return p.task.ID == j.Task })
+		if ok, err := parts[i].unedited(r, s, g.ID, j.Attempt, files, modes); err != nil {
+			return nil, early, err
+		} else if ok {
+			kept = append(kept, j.Task)
+		}
+	}
+	early, err = earlierProof(r, s, g, g.View(kept, false), files, list, base, old)
+	return kept, early, err
+}
+
 // only is what of files a commit holds for view.
 func only(files []file, view contract.Goal) []file {
 	paths := append(goalFiles(view), ownFiles...)

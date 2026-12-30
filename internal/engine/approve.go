@@ -189,18 +189,10 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	view, kept := g, []string(nil)
 	var early earlier
 	if g.Large() {
-		for _, j := range list {
-			i := slices.IndexFunc(parts, func(p *part) bool { return p.task.ID == j.Task })
-			if ok, err := parts[i].unedited(r, s, goalID, j.Attempt, files, modes); err != nil {
-				return err
-			} else if ok {
-				kept = append(kept, j.Task)
-			}
-		}
-		view = g.View(kept, false)
-		if early, err = earlierProof(r, s, g, view, files, list, base, old); err != nil {
+		if kept, early, err = staysDone(r, s, g, files, parts, list, base, old, modes); err != nil {
 			return err
 		}
+		view = g.View(kept, false)
 	}
 
 	var shown bytes.Buffer

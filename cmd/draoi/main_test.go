@@ -120,7 +120,10 @@ func TestRefusals(t *testing.T) {
 		{[]string{"plan", "--large"}, 2, "draoi plan [--small|--large]"},
 		{[]string{"plan", "--large", "--small", "x"}, 2, "leave one of them out"},
 		{[]string{"plan", "fix login", "--large"}, 2, "--large goes before the text"},
-		{[]string{"plan", "--goal", "g", "x"}, 2, "not supported yet"},
+		{[]string{"plan", "--goal"}, 2, "--goal needs the name of a goal"},
+		{[]string{"plan", "--goal", "--large", "x"}, 2, "--goal needs the name of a goal"},
+		{[]string{"plan", "--goal", "g"}, 2, "[--goal <goal>] <text>|<file>|-"},
+		{[]string{"plan", "x", "--goal", "g"}, 2, "--goal goes before the text"},
 		{[]string{"plan", "fix login", "--small"}, 2, "--small goes before the text"},
 		{[]string{"plan", "-", "--small"}, 2, "--small goes before the text"},
 		{[]string{"plan", "-", "x"}, 2, "draoi plan [--small|--large]"},
@@ -1015,6 +1018,9 @@ fi
 	git(t, root, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "base")
 
 	if code, _, out := planned(t, root, "from the pipe", "n\n", "-"); code != 1 || !strings.Contains(out, "declined") {
+		t.Errorf("exit %d:\n%s", code, out)
+	}
+	if code, _, out := planned(t, root, "from the pipe", "", "--large", "--goal", "nope", "-"); code != 2 || !strings.Contains(out, "there is no .draoi/goals/nope/GOAL.md") {
 		t.Errorf("exit %d:\n%s", code, out)
 	}
 	for i, c := range []struct {

@@ -58,7 +58,7 @@ func code(ctx context.Context, err error) int {
 	return 3
 }
 
-const usage = "usage: draoi init|doctor\n       draoi plan [--small|--large] <text>|<file>|-\n       draoi approve|run|status|verify <goal>\n       draoi waive <goal> <finding>  (with several tasks: <task>/<finding>)"
+const usage = "usage: draoi init|doctor\n       draoi plan [--small|--large] [--goal <goal>] <text>|<file>|-\n       draoi approve|run|status|verify <goal>\n       draoi waive <goal> <finding>  (with several tasks: <task>/<finding>)"
 
 func run(args []string) int {
 	commands := map[string]func(context.Context, string) error{"approve": approve, "run": loop, "status": status, "verify": verify}
@@ -134,7 +134,10 @@ func plan(ctx context.Context, args []string) error {
 		case "--large":
 			req.Large = true
 		case "--goal":
-			return exit{2, fmt.Errorf("%s is not supported yet", args[0])}
+			if len(args) < 2 || strings.HasPrefix(args[1], "-") {
+				return exit{2, fmt.Errorf("--goal needs the name of a goal\n%s", usage)}
+			}
+			req.Goal, args = args[1], args[1:]
 		default:
 			return exit{2, fmt.Errorf("plan has no flag %s\n%s", args[0], usage)}
 		}

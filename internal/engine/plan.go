@@ -32,8 +32,11 @@ import (
 // PlanRequest is what a person wants planned.
 type PlanRequest struct {
 	Issue string
-	Small bool // one task is wanted
-	Large bool // several are
+	Small bool   // one task is wanted
+	Large bool   // several are
+	Goal  string // the goal that gets them, or "" for a new one. Without Large it gets one
+
+	adds *extended // that goal
 }
 
 // ErrNotPlanned means that there is no draft that could be written to the checkout.
@@ -57,7 +60,7 @@ type planner struct {
 	build    Builder
 	out      io.Writer
 	settings string   // git's settings before anything ran
-	head     string   // the commit that it all starts from
+	head     string   // the commit that it all starts from: HEAD, or that of extended
 	tracked  []string // the files of head
 	modes    bool     // git records the executable bit here
 	own      []file   // the repo's part of a contract, as it was before anything ran
@@ -130,17 +133,45 @@ func planWithin(ctx context.Context, l limits, root string, req PlanRequest, per
 		return needsApproval{err}
 	}
 
+	if req.Goal != "" {
+		req.Small = !req.Large
+		var unlock func()
+		if ctx, req.adds, unlock, err = extend(ctx, r, req.Goal); err != nil {
+			return err
+		}
+		defer unlock()
+		defer req.adds.seal.cancel()
+	}
+
 	in := bufio.NewReader(tty)
 	// The agents that doctor asks about, so that one yes covers both.
 	if err := consent(ctx, r, cfg, []contract.Agent{roles.Build, roles.Review, roles.Takeover, roles.Plan}, in, tty); err != nil {
 		return err
 	}
+	if x := req.adds; x != nil {
+		if err := x.load(r, own, l, personal); err != nil {
+			return errors.Join(ctx.Err(), err)
+		}
+		restore, err := remember(x.s, x.goal, true)
+		if err != nil {
+			return err
+		}
+		defer func() { err = x.leave(err, restore) }()
+		head = x.head
+		fmt.Fprintf(out, "The planner works from branch draoi/%s, at commit %s. Done there: %s\n", x.id, x.tip, cmp.Or(names(x.kept), "no task"))
+		if x.rec.Tip != x.tip {
+			fmt.Fprintf(out, "warning: Draoi has no record of putting that branch there. Look at what it holds before you approve\n")
+		}
+	}
 	dirty, err := r.Dirty(r.Root)
 	if err != nil {
 		return err
 	}
-	// The config in the checkout is the one in force.
-	dirty = slices.DeleteFunc(dirty, func(p string) bool { return p == ".draoi/config.json" })
+	// The config in the checkout is the one in force, and a goal's own files are as approved.
+	dirty = slices.DeleteFunc(dirty, func(p string) bool {
+		in := func(f file) bool { return f.path == p }
+		return p == ".draoi/config.json" || req.adds != nil && (slices.ContainsFunc(own, in) || slices.ContainsFunc(req.adds.files, in))
+	})
 	if len(dirty) > 0 {
 		fmt.Fprintln(out, "Uncommitted files, which the planner does not see:")
 		for _, p := range dirty {
@@ -188,9 +219,17 @@ func planWithin(ctx context.Context, l limits, root string, req PlanRequest, per
 	id := p.goal.ID
 	fmt.Fprintf(out, "\nGoal: %s\nSize: %s\nWhy:\n%s", name(p.draft.Goal), name(p.draft.Size), block([]byte(p.draft.Why)))
 	p.showSplit()
-	if text := assumptions(p.goal.Body); text != "" {
+	text := assumptions(p.goal.Body)
+	if req.adds != nil {
+		text = ""
+		for _, t := range p.added(p.goal).Tasks {
+			text += assumptions(t.Body) + "\n"
+		}
+		text = strings.TrimSpace(text)
+	}
+	if text != "" {
 		fmt.Fprintf(out, "What the planner assumed:\n%s", block([]byte(text)))
-	} else {
+	} else if req.adds == nil {
 		fmt.Fprintf(out, "What the planner assumed is in .draoi/goals/%s/GOAL.md, if it said so.\n", id)
 	}
 	if len(p.extra) > 0 {
@@ -212,8 +251,12 @@ func (p *planner) showSplit() {
 	if !p.goal.Large() {
 		return
 	}
-	fmt.Fprintln(p.out, "Tasks:")
-	for _, t := range p.goal.Order() {
+	heading := "Tasks:"
+	if p.req.adds != nil {
+		heading = "New tasks:"
+	}
+	fmt.Fprintln(p.out, heading)
+	for _, t := range p.added(p.goal).Order() {
 		waits := ""
 		if len(t.DependsOn) > 0 {
 			waits = ", waits for " + names(t.DependsOn)
@@ -312,7 +355,11 @@ func (p *planner) work(ctx context.Context, in *bufio.Reader, tty io.Writer) (er
 
 	fmt.Fprintf(p.out, "The planner looks for questions, for at most %s\n", p.limits.plan)
 	var questions []string
-	err = p.write(ctx, "the questions", plan.QuestionsFile, questionPrompt(p.dogma(), p.req.Issue), func() (err error) {
+	ask, more := questionPrompt(p.dogma(), p.req.Issue), ""
+	if x := p.req.adds; x != nil {
+		ask, more = ask+x.about, x.about+x.rules()
+	}
+	err = p.write(ctx, "the questions", plan.QuestionsFile, ask, func() (err error) {
 		questions, err = plan.ReadQuestions(dir)
 		return err
 	})
@@ -328,11 +375,13 @@ func (p *planner) work(ctx context.Context, in *bufio.Reader, tty io.Writer) (er
 		}
 	}
 
-	taken, err := p.takenNames()
-	if err != nil {
-		return errors.Join(ctx.Err(), err)
+	var taken []string
+	if p.req.adds == nil {
+		if taken, err = p.takenNames(); err != nil {
+			return errors.Join(ctx.Err(), err)
+		}
 	}
-	task := draftPrompt(p.dogma(), p.cfg, p.req, questions, answers, taken)
+	task := draftPrompt(p.dogma(), p.cfg, p.req, questions, answers, taken) + more
 	text, revised := task, false
 	for bad := 0; ; {
 		fmt.Fprintf(p.out, "The planner writes the draft, for at most %s\n", p.limits.plan)
@@ -363,9 +412,9 @@ func (p *planner) work(ctx context.Context, in *bufio.Reader, tty io.Writer) (er
 		}
 		if !p.goal.Large() {
 			fmt.Fprintln(p.out, "The check fails now, for the reason that the draft gives")
-			if !p.cfg.IsRisky(p.goal.Tasks[0]) {
-				return nil
-			}
+		}
+		if added := p.added(p.goal); !added.Large() && !p.cfg.IsRisky(added.Tasks[0]) {
+			return nil
 		}
 		if p.misses, err = p.review(ctx); err != nil {
 			return err
@@ -421,19 +470,20 @@ func (p *planner) prove(ctx context.Context) (why string, err error) {
 		return "", errors.Join(ctx.Err(), err)
 	}
 	p.last = p.readable(changed)
-	taken, err := p.taken(id)
-	if err != nil {
-		return "", errors.Join(ctx.Err(), err)
+	if x := p.req.adds; x == nil {
+		taken, err := p.taken(id)
+		if err != nil {
+			return "", errors.Join(ctx.Err(), err)
+		}
+		if taken {
+			return fmt.Sprintf("There is a goal %s already: choose another name.", id), nil
+		}
+	} else if id != x.id {
+		return fmt.Sprintf("%s names goal %s, but you add to goal %s: write everything for that one.", plan.DraftFile, id, x.id), nil
 	}
-	if taken {
-		return fmt.Sprintf("There is a goal %s already: choose another name.", id), nil
-	}
-	others := ""
-	if list := slices.DeleteFunc(slices.Clone(changed), func(path string) bool { return !p.offLimits(path) }); len(list) > 0 {
-		others = "These files are not yours to change, so put them back: " + some(list)
-	}
+	others := p.touched(changed)
 	tasks, why := p.tooMuch(id)
-	if p.draft.Size == "large" || p.req.Large || len(tasks) > 1 {
+	if p.draft.Size == "large" || p.req.Large || len(tasks) > 1 || p.req.adds != nil {
 		return p.proveLarge(ctx, tasks, changed, others, why)
 	}
 	if why = cmp.Or(others, why); why != "" {
@@ -498,21 +548,30 @@ func (p *planner) load(tasks, changed []string) (g contract.Goal, all []file, ha
 		return g, nil, "", err
 	}
 	paths := goalFiles(g)
-	for _, path := range g.ProofFiles() {
+	for _, path := range p.added(g).ProofFiles() {
 		if reserved(path) {
 			return g, nil, "", fmt.Errorf("%s cannot be a proof file: it is in a folder of Draoi or git.", name(path))
+		}
+		if why := p.proofExists(path); why != "" {
+			return g, nil, "", errors.New(why)
 		}
 	}
 	files, err := readFiles(p.dir, slices.Clone(paths), safefile.MaxFile)
 	if err != nil {
 		return g, nil, "", err
 	}
+	if x := p.req.adds; x != nil {
+		files = x.drafted(files)
+	}
 	all = slices.Concat(files, p.own)
 	if g, _, hash, err = parse(all, id); err != nil {
 		return g, nil, "", err
 	}
-	if !slices.Equal(goalFiles(g), paths) || len(g.Tasks) != len(tasks) {
+	if !slices.Equal(goalFiles(g), paths) || len(p.added(g).Tasks) != len(tasks) {
 		return g, nil, "", errors.New("The files of the goal changed while they were read.")
+	}
+	if x := p.req.adds; x != nil {
+		files = x.fresh(files)
 	}
 	p.last, p.files = files, files
 	p.extra = slices.DeleteFunc(slices.Clone(changed), func(path string) bool { return slices.Contains(paths, path) })
@@ -553,12 +612,19 @@ func (p *planner) proveLarge(ctx context.Context, tasks, changed []string, other
 		several += "\nIt would be split into:\n" + split
 	}
 	// An earlier draft can have left folders, as the planner works on in the same worktree.
-	folders := fmt.Sprintf("%s has %d tasks: %s. Delete all but one of these folders, and take them out of `depends_on`", dir, len(tasks), some(tasks))
+	folders := fmt.Sprintf("%s has %d %s: %s. Delete all but one of these folders, and take them out of `depends_on`", dir, len(tasks), p.kind(), some(tasks))
+	asked := "The person asked for one task"
+	if p.req.adds != nil {
+		asked += " (--large asks for several)"
+	}
 	switch {
+	case len(tasks) == 0 && p.req.adds != nil:
+		return strings.TrimSpace(others + "\nThere is no new task in " + dir + "."), nil
 	case p.req.Small && large:
-		return "The person asked for one task, and this is a large goal. " + several, nil
-	case p.req.Small:
-		return "The person asked for one task, but " + folders + ".", nil
+		return asked + ", and this is a large goal. " + several, nil
+	case p.req.Small && len(tasks) > 1:
+		return asked + ", but " + folders + ".", nil
+	case p.req.Small: // it goes with those that a goal has already
 	case p.req.Large && !large:
 		add("The person asked for several tasks, and this is a small goal. Why the planner wants one:\n" + reason)
 	case !large:
@@ -586,15 +652,16 @@ func (p *planner) proveLarge(ctx context.Context, tasks, changed []string, other
 	if large {
 		add(p.wrongSplit(g, tasks))
 	}
-	for _, t := range g.Tasks {
+	added := p.added(g)
+	for _, t := range added.Tasks {
 		if t.Baseline == "pass" {
 			add(fmt.Sprintf(`Task %s says "baseline: pass". A plan is for work that is still to be done, so its check has to fail now.`, t.ID))
 		}
 	}
-	if g.ReviewOff {
+	if g.ReviewOff && p.req.adds == nil {
 		add(`GOAL.md says "review: off". Take that out: only a person may turn the review off, by hand.`)
 	}
-	if len(g.Tasks) > 0 && unfit == "" {
+	if len(added.Tasks) > 0 && unfit == "" {
 		failed, err := p.tryAll(ctx, g, all)
 		if err != nil {
 			return "", err
@@ -617,6 +684,10 @@ func (p *planner) sound(tasks []string) (g contract.Goal, all []file) {
 	all, err := readFiles(p.dir, []string{".draoi/goals/" + g.ID + "/GOAL.md"}, safefile.MaxFile)
 	if err != nil {
 		return contract.Goal{}, nil
+	}
+	if x := p.req.adds; x != nil {
+		g, all = x.goal, slices.Clone(x.files)
+		g.Tasks = slices.Clone(g.Tasks)
 	}
 	left := safefile.MaxFile
 	for _, id := range tasks {
@@ -672,24 +743,33 @@ func (p *planner) wrongSplit(g contract.Goal, tasks []string) string {
 	return fmt.Sprintf(`"split" in %s does not fit the tasks: %s.%s`, plan.DraftFile, strings.Join(wrong, "; "), hint)
 }
 
-// tryAll runs the check of each task of g as an approval would, which all has the files for.
-// It returns what is wrong with them.
+// tryAll runs the check of each task that the draft adds to g as an approval would, which all
+// has the files for. It returns what is wrong with them.
 func (p *planner) tryAll(ctx context.Context, g contract.Goal, all []file) (problems []string, err error) {
-	parts := partsOf(g)
+	parts, base := partsOf(p.added(g)), p.head
+	var kept []string
+	if x := p.req.adds; x != nil {
+		base, kept = x.tip, x.kept
+		for _, part := range parts { // the check of a task that waits for nothing has to fail as it says
+			part.task.DependsOn = slices.DeleteFunc(slices.Clone(part.task.DependsOn), func(id string) bool { return slices.Contains(kept, id) })
+		}
+	}
 	ours := func(err error) bool { // that of the draft, and not of this computer
 		return ctx.Err() == nil && (errors.Is(err, ErrNeedsApproval) || !broken(err) && !errors.Is(err, gate.ErrEnvironment))
 	}
 	try := func() error {
-		view := g.View(nil, false)
-		removed, err := stale(p.repo, p.head, g.ID, all)
+		view := g.View(kept, false)
+		removed, err := stale(p.repo, base, g.ID, all)
 		if err != nil {
 			return err
 		}
-		early, err := earlierProof(p.repo, nil, g, view, all, nil, p.head, "")
-		if err != nil {
+		var early earlier
+		if x := p.req.adds; x != nil {
+			early = x.early // no test that is new is on the branch
+		} else if early, err = earlierProof(p.repo, nil, g, view, all, nil, base, ""); err != nil {
 			return err
 		}
-		commit, hash, err := partial(p.repo, all, view, early.put, append(removed, early.clear...), p.head, g.ID, p.modes)
+		commit, hash, err := partial(p.repo, all, view, early.put, append(removed, early.clear...), base, g.ID, p.modes)
 		if err != nil {
 			return err
 		}
@@ -701,7 +781,7 @@ func (p *planner) tryAll(ctx context.Context, g contract.Goal, all []file) (prob
 		for _, part := range parts {
 			fmt.Fprintf(p.out, "  %s: %s\n", part.task.ID, name(part.task.Check))
 		}
-		return tryAll(ctx, p.repo, g, view, p.cfg, all, parts, nil, commit, hash, false, p.modes, seal, p.out)
+		return tryAll(ctx, p.repo, g, view, p.cfg, all, parts, kept, commit, hash, false, p.modes, seal, p.out)
 	}
 	if err = try(); err == nil {
 		return nil, nil
@@ -731,9 +811,17 @@ func (p *planner) tryAll(ctx context.Context, g contract.Goal, all []file) (prob
 // maxText is the size of the largest GOAL.md or TASK.md that a draft may have.
 const maxText = 256 << 10
 
-// tooMuch lists the tasks of goal id, or some of them if they are too many, and says why the
-// goal is more than Draoi loads, or "". Whatever else is wrong with its files shows when they
-// are loaded.
+// kind is what to call the tasks that the draft has to have.
+func (p *planner) kind() string {
+	if p.req.adds != nil {
+		return "new tasks"
+	}
+	return "tasks"
+}
+
+// tooMuch lists the tasks that goal id gets, or some of them if they are too many, and says
+// why the goal is more than Draoi loads, or "". Whatever else is wrong with its files shows
+// when they are loaded.
 func (p *planner) tooMuch(id string) (tasks []string, why string) {
 	dir := ".draoi/goals/" + id
 	paths := []string{dir + "/GOAL.md"}
@@ -742,6 +830,9 @@ func (p *planner) tooMuch(id string) (tasks []string, why string) {
 		entries, _ := f.ReadDir(most) // not all: there can be any number
 		f.Close()
 		for _, e := range entries {
+			if x := p.req.adds; x != nil && x.has(e.Name()) {
+				continue
+			}
 			if len(entries) == most || !strings.HasPrefix(e.Name(), ".") { // LoadGoal skips these
 				tasks = append(tasks, e.Name())
 				paths = append(paths, dir+"/tasks/"+e.Name()+"/TASK.md")
@@ -749,7 +840,7 @@ func (p *planner) tooMuch(id string) (tasks []string, why string) {
 		}
 		slices.Sort(tasks)
 		if len(tasks) > maxTasks {
-			return tasks, fmt.Sprintf("%s/tasks has at least %d tasks, and a plan can have at most %d.", dir, len(tasks), maxTasks)
+			return tasks, fmt.Sprintf("%s/tasks has at least %d %s, and a plan can have at most %d.", dir, len(tasks), p.kind(), maxTasks)
 		}
 	}
 	for _, path := range paths {
@@ -850,7 +941,12 @@ func (p *planner) offLimits(path string) bool {
 		return true
 	}
 	rest, ok := strings.CutPrefix(path, ".draoi/goals/")
-	goal, _, inside := strings.Cut(rest, "/")
+	goal, below, inside := strings.Cut(rest, "/")
+	if x := p.req.adds; ok && x != nil && goal == x.id {
+		task, inTasks := strings.CutPrefix(below, "tasks/")
+		task, _, _ = strings.Cut(task, "/")
+		return path != goalFile(x.id) && (!inTasks || x.has(task))
+	}
 	return ok && inside && p.committed(goal)
 }
 
@@ -881,12 +977,16 @@ func (p *planner) review(ctx context.Context) (misses []string, err error) {
 	if err := rev.setup(ctx); err != nil {
 		return nil, err
 	}
-	what := "The task owns risky paths, so the review agent looks for bugs that its tests would miss"
-	if p.goal.Large() {
+	what, added := "The task owns risky paths, so the review agent looks for bugs that its tests would miss", p.added(p.goal)
+	if added.Large() {
 		what = "The review agent looks for bugs that the tests would miss"
 	}
+	text := testsPrompt(p.dogma(), added)
+	if x := p.req.adds; x != nil {
+		text += "\n## Not for you to judge\nThe goal has other tasks, which were planned before, and some are done: " + names(x.tasks()) + ". Leave out bugs that only their tests would miss.\n"
+	}
 	fmt.Fprintf(p.out, "%s, for at most %s\n", what, p.limits.plan)
-	err = rev.write(ctx, "the review of the tests", plan.MissesFile, testsPrompt(p.dogma(), p.goal), func() (err error) {
+	err = rev.write(ctx, "the review of the tests", plan.MissesFile, text, func() (err error) {
 		misses, err = plan.ReadMisses(dir)
 		return err
 	})
@@ -918,6 +1018,9 @@ func (p *planner) keep(err error) error {
 // stillFits fails if HEAD is not the commit that the draft was proven on, or if there is a
 // goal of its name by now.
 func (p *planner) stillFits() error {
+	if x := p.req.adds; x != nil {
+		return x.stillFits(p.repo, p.modes)
+	}
 	if taken, err := p.taken(p.goal.ID); err != nil {
 		return err
 	} else if taken {
@@ -946,7 +1049,8 @@ func byTask(g contract.Goal, misses []string) map[string][]string {
 
 // copyIn puts the proven draft into the checkout, all of it or nothing, and returns the
 // paths it wrote. It uses only what is in memory. GOAL.md is the last, as a goal without one
-// does not load: a kill on the way leaves nothing that could be approved.
+// does not load: a kill on the way leaves nothing that could be approved. For a goal that is
+// there already, see reveal.
 func (p *planner) copyIn(ctx context.Context) (written []string, err error) {
 	root := p.repo.Root
 	if err := p.stillFits(); err != nil {
@@ -956,8 +1060,9 @@ func (p *planner) copyIn(ctx context.Context) (written []string, err error) {
 	if err != nil {
 		return nil, err
 	}
-	misses := byTask(p.goal, p.misses)
-	for _, t := range p.goal.Order() {
+	added := p.added(p.goal)
+	misses := byTask(added, p.misses)
+	for _, t := range added.Order() {
 		if len(misses[t.ID]) == 0 {
 			continue
 		}
@@ -970,7 +1075,7 @@ func (p *planner) copyIn(ctx context.Context) (written []string, err error) {
 	for _, f := range files {
 		written = append(written, f.path)
 	}
-	isGoal := func(f file) bool { return f.path == ".draoi/goals/"+p.goal.ID+"/GOAL.md" }
+	isGoal := func(f file) bool { return f.path == goalFile(p.goal.ID) }
 	if i := slices.IndexFunc(files, isGoal); i >= 0 {
 		files = append(slices.Delete(slices.Clone(files), i, i+1), files[i])
 	}
@@ -993,6 +1098,22 @@ func (p *planner) copyIn(ctx context.Context) (written []string, err error) {
 			}
 		}
 	}()
+	staged := ""
+	if p.req.adds != nil {
+		tasks := ".draoi/goals/" + p.goal.ID + "/tasks/"
+		if staged, err = os.MkdirTemp(filepath.Join(root, tasks), ".draoi-tmp-*"); err != nil {
+			return nil, err
+		}
+		undo, aside = append(undo, func() error { return os.Remove(staged) }), append(aside, staged)
+		for i, f := range files {
+			hidden := tasks + filepath.Base(staged) + "/"
+			if below, ok := strings.CutPrefix(f.path, tasks); ok {
+				files[i].path = hidden + below
+			} else if isGoal(f) {
+				files[i].path = hidden + "GOAL.md"
+			}
+		}
+	}
 	for _, f := range files {
 		full := filepath.Join(root, f.path)
 		for i, c := range f.path {
@@ -1050,7 +1171,10 @@ func (p *planner) copyIn(ctx context.Context) (written []string, err error) {
 		}
 		p.limits.step()
 	}
-	return written, nil
+	if staged != "" {
+		err = p.reveal(staged, func(back func() error) { undo = append(undo, back) })
+	}
+	return written, err
 }
 
 // otherCase returns the first folder of rel that is under root only by a name spelled
@@ -1082,6 +1206,10 @@ func (p *planner) targets() (files []file, old map[string]file, err error) {
 	var unsaved, unusable []string
 	old = map[string]file{}
 	for _, f := range p.files {
+		if x := p.req.adds; x != nil && f.path == goalFile(x.id) {
+			files = append(files, f) // stillFits and reveal look at the one that is there
+			continue
+		}
 		if dir := otherCase(root, f.path); dir != "" {
 			unusable = append(unusable, name(dir)+" is there under a name in another letter case")
 			continue

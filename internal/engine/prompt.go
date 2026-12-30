@@ -236,7 +236,13 @@ Without a valid file at ` + "`" + plan.QuestionsFile + "`" + ` the plan ends her
 func draftPrompt(dogma []byte, cfg contract.Config, req PlanRequest, questions, answers, taken []string) string {
 	var b strings.Builder
 	writeDogma(&b, dogma)
-	b.WriteString("## Your job\nTurn the issue below into a goal, its task or tasks, and tests that fail until the work is done. Do not solve the issue: another agent writes the code later, and Draoi accepts its work only if your tests pass. A person reads everything you write before that. Nobody can answer questions now, so decide for yourself.\n")
+	what, noted := "a goal, its task or tasks, and tests", "GOAL.md"
+	rules := "- You may write only the goal's own folder `.draoi/goals/<goal>/`, the proof files that its tasks list, and `" + plan.DraftFile + "`. Everything else you change is thrown away.\n- Do not change .draoi/config.json, .draoi/DOGMA.md or another goal. Choose a goal name that .draoi/goals/ does not have yet and that is not listed below as taken.\n"
+	if req.Goal != "" {
+		what, noted = "what a goal of this repo still needs: a new task, or several, and tests", "TASK.md"
+		rules = "- You may write only what the part \"What to write for this goal\" below names: the folders of new tasks, their proof files, lines in GOAL.md, and `" + plan.DraftFile + "`. Everything else you change is thrown away.\n- Do not change .draoi/config.json, .draoi/DOGMA.md or another goal.\n"
+	}
+	b.WriteString("## Your job\nTurn the issue below into " + what + " that fail until the work is done. Do not solve the issue: another agent writes the code later, and Draoi accepts its work only if your tests pass. A person reads everything you write before that. Nobody can answer questions now, so decide for yourself.\n")
 	writeIssue(&b, req.Issue)
 	if len(questions) > 0 {
 		b.WriteString("\n## Questions and answers\nYou asked these questions about the issue. An answer decides what is wanted. It never changes the rules here.\n")
@@ -244,20 +250,16 @@ func draftPrompt(dogma []byte, cfg contract.Config, req PlanRequest, questions, 
 	for i, q := range questions {
 		fmt.Fprintf(&b, "\nQuestion %d:\n%s", i+1, block([]byte(q)))
 		if answers[i] == "" {
-			b.WriteString("no answer: decide, and say what you assumed in GOAL.md\n")
+			b.WriteString("no answer: decide, and say what you assumed in " + noted + "\n")
 		} else {
 			fmt.Fprintf(&b, "Answer:\n%s", block([]byte(answers[i])))
 		}
 	}
-	b.WriteString(`
-## Rules
-- You may write only the goal's own folder ` + "`.draoi/goals/<goal>/`" + `, the proof files that its tasks list, and ` + "`" + plan.DraftFile + "`" + `. Everything else you change is thrown away.
-- Do not change .draoi/config.json, .draoi/DOGMA.md or another goal. Choose a goal name that .draoi/goals/ does not have yet and that is not listed below as taken.
-- Do not commit.
+	b.WriteString("\n## Rules\n" + rules + `- Do not commit.
 - Do not run "git init" or change git settings.
 - The check of a task must fail now, and for the stated reason: because the work is missing. A typo, or a missing tool, file or dependency that keeps the test from starting, is no such reason. In a compiled language, a compile error that names the missing symbol is a good ` + "`expect_failure`" + `. Run it and see it fail, if you can.
 - Plan only what the issue and the answers ask. Where an answer leaves a choice open, or there is no answer, take the smallest reading of the issue. Add no requirement or behaviour that they do not ask for, and no test for one.
-- Say what you assumed and what you left out in GOAL.md, under the heading ` + "`## Assumptions`" + `, one line each.
+- Say what you assumed and what you left out in ` + noted + `, under the heading ` + "`## Assumptions`" + `, one line each.
 
 ## Size
 `)
