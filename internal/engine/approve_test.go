@@ -1678,10 +1678,6 @@ func TestLargeGoalIsRefused(t *testing.T) {
 	var out strings.Builder
 	yes := func() *strings.Reader { return strings.NewReader("y\n") }
 	commands := map[string]func(root string) error{
-		"run": func(root string) error {
-			_, err := Run(ctx, root, "g", noPersonal, use(&spy{}), &out)
-			return err
-		},
 		"status": func(root string) error { return Status(root, "g", contract.Personal{}, &out) },
 		"verify": func(root string) error {
 			_, err := Verify(ctx, root, "g", &out)
@@ -1708,7 +1704,7 @@ func TestLargeGoalIsRefused(t *testing.T) {
 		}
 	}
 	notRun(t, marker)
-	for _, command := range []string{"run", "status", "verify"} {
+	for _, command := range []string{"status", "verify"} {
 		wantExit(t, draoi(t, ran, command, "g"), 2, "not supported yet")
 	}
 }

@@ -448,13 +448,13 @@ func (e earlier) show(out io.Writer, g contract.Goal) {
 
 // partial builds what a goal with several tasks has approved on its branch, on top of base:
 // files for view and those in older, which the hash leaves out, without the paths in removed.
-func partial(r gitx.Repo, files []file, view contract.Goal, older []file, removed []string, base string, modes bool) (commit, hash string, err error) {
+func partial(r gitx.Repo, files []file, view contract.Goal, older []file, removed []string, base, message string, modes bool) (commit, hash string, err error) {
 	files = only(files, view)
 	if hash, err = sum(files, view); err != nil {
 		return "", "", err
 	}
 	files = append(files, older...)
-	if commit, err = build(r, files, removed, base, view.ID); err != nil {
+	if commit, err = build(r, files, removed, base, message); err != nil {
 		return "", "", err
 	}
 	return commit, hash, verify(r, view, commit, hash, files, modes)
@@ -482,7 +482,7 @@ func tryAll(ctx context.Context, r gitx.Repo, g, view contract.Goal, cfg contrac
 			}
 			var err error
 			t.view = g.View(append(slices.Clone(kept), p.task.ID), false)
-			if t.commit, t.hash, err = partial(r, files, t.view, nil, nil, commit, modes); err != nil {
+			if t.commit, t.hash, err = partial(r, files, t.view, nil, nil, commit, approves(g.ID), modes); err != nil {
 				return err
 			}
 		}

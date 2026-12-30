@@ -69,27 +69,7 @@ func (r *run) report(outcome Outcome, failed error) error {
 		fmt.Fprintf(&b, "\n## Why\n%s", block([]byte(r.why)))
 	}
 
-	if len(r.warnings) > 0 {
-		b.WriteString("\n## Other goals\n")
-		for _, w := range r.warnings {
-			fmt.Fprintf(&b, "- %s\n", w)
-		}
-	}
-
-	if len(r.refNotes) > 0 {
-		b.WriteString("\n## Refs of attempts\n")
-		for _, n := range r.refNotes {
-			fmt.Fprintf(&b, "- %s\n", n)
-		}
-	}
-
-	if r.headNote != "" {
-		fmt.Fprintf(&b, "\n## Your HEAD\n%s", r.headNote)
-	}
-
-	if r.confNote != "" {
-		fmt.Fprintf(&b, "\n## Your personal config\n%s", r.confNote)
-	}
+	r.notes(&b, r.refNotes)
 
 	commit := ""
 	if outcome == Accepted {
@@ -152,6 +132,31 @@ func (r *run) report(outcome Outcome, failed error) error {
 		time.Duration(r.purse.elapsed()*float64(time.Second)).Round(time.Second), cost)
 
 	return replace(r.s.ReportPath(), b.String())
+}
+
+// notes writes what a run saw change outside the tasks' own work.
+func (w *whole) notes(b *strings.Builder, refs []string) {
+	if len(w.warnings) > 0 {
+		b.WriteString("\n## Other goals\n")
+		for _, w := range w.warnings {
+			fmt.Fprintf(b, "- %s\n", w)
+		}
+	}
+
+	if len(refs) > 0 {
+		b.WriteString("\n## Refs of attempts\n")
+		for _, n := range refs {
+			fmt.Fprintf(b, "- %s\n", n)
+		}
+	}
+
+	if w.headNote != "" {
+		fmt.Fprintf(b, "\n## Your HEAD\n%s", w.headNote)
+	}
+
+	if w.confNote != "" {
+		fmt.Fprintf(b, "\n## Your personal config\n%s", w.confNote)
+	}
 }
 
 // cost is what is known to have been spent since approval, and a note if that may

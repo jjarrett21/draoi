@@ -91,7 +91,7 @@ type Evidence struct {
 	Command      string    `json:"command"`
 	Commit       string    `json:"commit"`
 	ContractHash string    `json:"contract_hash"`
-	Kind         string    `json:"kind"` // "baseline", "task", "goal" or "finding"
+	Kind         string    `json:"kind"` // "baseline", "task", "goal" or "finding"; "joined", of another task, is never saved
 	ExitCode     int       `json:"exit_code"`
 	TimedOut     bool      `json:"timed_out"`
 	Start        time.Time `json:"start"`

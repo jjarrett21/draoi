@@ -164,7 +164,7 @@ func (r *run) disbelieve() error {
 		return nil
 	}
 	for i := range r.reviews.List {
-		if rv := &r.reviews.List[i]; rv.Commit != r.branch.at() {
+		if rv := &r.reviews.List[i]; !r.onBranch(rv.Commit) {
 			rv.ContractHash = ""
 		}
 	}
@@ -226,7 +226,7 @@ func (r *run) refused(n int, commit, tree string) (verdict, bool, error) {
 			return r.refuse("the review found problems that block the work", found), true, nil
 		}
 		v := r.refuse(fmt.Sprintf("the same work as attempt %d, which a review refused", rv.Attempt), found)
-		if r.branch.at() == commit {
+		if r.onBranch(commit) {
 			return v, true, nil
 		}
 		return v, true, r.record(store.Review{Attempt: n, Commit: commit, ContractHash: r.hash, Takeover: r.st.Takeover, Still: idsOf(found)})
@@ -250,7 +250,7 @@ func (r *run) scripts(ctx context.Context, n int, commit string) (still []string
 			continue
 		}
 		// Work that the branch holds, or that needs no review any more, starts no agent.
-		if limit, why := r.purse.spent(); limit != "" && r.branch.at() != commit && !r.counts(commit) {
+		if limit, why := r.purse.spent(); limit != "" && !r.onBranch(commit) && !r.counts(commit) {
 			log.Close()
 			return nil, nil, r.over(n, limit, why)
 		}
@@ -365,6 +365,8 @@ func (r *run) inspect(ctx context.Context, n int, commit, path string) (found []
 		return nil, "", r.over(n, end.limit, end.why)
 	case end.timedOut > 0:
 		return nil, fmt.Sprintf("it timed out after %s", end.timedOut), nil
+	case end.used > 0:
+		return nil, fmt.Sprintf("it used up its share ($%.2f) of budget_usd", end.used), nil
 	case end.failed != nil:
 		return nil, end.failed.Error(), nil
 	}
@@ -437,6 +439,10 @@ func (r *run) reportReviews(b *strings.Builder) {
 		fmt.Fprintf(b, "\nAttempt %d, commit %s: ", rv.Attempt, name(rv.Commit))
 		if !rv.Done {
 			fmt.Fprintf(b, "not reviewed, because these findings still stand: %s\n", names(rv.Still))
+			continue
+		}
+		if rv.From != "" {
+			fmt.Fprintf(b, "has the same change as commit %s, which was reviewed\n", name(rv.From))
 			continue
 		}
 		// An id is used once, so this is the copy that gates made of an earlier review.

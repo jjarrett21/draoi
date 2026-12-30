@@ -32,6 +32,8 @@ type Review struct {
 	Done         bool      `json:"done"` // a valid findings file was read
 	Findings     []Finding `json:"findings"`
 	Still        []string  `json:"still"` // ids of earlier findings that keep this commit from a review
+	// The commit that was reviewed, if this one has the same change on top of more work.
+	From string `json:"from,omitempty"`
 }
 
 type Waiver struct {
@@ -65,7 +67,7 @@ func (s *Store) LoadReviews(task string) (Reviews, error) {
 			ids = append(ids, f.ID)
 		}
 		if err == nil {
-			err = errors.Join(plain(path, savedHash, rv.Commit), plain(path, savedName, rv.By), plain(path, findingID, ids...))
+			err = errors.Join(plain(path, savedHash, rv.Commit, rv.From), plain(path, savedName, rv.By), plain(path, findingID, ids...))
 		}
 	}
 	if err == nil {

@@ -84,12 +84,17 @@ func stopRecorded(repo gitx.Repo, goalID string, out io.Writer) error {
 	if err := os.Remove(s.ReportPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	tasks, err := safefile.ReadDir(filepath.Join(dir, "tasks"))
+	return stopAll(s, (&terminal{out: out}).say)
+}
+
+// stopAll stops the leftovers of every task that has a folder, and of the goal as a whole.
+func stopAll(s *store.Store, say func(format string, args ...any)) error {
+	tasks, err := safefile.ReadDir(filepath.Join(filepath.Dir(s.ReportPath()), "tasks"))
 	if err != nil {
 		return nil
 	}
 	for _, t := range tasks {
-		if !contract.ValidName(t.Name()) {
+		if !contract.ValidName(t.Name()) && t.Name() != store.Final {
 			continue
 		}
 		st, err := s.LoadTask(t.Name())
@@ -99,7 +104,7 @@ func stopRecorded(repo gitx.Repo, goalID string, out io.Writer) error {
 		if st.PID == 0 && st.LeftPID == 0 {
 			continue
 		}
-		if err := stopLeftover(&st, (&terminal{out: out}).say); err != nil {
+		if err := stopLeftover(&st, say); err != nil {
 			return err
 		}
 		if err := s.SaveTask(t.Name(), st); err != nil {
@@ -211,11 +216,18 @@ func (r *run) accept(commit string) (Outcome, error) {
 	if err := r.branch.move(commit); err != nil {
 		return "", err
 	}
-	r.moved, r.held = true, true
+	return r.landed(commit)
+}
+
+// landed notes that the goal branch is at commit, with the task's work.
+func (r *run) landed(commit string) (Outcome, error) {
+	r.moved, r.held, r.landedAt = true, true, commit
 	r.tries[len(r.tries)-1].result = "passed"
 	r.st.Status, r.st.Reason = store.Accepted, ""
+	r.recMu.Lock()
 	if r.rec.Tip != "" { // only an approval, which shows the branch, makes up for a lost one
 		r.rec.Tip = commit
 	}
+	r.recMu.Unlock()
 	return Accepted, r.save()
 }

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"github.com/jjarrett21/draoi/internal/agent"
 	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gitx"
+	"github.com/jjarrett21/draoi/internal/store"
 )
 
 // together calls f from n goroutines at once, and waits for them.
@@ -155,5 +157,24 @@ func TestPurse_SharedTime(t *testing.T) {
 	p.bound(contract.Goal{GoalTimeout: 80 * time.Second})
 	if limit, _ := p.spent(); limit != "goal_minutes" {
 		t.Errorf("limit = %q", limit)
+	}
+}
+
+// Every task saves the goal's record, and those that join change it.
+func TestRecord_SavedByAll(t *testing.T) {
+	t.Parallel()
+	root, _ := newRepo(t)
+	first := git(t, root, "rev-parse", "HEAD")
+	w := &whole{s: opened(root), purse: newPurse(standard(), contract.Goal{}), rec: store.Record{Tip: first}}
+	together(4, func(i int) {
+		r := &run{whole: w, task: contract.Task{ID: fmt.Sprintf("t%d", i)}, st: store.TaskState{Status: store.Pending}, tries: []tried{{}}}
+		for range 5 {
+			if _, err := r.landed(strings.Repeat(fmt.Sprint(i), 40)); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if at := recordedTip(t, root); at != w.rec.Tip || at == first {
+		t.Errorf("saved %s, last joined %s", at, w.rec.Tip)
 	}
 }

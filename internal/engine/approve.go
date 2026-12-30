@@ -323,7 +323,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	}
 
 	removed = append(removed, early.clear...) // files has the approved versions
-	commit, err := build(r, files, removed, base, goalID)
+	commit, err := build(r, files, removed, base, approves(goalID))
 	if err != nil {
 		return err
 	}
@@ -337,7 +337,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 
 	all, viewHash := commit, hash
 	if g.Large() {
-		if commit, viewHash, err = partial(r, files, view, early.put, removed, base, modes); err != nil {
+		if commit, viewHash, err = partial(r, files, view, early.put, removed, base, approves(goalID), modes); err != nil {
 			return err
 		}
 		if err := tryAll(ctx, r, g, view, cfg, files, parts, kept, commit, viewHash, old != "", modes, seal, out); err != nil {
@@ -799,8 +799,11 @@ func taskOf(goal, p string) (id string, ok bool) {
 	return path.Dir(id), ok && path.Base(p) == "TASK.md"
 }
 
+// approves is the message of an approval's commits.
+func approves(goal string) string { return "draoi: approve goal " + goal }
+
 // build commits files on top of base, without the removed ones.
-func build(r gitx.Repo, files []file, removed []string, base, goalID string) (commit string, err error) {
+func build(r gitx.Repo, files []file, removed []string, base, message string) (commit string, err error) {
 	dir, remove, err := checkout(r, base)
 	if err != nil {
 		return "", err
@@ -832,7 +835,7 @@ func build(r gitx.Repo, files []file, removed []string, base, goalID string) (co
 	if err := writeFiles(dir, files); err != nil {
 		return "", fmt.Errorf("copy into the goal branch: %w", err)
 	}
-	return r.CommitAll(dir, base, "draoi: approve goal "+goalID)
+	return r.CommitAll(dir, base, message)
 }
 
 // asAccepted reports whether paths are, in files, what they were in the commit

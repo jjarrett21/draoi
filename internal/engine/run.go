@@ -29,6 +29,8 @@ const (
 	Accepted    Outcome = "accepted"
 	Blocked     Outcome = "blocked"
 	OutOfBudget Outcome = "out_of_budget"
+	// Every task of a goal with several has joined, but nothing has judged the whole yet.
+	Unchecked Outcome = "unchecked"
 )
 
 // limits is what a command goes by. Tests pass their own, so that they need not wait
@@ -56,6 +58,7 @@ type Builder func(contract.Agent) (agent.Agent, error)
 // write to the user's .draoi, so nothing saved there is read back once one has run.
 type run struct {
 	*whole
+	team *team // nil for a goal with one task
 	task contract.Task
 
 	// What the task's work builds on, and what its commits have to hold of the goal: the
@@ -63,13 +66,16 @@ type run struct {
 	base string
 	hash string
 	view contract.Goal
+	// If there is a team: the tip of the goal branch that base was made on, and the tasks
+	// whose work it had.
+	tip   string
+	below []string
 
 	st      store.TaskState
 	reviews store.Reviews // unless GOAL.md turns review off
 	ran     bool          // setup, an agent or a check may have run
-	looked  bool          // lookErr is what unchanged found since the last process
-	lookErr error
 
+	landedAt string            // where the goal branch was once it had the task's work
 	moved    bool              // the goal branch holds passing work: the task is not pending again
 	proven   bool              // an attempt's commit passed its check and failed no gate since: the task is not pending again
 	taskEv   store.Evidence    // as gates saved it last
@@ -113,9 +119,6 @@ func runWithin(ctx context.Context, l limits, root, goalID string, personal func
 		}
 		return "", needsApproval{err}
 	}
-	if err := refuseLarge(g); err != nil {
-		return "", err
-	}
 	s, err := open(repo, goalID)
 	if err != nil {
 		return "", err
@@ -127,12 +130,20 @@ func runWithin(ctx context.Context, l limits, root, goalID string, personal func
 	defer unlock()
 
 	w := &whole{limits: l, repo: repo, s: s, build: build, personal: personal, out: &terminal{out: out}, g: g, cfg: cfg, branch: &branch{repo: repo, goal: goalID}, purse: newPurse(l, g)}
-	r := &run{whole: w, task: g.Tasks[0]}
+	var work interface {
+		do(context.Context) (Outcome, error)
+		report(Outcome, error) error
+		unenforced() bool
+		again() string
+	} = &run{whole: w, task: g.Tasks[0]}
+	if g.Large() {
+		work = &team{whole: w, joining: make(chan struct{}, 1)}
+	}
 	// An old report must not outlive a run that dies before writing its own.
 	if err := os.Remove(s.ReportPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
 	}
-	outcome, err := r.do(ctx)
+	outcome, err := work.do(ctx)
 	// An interrupt also reaches git, so the cancel explains whatever git said.
 	if cerr := ctx.Err(); err != nil && cerr != nil && !errors.Is(err, cerr) {
 		err = errors.Join(cerr, err)
@@ -140,21 +151,25 @@ func runWithin(ctx context.Context, l limits, root, goalID string, personal func
 	if err != nil {
 		outcome = ""
 	}
-	if rerr := r.report(outcome, err); rerr != nil {
+	if rerr := work.report(outcome, err); rerr != nil {
 		return "", errors.Join(err, fmt.Errorf("write the report: %w", rerr))
 	}
-	if r.g.BudgetUSD > 0 && unpriced(r.st) {
-		r.out.say("warning: budget_usd is set%s", unenforced)
+	if w.g.BudgetUSD > 0 && work.unenforced() {
+		w.out.say("warning: budget_usd is set%s", unenforced)
 	}
 	if err == nil {
-		r.out.say("Outcome: %s", outcome)
+		w.out.say("Outcome: %s", outcome)
 	}
 	if errors.Is(err, context.Canceled) && !errors.Is(err, ErrVoided) {
-		r.out.say("Interrupted: \"draoi run %s\" continues it", goalID)
+		w.out.say("Interrupted: %s", work.again())
 	}
-	r.out.say("Report: %s", name(s.ReportPath()))
+	w.out.say("Report: %s", name(s.ReportPath()))
 	return outcome, err
 }
+
+func (r *run) unenforced() bool { return unpriced(r.st) }
+
+func (r *run) again() string { return fmt.Sprintf("\"draoi run %s\" continues it", r.g.ID) }
 
 // do has the goal's one task worked on, and then looks at what that did to the rest.
 func (r *run) do(ctx context.Context) (Outcome, error) {
@@ -162,29 +177,42 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 	if err != nil && r.judging && ctx.Err() == nil && !gitx.Interrupted(err) {
 		r.st.OverLimit = false // so that an approval drops work that no run gets through
 	}
+	return r.close(ctx, []*run{r}, func() error { return nil }, outcome, err)
+}
+
+// close is how a run that would end with outcome and err ends: it looks at what the work on
+// tasks did to the rest, and saves everything from memory. also saves what is not of a task.
+func (w *whole) close(ctx context.Context, tasks []*run, also func() error, outcome Outcome, err error) (Outcome, error) {
 	written := true // back from memory, all that a later run believes
 	// Here, so that every way out of the run goes through it.
-	if r.ran {
-		outcome, err = r.sealed(outcome, err)
-		if kerr := r.keep(); kerr != nil {
-			outcome, err, written = "", errors.Join(err, kerr), false
+	if slices.ContainsFunc(tasks, func(r *run) bool { return r.ran }) {
+		outcome, err = w.sealed(outcome, err)
+		for _, r := range tasks {
+			if kerr := r.keep(); kerr != nil {
+				outcome, err, written = "", errors.Join(err, kerr), false
+			}
 		}
-		r.lookAround(ctx) // after the approval is safe: looking at other goals can be slow
+		w.lookAround(ctx) // after the approval is safe: looking at other goals can be slow
 	}
-	if r.recorded {
-		r.lookAtHead()
+	if w.recorded {
+		w.lookAtHead()
 		// From memory, after every process: an agent can write to the saved record.
-		serr := r.save()
-		if !r.g.ReviewOff {
-			serr = errors.Join(serr, r.s.SaveReviews(r.task.ID, r.reviews))
+		serr := also()
+		for _, r := range tasks {
+			serr = errors.Join(serr, r.save())
+			if !w.g.ReviewOff {
+				serr = errors.Join(serr, w.s.SaveReviews(r.task.ID, r.reviews))
+			}
 		}
 		if serr != nil {
 			outcome, err, written = "", errors.Join(err, serr), false
 		}
 	}
 	if written {
-		if serr := r.endClean(); serr != nil {
-			outcome, err = "", errors.Join(err, serr)
+		for _, r := range tasks {
+			if serr := r.endClean(); serr != nil {
+				outcome, err = "", errors.Join(err, serr)
+			}
 		}
 	}
 	return outcome, err
@@ -527,11 +555,16 @@ func (w *whole) begin(ctx context.Context) error {
 	if w.saved = w.s.SeeApproval(); w.saved.Err != nil {
 		return w.saved.Err
 	}
-	g, cfg, dogma, err := w.verified()
+	g, cfg, files, err := w.verified()
 	if err != nil {
 		return err
 	}
-	w.g, w.cfg, w.dogma = g, cfg, dogma
+	w.g, w.cfg, w.files = g, cfg, files
+	for _, f := range files {
+		if f.path == ".draoi/DOGMA.md" {
+			w.dogma = f.data
+		}
+	}
 	w.purse.bound(g)
 	w.agents, err = w.approved(w.cfg)
 	return err
@@ -573,8 +606,8 @@ func (r *run) attempts(ctx context.Context) (Outcome, error) {
 		if limit, why := r.purse.spent(); limit != "" {
 			return r.outOf(limit, why)
 		}
-		if err := r.baseline(ctx); err != nil {
-			return "", err
+		if outcome, err := r.baseline(ctx); outcome != "" || err != nil {
+			return outcome, err
 		}
 	}
 	for {
@@ -589,22 +622,16 @@ func (r *run) alone() { r.base, r.hash, r.view = r.approval.BaseCommit, r.approv
 
 // verified takes one private copy of the goal's files, parses and hashes that
 // copy, and requires it to be what was approved.
-func (w *whole) verified() (contract.Goal, contract.Config, []byte, error) {
+func (w *whole) verified() (contract.Goal, contract.Config, []file, error) {
 	var g contract.Goal
 	var cfg contract.Config
 	var hash string
-	var dogma []byte
 	files, err := readContract(w.repo.Root, w.g)
 	if err == nil {
 		g, cfg, hash, err = parse(files, w.g.ID)
 	}
 	if err == nil && hash == w.approval.Hash {
-		for _, f := range files {
-			if f.path == ".draoi/DOGMA.md" {
-				dogma = f.data
-			}
-		}
-		return g, cfg, dogma, nil
+		return g, cfg, files, nil
 	}
 	err = errors.Join(fmt.Errorf("the goal's files changed since approval: run \"draoi approve %s\"", w.g.ID), err)
 	return g, cfg, nil, needsApproval{err}
@@ -642,10 +669,12 @@ func (w *whole) unedited() error {
 	return err
 }
 
-func (r *run) baseline(ctx context.Context) error {
+// baseline runs the task's check before any work. An outcome means that it does not do
+// what TASK.md says, and that no attempt may start.
+func (r *run) baseline(ctx context.Context) (Outcome, error) {
 	log, err := os.CreateTemp("", "draoi-baseline-*")
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer os.Remove(log.Name())
 	defer func() { log.Close() }() // it can be replaced
@@ -659,16 +688,19 @@ func (r *run) baseline(ctx context.Context) error {
 		err = replace(r.s.BaselineLog(r.task.ID), string(output))
 	}
 	if checkErr != nil || err != nil {
-		return errors.Join(checkErr, err)
+		return "", errors.Join(checkErr, err)
 	}
 	r.checks = append(r.checks, checked{"baseline", ev, r.s.BaselineLog(r.task.ID)})
 	if ev.ContractHash != r.hash {
-		return needsApproval{fmt.Errorf("branch draoi/%s does not hold the approved files: run \"draoi approve %s\"", r.g.ID, r.g.ID)}
+		return "", needsApproval{fmt.Errorf("branch draoi/%s does not hold the approved files: run \"draoi approve %s\"", r.g.ID, r.g.ID)}
 	}
 	if err := gate.Baseline(ev, string(output), r.task); err != nil {
-		return needsApproval{fmt.Errorf("%w; no agent was started", err)}
+		if r.team != nil {
+			return r.unfit(err)
+		}
+		return "", needsApproval{fmt.Errorf("%w; no agent was started", err)}
 	}
-	return nil
+	return "", nil
 }
 
 func (r *run) attemptRefs() string { return "refs/draoi/" + r.g.ID + "/" + r.task.ID }
@@ -801,6 +833,9 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if end.timedOut > 0 {
 		return r.fail(verdict{why: fmt.Sprintf("the agent timed out after %s", end.timedOut)}, tree, true)
 	}
+	if end.used > 0 { // reads alike each time, as a timeout does
+		return r.fail(verdict{why: fmt.Sprintf("the agent used up its share ($%.2f) of budget_usd before it was done", end.used)}, tree, true)
+	}
 	r.st.Status = store.Verifying
 	if err := r.save(); err != nil {
 		return "", err
@@ -814,6 +849,9 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 	if v.why != "" {
 		return r.fail(v, tree, false)
 	}
+	if r.team != nil {
+		return r.join(ctx, n, commit, tree)
+	}
 	return r.accept(commit)
 }
 
@@ -821,6 +859,7 @@ func (r *run) attempt(ctx context.Context) (Outcome, error) {
 type agentEnd struct {
 	limit, why string        // the limit of GOAL.md that ended it, or ""
 	timedOut   time.Duration // the time limit of one attempt, if that ended it
+	used       float64       // its share of the money, if that ended it while the goal may have more
 	failed     error         // it could not do its work
 }
 
@@ -832,10 +871,14 @@ func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log
 	if err != nil {
 		return agentEnd{}, err
 	}
-	budget, ok := r.purse.reserve()
+	budget, ok, err := r.purse.claim(ctx)
+	if err != nil {
+		return agentEnd{}, err
+	}
 	if !ok { // to the agent, no money left would read as no limit
 		return agentEnd{limit: "budget_usd", why: fmt.Sprintf("the money limit budget_usd ($%.2f) leaves nothing for %s", r.g.BudgetUSD, what)}, nil
 	}
+	part := budget > 0 && r.purse.shared()
 	watched, onStart, onEnd, done := r.watch(ctx, r.st.Status)
 	limit := r.limits.attempt(r.g)
 	left := r.limits.goal(r.g) - time.Duration(r.purse.elapsed()*float64(time.Second))
@@ -877,6 +920,8 @@ func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log
 		return agentEnd{}, errors.Join(ctx.Err(), agentErr)
 	case ctx.Err() != nil: // before the attempt's own deadline, which looks alike
 		return agentEnd{}, ctx.Err()
+	case errors.Is(agentErr, agent.ErrBudget) && part:
+		return agentEnd{used: budget}, nil
 	case errors.Is(agentErr, agent.ErrBudget):
 		return agentEnd{limit: "budget_usd", why: "the agent reached the money limit budget_usd"}, nil
 	case timedOut && goalCut:
@@ -914,7 +959,7 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 		return v, err
 	}
 	// A failure does not replace what shows why Draoi moved the branch to commit.
-	if ev.Commit != "" && (v.why == "" || r.branch.at() != commit) {
+	if ev.Commit != "" && (v.why == "" || !r.onBranch(commit)) {
 		r.taskEv = ev
 		if err := r.s.SaveEvidence(r.task.ID, n, ev); err != nil {
 			v.log.Close()
@@ -936,7 +981,7 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 		}
 		if len(still) > 0 {
 			// A failure does not replace the review that let Draoi move the branch.
-			if r.branch.at() != commit {
+			if !r.onBranch(commit) {
 				err = r.record(store.Review{Attempt: n, Commit: commit, ContractHash: r.hash, Takeover: r.st.Takeover, Still: still})
 			}
 			v := r.refuse("the scripts of earlier findings still fail", pick(unresolved(r.reviews), still))
@@ -944,15 +989,18 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 			return v, err
 		}
 	}
-	ev, v, err = r.judge(ctx, "goal", "goal check", r.g.Check, commit, filepath.Join(dir, "goal.log"))
-	switch {
-	case v.why != "":
-		r.proven = false
-	case err == nil: // a check that changed the settings proves nothing
-		r.goalEv = ev
+	v = verdict{}
+	if r.team == nil { // the work of one of several tasks is not the whole goal
+		ev, v, err = r.judge(ctx, "goal", "goal check", r.g.Check, commit, filepath.Join(dir, "goal.log"))
+		switch {
+		case v.why != "":
+			r.proven = false
+		case err == nil: // a check that changed the settings proves nothing
+			r.goalEv = ev
+		}
 	}
 	// resume has seen to it that work which the branch holds has a review.
-	if err != nil || v.why != "" || r.g.ReviewOff || r.branch.at() == commit {
+	if err != nil || v.why != "" || r.g.ReviewOff || r.onBranch(commit) {
 		return v, err
 	}
 	v.log.Close()
@@ -974,6 +1022,15 @@ func (r *run) gates(ctx context.Context, n int, commit, tree string) (verdict, e
 		return r.refuse("the review found problems that block the work", found), nil
 	}
 	return verdict{}, nil
+}
+
+// onBranch reports whether the goal branch has commit as this task's work. That of others
+// can be on top of it.
+func (r *run) onBranch(commit string) bool {
+	if r.team != nil {
+		return commit != "" && r.landedAt == commit
+	}
+	return r.branch.at() == commit
 }
 
 // judge runs one check on commit for gates, with its log at path. The report calls it
@@ -1193,11 +1250,21 @@ func (r *run) fail(v verdict, tree string, timedOut bool) (Outcome, error) {
 }
 
 // say tells the person how the task goes; what is of the whole goal goes to out.say.
-func (r *run) say(format string, args ...any) { r.out.say(format, args...) }
+func (r *run) say(format string, args ...any) {
+	text := strings.TrimSuffix(fmt.Sprintf(format, args...), "\n")
+	if r.team != nil && text != "" {
+		lead := "[" + r.task.ID + "] "
+		text = lead + strings.ReplaceAll(text, "\n", "\n"+lead)
+	}
+	r.out.say("%s", text)
+}
 
 func (r *run) save() error {
 	r.st.ElapsedSec = r.purse.elapsed()
-	return errors.Join(r.s.SaveTask(r.task.ID, r.st), r.s.SaveRecord(r.rec))
+	err := r.s.SaveTask(r.task.ID, r.st)
+	r.recMu.Lock()
+	defer r.recMu.Unlock()
+	return errors.Join(err, r.s.SaveRecord(r.rec))
 }
 
 // watch records, as status, each process that starts under the returned context.
@@ -1206,7 +1273,8 @@ func (r *run) save() error {
 // it left, and ends the context. done takes what running it returned, and reports
 // a failure to save or a voided approval.
 func (r *run) watch(ctx context.Context, status store.Status) (_ context.Context, onStart func(int), onEnd func(), done func(error) error) {
-	r.ran, r.looked = true, false
+	r.ran = true
+	r.looks.started()
 	ctx, cancel := context.WithCancel(ctx)
 	var failed error
 	onStart = func(pid int) {
@@ -1228,6 +1296,7 @@ func (r *run) watch(ctx context.Context, status store.Status) (_ context.Context
 	}
 	done = func(ran error) error {
 		cancel()
+		r.looks.ended()
 		survivors := errors.Is(ran, proc.ErrSurvivors)
 		if !survivors {
 			r.st.PID, r.st.PIDStart = 0, ""
@@ -1283,13 +1352,10 @@ func (r *run) check(ctx context.Context, kind, command, commit string, log **os.
 const settingsFiles = ".git/config, .git/config.worktree, .git/info/attributes, .git/info/exclude and the files that core.attributesFile and core.excludesFile name"
 
 // unchanged fails if git's settings are not what they were when the run began.
-// They are read once after each process: git can take long to say.
-func (r *run) unchanged() error {
-	if r.looked {
-		return r.lookErr
-	}
-	r.looked, r.lookErr = true, sameSettings(r.repo, r.settings)
-	return r.lookErr
+// They are read once after each process, and each time while another task has one: git can
+// take long to say.
+func (w *whole) unchanged() error {
+	return w.looks.at(func() error { return sameSettings(w.repo, w.settings) })
 }
 
 func sameSettings(r gitx.Repo, before string) error {

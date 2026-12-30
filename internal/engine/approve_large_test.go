@@ -288,10 +288,6 @@ func TestApproveLarge_ProofStaysOut(t *testing.T) {
 	if got := git(t, root, "ls-tree", "refs/draoi/g/_approved", "b_test.sh"); !strings.HasPrefix(got, "100755 ") {
 		t.Errorf("executable bit lost: %s", got)
 	}
-	// The other commands do not take on several tasks yet.
-	if _, err := Run(context.Background(), root, "g", noPersonal, use(&spy{}), &strings.Builder{}); err == nil || !strings.Contains(err.Error(), "not supported yet") {
-		t.Errorf("run: %v", err)
-	}
 }
 
 // The tests of a are added to a file that the tests of b need too.

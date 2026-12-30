@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -15,9 +16,19 @@ import (
 )
 
 // whole is what a run has once for its goal, however many tasks it works on. While they are
-// worked on, only out, branch, purse and rec change. The first three have locks of their own.
-// shortcut: rec has none, though each save of a task writes it; add one before two tasks run
-// at once.
+// worked on, only out, branch, purse, looks and rec change.
+//
+// The locks of a run, in the order in which they are taken. A task that has one may take
+// only those further down:
+//
+//  1. team.joining: one join at a time, from reading the tip to moving the branch. Held
+//     while checks run. Waiting for it ends with the context.
+//  2. team.mu: which tasks have joined, together with the tip that has their work.
+//  3. branch.mu: the goal branch in git and where Draoi left it. Held while git runs.
+//  4. gitx has one for the list of the repo's worktrees, held while git adds or removes one.
+//
+// Nothing else is locked while one of these is held: purse.mu for time and money, looks.mu
+// for what was seen of git's settings, recMu for rec, terminal.mu for the output.
 type whole struct {
 	limits limits
 	repo   gitx.Repo
@@ -33,6 +44,7 @@ type whole struct {
 	// From one copy of the files, verified against the approval.
 	g      contract.Goal
 	cfg    contract.Config
+	files  []file
 	agents contract.Setup
 	dogma  []byte
 
@@ -41,6 +53,8 @@ type whole struct {
 	atStart  map[string]other // the other goals, before anything ran
 	config   contract.Seen    // the personal config, before anything ran
 	settings string           // git's settings before anything untrusted ran
+	looks    looks
+	recMu    sync.Mutex
 	rec      store.Record
 	recorded bool // where HEAD was is in rec
 
@@ -65,6 +79,45 @@ func (t *terminal) say(format string, args ...any) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.out.Write([]byte(strings.TrimSuffix(text, "\n") + "\n"))
+}
+
+// looks remembers what was last seen of git's settings, which belong to the repo: any
+// task's process can change them.
+type looks struct {
+	mu      sync.Mutex
+	running int // tasks with a process that can change them
+	changes int // how often a process started or ended
+	looked  bool
+	err     error // what was seen, if looked
+}
+
+func (l *looks) started() { l.process(1) }
+func (l *looks) ended()   { l.process(-1) }
+
+func (l *looks) process(n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.running += n
+	l.changes++
+	l.looked = false
+}
+
+// at returns what look says, or said if no process has been there since. git can take long
+// to say, so nothing is locked meanwhile.
+func (l *looks) at(look func() error) error {
+	l.mu.Lock()
+	changes, looked, err := l.changes, l.looked, l.err
+	l.mu.Unlock()
+	if looked {
+		return err
+	}
+	err = look()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.running == 0 && l.changes == changes {
+		l.looked, l.err = true, err
+	}
+	return err
 }
 
 // branch is the branch of a goal, as git has it and as Draoi left it. Several tasks can use
@@ -146,6 +199,9 @@ type purse struct {
 	before   float64       // seconds spent since approval, up to this run
 	cost     float64       // dollars that agents said they spent since approval
 	reserved float64       // dollars that agents which still run may spend
+	holding  int           // how many agents those are
+	places   int           // how many can run at once; 0 is 1
+	settled  chan struct{} // closed when one of them ends, if something waits for that
 }
 
 // newPurse is the purse of g for a run that begins now.
@@ -189,11 +245,54 @@ func (p *purse) spent() (limit, why string) {
 	return "", ""
 }
 
-// reserve sets aside what one agent may spend, all that is left, until settle. 0 with ok is
-// no limit. Without ok nothing is left, and the agent may not start.
+// share says how many agents can run at once from here on.
+func (p *purse) share(places int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.places = places
+}
+
+// shared reports whether an agent gets only a part of what is left.
+func (p *purse) shared() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.places > 1
+}
+
+// claim is reserve for an agent that waits, no longer than ctx, while others hold all that
+// is left.
+func (p *purse) claim(ctx context.Context) (share float64, ok bool, err error) {
+	for {
+		p.mu.Lock()
+		share, ok = p.take()
+		gone := p.holding == 0 || p.cost >= p.g.BudgetUSD
+		if p.settled == nil {
+			p.settled = make(chan struct{})
+		}
+		settled := p.settled
+		p.mu.Unlock()
+		if ok || gone {
+			return share, ok, nil
+		}
+		select {
+		case <-settled:
+		case <-ctx.Done():
+			return 0, false, ctx.Err()
+		}
+	}
+}
+
+// reserve sets aside what one agent may spend until settle: an equal share for each place
+// that is free of what is left, so all of it if there is one place. 0 with ok is no limit.
+// Without ok nothing is left, or others hold it all, and the agent may not start.
 func (p *purse) reserve() (share float64, ok bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.take()
+}
+
+// take is reserve for one that has the lock.
+func (p *purse) take() (share float64, ok bool) {
 	if p.g.BudgetUSD <= 0 {
 		return 0, true
 	}
@@ -201,7 +300,9 @@ func (p *purse) reserve() (share float64, ok bool) {
 	if share <= 0 {
 		return 0, false
 	}
+	share /= float64(max(p.places-p.holding, 1))
 	p.reserved += share
+	p.holding++
 	return share, true
 }
 
@@ -211,7 +312,17 @@ func (p *purse) reserve() (share float64, ok bool) {
 func (p *purse) settle(share float64, res agent.Result) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.reserved -= share
+	if share > 0 {
+		if p.holding--; p.holding == 0 {
+			p.reserved = 0 // no rest from rounding
+		} else {
+			p.reserved -= share
+		}
+	}
+	if p.settled != nil {
+		close(p.settled)
+		p.settled = nil
+	}
 	if res.CostKnown {
 		p.cost += res.CostUSD
 	}
