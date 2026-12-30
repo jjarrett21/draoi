@@ -57,14 +57,14 @@ func runCrew(t *testing.T, ctx context.Context, root string) (outcome Outcome, c
 	t.Helper()
 	calls = map[string]int{}
 	build := func(a contract.Agent) (agent.Agent, error) {
-		real, err := agent.New(a)
+		worker, err := real(a)
 		return &spy{fn: func(ctx context.Context, r agent.Request) (agent.Result, error) {
 			calls[a.Name]++
-			return real.Run(ctx, r)
+			return worker.Run(ctx, r)
 		}}, err
 	}
 	var b strings.Builder
-	outcome, err = Run(ctx, root, "g", noPersonal, build, &b)
+	outcome, err = runWithin(ctx, limitsOf(root), root, "g", noPersonal, build, &b)
 	t.Log(b.String())
 	return outcome, calls, b.String(), err
 }
@@ -168,7 +168,9 @@ func TestTakeover_OneAgent(t *testing.T) {
 }
 
 func TestTakeover_SharesLimits(t *testing.T) {
+	t.Parallel()
 	t.Run("budget_usd", func(t *testing.T) {
+		t.Parallel()
 		root := crew(t, goal{front: "budget_usd: 1\n"}, []string{"true"}, []string{"true"})
 		var left []string
 		a := &spy{fn: func(_ context.Context, r agent.Request) (agent.Result, error) {
@@ -185,11 +187,13 @@ func TestTakeover_SharesLimits(t *testing.T) {
 		}
 	})
 	t.Run("goal_minutes", func(t *testing.T) {
+		t.Parallel()
 		// The takeover's attempt fits in the whole limit, but not in what is left.
-		shortGoal(t, time.Hour)
-		root := crew(t, goal{}, []string{bad}, []string{"sleep 60; " + good})
+		flag := filepath.Join(t.TempDir(), "flag")
+		root := crew(t, goal{}, []string{bad}, []string{"touch " + flag + "; " + timesOut})
+		setLimits(root, func(l *limits) { l.goal = until(flag) })
 		stopAt(t, root, "Taking over")
-		setState(t, root, func(st *store.TaskState) { st.ElapsedSec = (time.Hour - 10*time.Second).Seconds() })
+		setState(t, root, func(st *store.TaskState) { st.ElapsedSec = (45 * time.Minute).Seconds() })
 		mustRunCrew(t, root, OutOfBudget, 0, 1)
 		if st := state(t, root); !st.Takeover {
 			t.Errorf("state = %+v", st)

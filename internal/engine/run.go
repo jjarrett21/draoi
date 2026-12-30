@@ -31,14 +31,23 @@ const (
 	OutOfBudget Outcome = "out_of_budget"
 )
 
-// attemptLimit is a variable so that tests need not wait whole minutes.
-var attemptLimit = func(g contract.Goal) time.Duration { return g.AttemptTimeout }
+// limits is what a command goes by. Tests pass their own, so that they need not wait
+// whole minutes.
+type limits struct {
+	attempt, check, goal func(contract.Goal) time.Duration
+	plan                 time.Duration // of one start of the planner
+	skipped              int           // how many attempt numbers in a row may have a ref already
+}
 
-// checkLimit is a variable for the same reason.
-var checkLimit = func(g contract.Goal) time.Duration { return g.CheckTimeout }
-
-// goalLimit is a variable for the same reason.
-var goalLimit = func(g contract.Goal) time.Duration { return g.GoalTimeout }
+func standard() limits {
+	return limits{
+		attempt: func(g contract.Goal) time.Duration { return g.AttemptTimeout },
+		check:   func(g contract.Goal) time.Duration { return g.CheckTimeout },
+		goal:    func(g contract.Goal) time.Duration { return g.GoalTimeout },
+		plan:    30 * time.Minute,
+		skipped: 1000,
+	}
+}
 
 // Builder makes an approved agent ready to run; agent.New is one.
 type Builder func(contract.Agent) (agent.Agent, error)
@@ -46,10 +55,11 @@ type Builder func(contract.Agent) (agent.Agent, error)
 // run is one Run. What it holds in memory is the truth: an agent can write to
 // the user's .draoi, so nothing saved there is read back once one has run.
 type run struct {
-	repo  gitx.Repo
-	s     *store.Store
-	build Builder
-	out   io.Writer
+	limits limits
+	repo   gitx.Repo
+	s      *store.Store
+	build  Builder
+	out    io.Writer
 	// Reads the personal config afresh. An agent can write to that file, so it is
 	// used only where it gives the approved agents.
 	personal func() (contract.Personal, error)
@@ -107,6 +117,10 @@ type run struct {
 // is then moved to. An outcome is returned only with a nil error. personal reads the
 // person's own config. build is given approved agents, so that none can differ.
 func Run(ctx context.Context, root, goalID string, personal func() (contract.Personal, error), build Builder, out io.Writer) (Outcome, error) {
+	return runWithin(ctx, standard(), root, goalID, personal, build, out)
+}
+
+func runWithin(ctx context.Context, l limits, root, goalID string, personal func() (contract.Personal, error), build Builder, out io.Writer) (Outcome, error) {
 	repo, err := gitx.Find(root)
 	if err != nil {
 		return "", err
@@ -130,7 +144,7 @@ func Run(ctx context.Context, root, goalID string, personal func() (contract.Per
 	}
 	defer unlock()
 
-	r := &run{repo: repo, s: s, build: build, personal: personal, out: out, g: g, cfg: cfg, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID, began: time.Now()}
+	r := &run{limits: l, repo: repo, s: s, build: build, personal: personal, out: out, g: g, cfg: cfg, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID, began: time.Now()}
 	// An old report must not outlive a run that dies before writing its own.
 	if err := os.Remove(s.ReportPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
@@ -611,10 +625,6 @@ func (r *run) baseline(ctx context.Context) error {
 	return nil
 }
 
-// maxSkipped is how many attempt numbers in a row may have a ref already. It is a variable
-// so that a test need not make them all.
-var maxSkipped = 1000
-
 func (r *run) attemptRefs() string { return "refs/draoi/" + r.g.ID + "/" + r.task.ID }
 
 func (r *run) attemptRef(n int) string { return r.attemptRefs() + "/" + strconv.Itoa(n) }
@@ -635,8 +645,8 @@ func (r *run) free(ctx context.Context) (int, error) {
 		if errors.Is(err, gitx.ErrRefAbove) { // the same for every number
 			return 0, fmt.Errorf("%w: no attempt can be saved: %w; then run \"draoi run %s\" again", gate.ErrEnvironment, err, r.g.ID)
 		}
-		if n++; n > last+maxSkipped {
-			return 0, errors.Join(fmt.Errorf("%w: none of the %d attempt numbers from %d on is free: look at the refs in %s", gate.ErrEnvironment, maxSkipped, last+1, r.attemptRefs()), err)
+		if n++; n > last+r.limits.skipped {
+			return 0, errors.Join(fmt.Errorf("%w: none of the %d attempt numbers from %d on is free: look at the refs in %s", gate.ErrEnvironment, r.limits.skipped, last+1, r.attemptRefs()), err)
 		}
 	}
 }
@@ -781,8 +791,8 @@ func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log
 		budget = r.g.BudgetUSD - r.st.CostUSD
 	}
 	watched, onStart, onEnd, done := r.watch(ctx, r.st.Status)
-	limit := attemptLimit(r.g)
-	left := goalLimit(r.g) - time.Duration(r.elapsed()*float64(time.Second))
+	limit := r.limits.attempt(r.g)
+	left := r.limits.goal(r.g) - time.Duration(r.elapsed()*float64(time.Second))
 	goalCut := left < limit
 	if goalCut {
 		limit = left
@@ -823,7 +833,7 @@ func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log
 	case errors.Is(agentErr, agent.ErrBudget):
 		return agentEnd{limit: "budget_usd", why: "the agent reached the money limit budget_usd"}, nil
 	case timedOut && goalCut:
-		return agentEnd{limit: "goal_minutes", why: fmt.Sprintf("the time limit goal_minutes (%s) cut %s short, which is not counted", goalLimit(r.g), what)}, nil
+		return agentEnd{limit: "goal_minutes", why: fmt.Sprintf("the time limit goal_minutes (%s) cut %s short, which is not counted", r.limits.goal(r.g), what)}, nil
 	case timedOut:
 		return agentEnd{timedOut: limit}, nil
 	}
@@ -959,8 +969,8 @@ func (r *run) judge(ctx context.Context, kind, title, command, commit, path stri
 // spent names the limit of GOAL.md that is reached, if one is, and says why.
 func (r *run) spent() (limit, why string) {
 	switch {
-	case r.elapsed() >= goalLimit(r.g).Seconds():
-		return "goal_minutes", fmt.Sprintf("the time limit goal_minutes (%s) was reached", goalLimit(r.g))
+	case r.elapsed() >= r.limits.goal(r.g).Seconds():
+		return "goal_minutes", fmt.Sprintf("the time limit goal_minutes (%s) was reached", r.limits.goal(r.g))
 	case r.g.BudgetUSD > 0 && r.st.CostUSD >= r.g.BudgetUSD:
 		return "budget_usd", fmt.Sprintf("the money limit budget_usd ($%.2f) was reached", r.g.BudgetUSD)
 	}
@@ -1198,7 +1208,7 @@ func (r *run) watch(ctx context.Context, status store.Status) (_ context.Context
 
 func (r *run) setup(ctx context.Context, dir string, log *os.File) error {
 	watched, onStart, onEnd, done := r.watch(ctx, store.Verifying)
-	timed, cancel := context.WithTimeout(watched, checkLimit(r.g))
+	timed, cancel := context.WithTimeout(watched, r.limits.check(r.g))
 	defer cancel()
 	err := gate.Setup(timed, r.repo, r.cfg, dir, log, onStart, onEnd)
 	if serr := done(err); serr != nil {
@@ -1220,7 +1230,7 @@ func (r *run) check(ctx context.Context, kind, command, commit string, log **os.
 	}
 	watched, onStart, onEnd, done := r.watch(ctx, status)
 	spec := gate.CheckSpec{
-		Kind: kind, Command: command, Commit: commit, Timeout: checkLimit(r.g), Log: log, OnStart: onStart, OnEnd: onEnd,
+		Kind: kind, Command: command, Commit: commit, Timeout: r.limits.check(r.g), Log: log, OnStart: onStart, OnEnd: onEnd,
 	}
 	if kind == "task" {
 		spec.After = r.keepArtifacts

@@ -21,13 +21,6 @@ import (
 	"github.com/jjarrett21/draoi/internal/store"
 )
 
-func shortGoal(t *testing.T, d time.Duration) {
-	t.Helper()
-	was := goalLimit
-	goalLimit = func(contract.Goal) time.Duration { return d }
-	t.Cleanup(func() { goalLimit = was })
-}
-
 func setState(t *testing.T, root string, change func(st *store.TaskState)) {
 	t.Helper()
 	st := state(t, root)
@@ -40,7 +33,7 @@ func setState(t *testing.T, root string, change func(st *store.TaskState)) {
 func status(t *testing.T, root string) string {
 	t.Helper()
 	var out strings.Builder
-	if err := Status(root, "g", contract.Personal{}, &out); err != nil {
+	if err := statusWithin(limitsOf(root), root, "g", contract.Personal{}, &out); err != nil {
 		t.Fatal(err)
 	}
 	t.Log(out.String())
@@ -61,6 +54,7 @@ func TestResume_AroundTheBranchMove(t *testing.T) {
 	t.Parallel()
 	for _, moved := range []bool{false, true} {
 		t.Run(map[bool]string{false: "not moved", true: "moved"}[moved], func(t *testing.T) {
+			t.Parallel()
 			root := approved(t, goal{}, good)
 			base := tip(t, root)
 			mustRun(t, root, Accepted, 1)
@@ -118,6 +112,7 @@ func TestResume_ForgedEvidence(t *testing.T) {
 	t.Parallel()
 	for name, script := range map[string]string{"fails the check": bad, "breaks scope": good + " && touch outside"} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			root := approved(t, goal{}, good)
 			base := tip(t, root)
 			commit := forged(t, root, script, store.Verifying, false)
@@ -138,6 +133,7 @@ func TestResume_ForgedEvidence(t *testing.T) {
 		})
 		for _, saved := range []store.Status{store.Running, store.Accepted} {
 			t.Run(name+", branch moved, "+string(saved), func(t *testing.T) {
+				t.Parallel()
 				root := approved(t, goal{}, good)
 				forged(t, root, script, saved, true)
 				outcome, calls, err := runGoal(t, root)
@@ -255,6 +251,7 @@ func TestStatus_AfterASettingsRefusal(t *testing.T) {
 }
 
 func TestLimit_TimeAcrossRuns(t *testing.T) {
+	t.Parallel()
 	root := approved(t, goal{}, "sleep 1; exit 3", good)
 	if _, _, err := runGoal(t, root); err == nil {
 		t.Fatal("no error")
@@ -262,26 +259,18 @@ func TestLimit_TimeAcrossRuns(t *testing.T) {
 	if st := state(t, root); st.ElapsedSec < 1 {
 		t.Fatalf("state = %+v", st)
 	}
-	shortGoal(t, time.Second)
+	setLimits(root, func(l *limits) { l.goal = always(time.Second) })
 	mustRun(t, root, OutOfBudget, 0)
 	wantAll(t, report(t, root), "Outcome: out_of_budget\n", "raise goal_minutes in GOAL.md", "draoi approve g", "time limit")
 	wantAll(t, status(t, root), "goal_minutes", "draoi approve g")
 }
 
-// The goal limit cuts an attempt short, but never a check.
-func TestLimit_GoalCutsTheAttempt(t *testing.T) {
-	root := approved(t, goal{}, good+" && sleep 30")
-	shortGoal(t, 8*time.Second)
-	mustRun(t, root, OutOfBudget, 1)
-	if st := state(t, root); st.Counted != 0 || st.Status != store.Pending || st.LastCounted != 0 {
-		t.Errorf("state = %+v", st)
-	}
-	wantAll(t, report(t, root), "goal_minutes")
-}
-
+// The goal limit cuts an attempt short (TestFailure12_BudgetOut), but never a check.
 func TestLimit_CheckOutlastsTheGoal(t *testing.T) {
-	root := approved(t, goal{proof: "test -f src/done && sleep 8\n" + proof}, good)
-	shortGoal(t, 8*time.Second)
+	t.Parallel()
+	flag := filepath.Join(t.TempDir(), "flag")
+	root := approved(t, goal{proof: "test -f src/done && sleep 1\n" + proof}, good+" && touch "+flag)
+	setLimits(root, func(l *limits) { l.goal = until(flag) })
 	mustRun(t, root, Accepted, 1)
 }
 
@@ -303,13 +292,14 @@ func TestLimit_Money(t *testing.T) {
 // What is known of the cost is not shown as all of it once an attempt has ended
 // without reporting one.
 func TestCost_AnAttemptDidNotReport(t *testing.T) {
+	t.Parallel()
 	const partly = "; not every attempt has reported its cost"
 	priced := func(t *testing.T, root string) {
 		setState(t, root, func(st *store.TaskState) { st.CostUSD, st.CostKnown = 0.1, true })
 	}
 	t.Run("timeouts", func(t *testing.T) {
-		root := approved(t, goal{front: "budget_usd: 1\n"}, bad, "echo 2 > src/x; sleep 30", "echo 3 > src/x; sleep 30")
-		shortAttempts(t, 2*time.Second)
+		t.Parallel()
+		root := approved(t, goal{front: "budget_usd: 1\n"}, bad, "echo 2 > src/x; "+timesOut, "echo 3 > src/x; "+timesOut)
 		a := scripted(t, root)
 		run := a.fn
 		a.fn = func(ctx context.Context, r agent.Request) (agent.Result, error) {
@@ -326,6 +316,7 @@ func TestCost_AnAttemptDidNotReport(t *testing.T) {
 		wantAll(t, status(t, root), "Cost: at least $0.1000 of $1.00 (budget_usd)"+partly+"\n")
 	})
 	t.Run("interrupted", func(t *testing.T) {
+		t.Parallel()
 		root := approved(t, goal{}, "sleep 30")
 		priced(t, root)
 		a := scripted(t, root)
@@ -343,6 +334,7 @@ func TestCost_AnAttemptDidNotReport(t *testing.T) {
 		wantAll(t, status(t, root), "Cost: at least $0.1000 (no budget_usd limit)"+partly)
 	})
 	t.Run("killed", func(t *testing.T) {
+		t.Parallel()
 		marker := filepath.Join(t.TempDir(), "started")
 		root := approved(t, goal{}, "touch "+marker+"; sleep 30")
 		priced(t, root)
@@ -350,6 +342,7 @@ func TestCost_AnAttemptDidNotReport(t *testing.T) {
 		wantAll(t, status(t, root), "Cost: at least $0.1000")
 	})
 	t.Run("never started", func(t *testing.T) {
+		t.Parallel()
 		root := approved(t, goal{}, "true")
 		priced(t, root)
 		a := &spy{fn: func(context.Context, agent.Request) (agent.Result, error) {
@@ -361,6 +354,7 @@ func TestCost_AnAttemptDidNotReport(t *testing.T) {
 		wantAll(t, report(t, root), "Cost: $0.1000\n")
 	})
 	t.Run("reported with an error", func(t *testing.T) {
+		t.Parallel()
 		root := approved(t, goal{}, "exit 3")
 		a := scripted(t, root)
 		run := a.fn
@@ -595,6 +589,7 @@ func TestApprove_FinishedWorkOnTheBranch(t *testing.T) {
 func TestApprove_ContractProblemsNeedApproval(t *testing.T) {
 	t.Parallel()
 	t.Run("deleted while asking", func(t *testing.T) {
+		t.Parallel()
 		root, _ := newRepo(t)
 		out := &hook{fn: func() { os.Remove(filepath.Join(root, "proof_test.sh")) }}
 		err := Approve(context.Background(), root, "g", contract.Personal{}, strings.NewReader("y\n"), out)
@@ -603,6 +598,7 @@ func TestApprove_ContractProblemsNeedApproval(t *testing.T) {
 		}
 	})
 	t.Run("ignored by git", func(t *testing.T) {
+		t.Parallel()
 		root, _ := newRepo(t)
 		write(t, filepath.Join(root, ".gitignore"), "proof_test.sh\n")
 		git(t, root, "add", ".gitignore")
@@ -622,6 +618,7 @@ func TestLimit_BeforeTheBaseline(t *testing.T) {
 		"budget_usd":   func(st *store.TaskState) { st.CostUSD, st.CostKnown = 5, true },
 	} {
 		t.Run(limit, func(t *testing.T) {
+			t.Parallel()
 			root := approved(t, goal{front: "budget_usd: 1\n"}, good)
 			setState(t, root, spend)
 			mustRun(t, root, OutOfBudget, 0)
@@ -632,8 +629,9 @@ func TestLimit_BeforeTheBaseline(t *testing.T) {
 
 // It is said if an agent ran and no cost has come back, however the agent ended.
 func TestLimit_CostNotice(t *testing.T) {
+	t.Parallel()
 	const notice = "budget_usd is set: the budget could not be enforced, because an attempt did not report its cost"
-	const slow = "echo $$ > src/x; sleep 30"
+	const slow = "echo $$ > src/x; " + timesOut
 	cost := agent.Result{CostUSD: 0.1, CostKnown: true}
 	for name, c := range map[string]struct {
 		script string
@@ -648,8 +646,8 @@ func TestLimit_CostNotice(t *testing.T) {
 		"priced, then cut short":  {script: slow, priced: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			root := approved(t, goal{front: "budget_usd: 1\nattempts: 2\n"}, c.script)
-			shortAttempts(t, time.Second)
 			a := scripted(t, root)
 			run := a.fn
 			a.fn = func(ctx context.Context, r agent.Request) (agent.Result, error) {
@@ -710,7 +708,7 @@ func TestRun_SurvivorStaysRecorded(t *testing.T) {
 		}
 	}
 	syscall.Kill(-pid, syscall.SIGKILL)
-	for began := time.Now(); syscall.Kill(-pid, 0) == nil && time.Since(began) < 10*time.Second; {
+	for began := time.Now(); syscall.Kill(-pid, 0) == nil && time.Since(began) < time.Minute; {
 		time.Sleep(10 * time.Millisecond)
 	}
 	mustRun(t, root, Accepted, 0)

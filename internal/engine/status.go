@@ -17,6 +17,10 @@ import (
 // Status prints where the goal's task stands. It takes no lock and changes
 // nothing, so what it reads can be from the middle of a run.
 func Status(root, goalID string, personal contract.Personal, out io.Writer) error {
+	return statusWithin(standard(), root, goalID, personal, out)
+}
+
+func statusWithin(l limits, root, goalID string, personal contract.Personal, out io.Writer) error {
 	repo, err := gitx.Find(root)
 	if err != nil {
 		return err
@@ -29,7 +33,7 @@ func Status(root, goalID string, personal contract.Personal, out io.Writer) erro
 	if err != nil {
 		return err
 	}
-	r := &run{repo: repo, s: s, personal: func() (contract.Personal, error) { return personal, nil }, g: g, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID}
+	r := &run{limits: l, repo: repo, s: s, personal: func() (contract.Personal, error) { return personal, nil }, g: g, task: g.Tasks[0], ref: "refs/heads/draoi/" + goalID}
 	if r.st, err = r.s.LoadTask(r.task.ID); err != nil {
 		return err
 	}
@@ -48,7 +52,7 @@ func Status(root, goalID string, personal contract.Personal, out io.Writer) erro
 	fmt.Fprintf(out, "Goal %s, task %s\nStatus: %s\n", g.ID, r.task.ID, status)
 	fmt.Fprintf(out, "Attempts: %d of %d failed since %s (last attempt number %d)\n", st.Counted, g.Attempts, since(st), st.LastNumber())
 	fmt.Fprintf(out, "Time: %s of %s (goal_minutes) spent running since approval\n",
-		time.Duration(st.ElapsedSec*float64(time.Second)).Round(time.Second), goalLimit(g))
+		time.Duration(st.ElapsedSec*float64(time.Second)).Round(time.Second), r.limits.goal(g))
 	cost, partly := cost(st)
 	if g.BudgetUSD > 0 {
 		cost += fmt.Sprintf(" of $%.2f (budget_usd)", g.BudgetUSD)
@@ -140,7 +144,7 @@ func (r *run) standing() (status, next string, err error) {
 	}
 	limit := ""
 	switch {
-	case r.st.ElapsedSec >= goalLimit(r.g).Seconds():
+	case r.st.ElapsedSec >= r.limits.goal(r.g).Seconds():
 		limit = "goal_minutes"
 	case r.g.BudgetUSD > 0 && r.st.CostUSD >= r.g.BudgetUSD:
 		limit = "budget_usd"

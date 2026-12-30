@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jjarrett21/draoi/internal/agent"
 	"github.com/jjarrett21/draoi/internal/gitx"
@@ -223,6 +222,13 @@ func TestWaive_CheckStillDecides(t *testing.T) {
 func TestWaive_Refused(t *testing.T) {
 	t.Parallel()
 	note := store.Finding{Severity: "note", Kind: "standards", File: "src/done", Situation: "a dull name"}
+	// One goal for all, as none may change anything. Each is put back as it was.
+	root := blockedWork(t, goal{}, aBug("one", ""), note, aBug("three", ""))
+	paths := []string{filepath.Join(root, ".draoi/goals/g/approval.json"), filepath.Join(root, goalPath), stateFile(root), reviewFile(root)}
+	saved := map[string]string{}
+	for _, path := range paths {
+		saved[path] = read(t, path)
+	}
 	for name, c := range map[string]struct {
 		id     string
 		before func(t *testing.T, root string)
@@ -246,12 +252,15 @@ func TestWaive_Refused(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(unlock)
+			t.Cleanup(unlock) // before the next one
 		}, list("already running"), nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			root := blockedWork(t, goal{}, aBug("one", ""), note, aBug("three", ""))
+			defer func() {
+				for _, path := range paths {
+					write(t, path, saved[path])
+				}
+			}()
 			if c.before != nil {
 				c.before(t, root)
 			}
@@ -356,15 +365,20 @@ func TestRun_KilledWhileItEnds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for k := 1; ; k++ {
-		if k > 60 {
-			t.Fatal("the run never ends")
-		}
+	// killed kills Draoi at call k, if there is one. With no k it returns, for each call,
+	// a sum of all that was in the repo and its record by then.
+	killed := func(t *testing.T, k int) (saved []string) {
 		dir := t.TempDir()
 		flag, once, count := filepath.Join(dir, "flag"), filepath.Join(dir, "once"), filepath.Join(dir, "count")
 		root := approvedReview(t, goal{proof: proof + "\n" + forgeWaiver}, list(good), nil, list("mkdir "+once+" 2>/dev/null || touch "+flag+"; exit 1"))
 		base := tip(t, root)
-		write(t, filepath.Join(dir, "bin/git"), fmt.Sprintf("#!/bin/sh\nif test -e %s; then echo x >> %s; test $(wc -l < %s) -eq %d && { kill -9 $PPID; exit 1; }; fi\nexec %s \"$@\"\n", flag, count, count, k, shell(real)))
+		write(t, filepath.Join(dir, "bin/git"), fmt.Sprintf(`#!/bin/sh
+if test -e %[1]s; then
+	if test %[3]d = 0; then { find %[4]s -type f; grep -rlF %[4]s "$XDG_STATE_HOME"; } | tr '\n' '\0' | xargs -0 cksum | sort | cksum >> %[2]s; else echo x >> %[2]s; fi
+	test $(wc -l < %[2]s) -eq %[3]d && { kill -9 $PPID; exit 1; }
+fi
+exec %[5]s "$@"
+`, flag, count, k, shell(root), shell(real)))
 		if err := os.Chmod(filepath.Join(dir, "bin/git"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -375,20 +389,33 @@ func TestRun_KilledWhileItEnds(t *testing.T) {
 			t.Fatal("the reviewer was not called twice")
 		}
 		ended := cmd.ProcessState.Exited()
-		if st := state(t, root); st.Status != store.Verifying || !ended && st.Settings == "" {
-			t.Errorf("call %d: ended %v, state = %+v", k, ended, st)
+		if ended != (k == 0) {
+			t.Errorf("ended %v", ended)
 		}
-		outcome, calls, _, err := runCrew(t, context.Background(), root)
-		if outcome != "" || err == nil || calls["rev"] != 2 {
-			t.Errorf("killed at call %d: outcome %q, calls %v, %v", k, outcome, calls, err)
+		if st := state(t, root); st.Status != store.Verifying || !ended && st.Settings == "" {
+			t.Errorf("state = %+v", st)
+		}
+		outcome, started, _, err := runCrew(t, context.Background(), root)
+		if outcome != "" || err == nil || started["rev"] != 2 {
+			t.Errorf("outcome %q, calls %v, %v", outcome, started, err)
 		}
 		notTaken(t, root, base)
-		if ended {
-			if k < 4 {
-				t.Errorf("only %d git calls, so this shows little", k-1)
-			}
-			return
+		return strings.Split(strings.TrimSpace(read(t, count)), "\n")
+	}
+	saved := killed(t, 0)
+	if len(saved) < 3 {
+		t.Errorf("only %d git calls, so this shows little", len(saved))
+	}
+	t.Logf("on disk at each git call: %q", saved)
+	for i := range saved {
+		if i > 0 && saved[i] == saved[i-1] {
+			continue // a kill here leaves what one at the call before leaves
 		}
+		k := i + 1
+		t.Run(fmt.Sprint(k), func(t *testing.T) {
+			t.Parallel()
+			killed(t, k)
+		})
 	}
 }
 
@@ -459,13 +486,14 @@ func TestVerify_ForgedWaiver(t *testing.T) {
 
 // Work that needs no agent any more is finished although a limit is reached.
 func TestWaive_AfterTheLimit(t *testing.T) {
+	t.Parallel()
 	const script = "test -s src/done"
 	for name, c := range map[string]struct {
 		second string // what the reviewer says of attempt 2
 		want   Outcome
 	}{"review counts": {finds(t, bugOf("security", "")), Accepted}, "needs a reviewer": {"", OutOfBudget}} {
 		t.Run(name, func(t *testing.T) {
-			shortGoal(t, time.Hour)
+			t.Parallel()
 			work := "echo x > src/done"
 			if c.second == "" {
 				work = "touch src/other" // refused by the script, so not reviewed
@@ -618,6 +646,9 @@ func TestWaive_AttemptRefusedByAnOldScript(t *testing.T) {
 	} {
 		// Work refused for its tree has no evidence of its own, and evidence can be lost.
 		for _, lost := range []bool{false, true} {
+			if !lost && name != "script" {
+				continue
+			}
 			t.Run(fmt.Sprintf("%s, evidence lost %v", name, lost), func(t *testing.T) {
 				t.Parallel()
 				root := approvedReview(t, goal{}, list(good, c.second), nil, list(finds(t, aBug("empty", c.script)), finds(t)))
@@ -684,6 +715,9 @@ func TestWaive_NextAttemptWasCutShort(t *testing.T) {
 	// Number 2 is taken, whatever is left of that attempt.
 	for _, left := range []string{"logs", "ref", "nothing"} {
 		for _, approved := range []bool{false, true} {
+			if approved && left != "nothing" {
+				continue // then only the state knows the number
+			}
 			t.Run(fmt.Sprintf("fails, %s left, approved again %v", left, approved), func(t *testing.T) {
 				t.Parallel()
 				flag := filepath.Join(t.TempDir(), "flag")

@@ -3,12 +3,14 @@ package engine
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -84,6 +86,12 @@ func TestMain(m *testing.M) {
 			}
 		}
 		os.Setenv("PATH", stub+string(os.PathListSeparator)+os.Getenv("PATH"))
+		// A run saves its state to the disk dozens of times, and the disk does that for one
+		// test at a time: past 8 at once, each only waits longer.
+		flag.Parse()
+		if p := flag.Lookup("test.parallel"); p.Value.String() == p.DefValue && runtime.GOMAXPROCS(0) > 8 {
+			p.Value.Set("8")
+		}
 		return m.Run()
 	}())
 }
@@ -325,6 +333,7 @@ func TestApprove_BadBaselineSavesNothing(t *testing.T) {
 		"setup":          {proof, "setup", gate.ErrEnvironment},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			root, _ := newRepo(t)
 			write(t, filepath.Join(root, "proof_test.sh"), c.script)
 			if c.is != nil {
@@ -403,6 +412,7 @@ func TestApprove_EditWhileAsking(t *testing.T) {
 	t.Parallel()
 	for _, file := range []string{"proof_test.sh", taskPath, ".draoi/config.json"} {
 		t.Run(file, func(t *testing.T) {
+			t.Parallel()
 			root, marker := newRepo(t)
 			var before string
 			out := &hook{fn: func() {
@@ -425,6 +435,7 @@ func TestApprove_SymlinkInBaseCommit(t *testing.T) {
 	t.Parallel()
 	for name, target := range map[string]string{"folder": "sub", "file": "sub/p.sh"} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			root, marker := newRepo(t)
 			outside := t.TempDir()
 			write(t, filepath.Join(outside, "p.sh"), "outside\n")
@@ -514,7 +525,7 @@ func TestApprove_CancelWhileWaiting(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Errorf("err = %v", err)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("still waiting for input")
 	}
 	notRun(t, marker)
@@ -711,6 +722,7 @@ func TestApprove_AcceptedNoLongerPasses(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			root, s, _ := accepted(t)
 			evidence, err := s.LoadEvidence("t", 2)
 			if err != nil {
@@ -757,6 +769,7 @@ func TestApprove_PartWayFailureLeavesUnapproved(t *testing.T) {
 func TestApprove_Headings(t *testing.T) {
 	t.Parallel()
 	t.Run("setup failed", func(t *testing.T) {
+		t.Parallel()
 		root, _ := newRepo(t)
 		write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":["true"],"setup":"echo broke; exit 3"}`)
 		out, err := approve(root, "y\n")
@@ -765,6 +778,7 @@ func TestApprove_Headings(t *testing.T) {
 		}
 	})
 	t.Run("re-check", func(t *testing.T) {
+		t.Parallel()
 		root, _, _ := accepted(t)
 		out := mustApprove(t, root)
 		if strings.Contains(out, "Baseline output") || !strings.Contains(out, "re-check of the accepted work") {
@@ -815,6 +829,9 @@ func TestApprove_AcceptedAfterAStop(t *testing.T) {
 
 func TestApprove_AcceptedWithoutPassingEvidence(t *testing.T) {
 	t.Parallel()
+	root, s, _ := accepted(t) // one for all, as each is refused
+	path := filepath.Join(s.AttemptDir("t", 2), "evidence.json")
+	saved := read(t, path)
 	for name, change := range map[string]func(ev *store.Evidence){
 		"missing":        nil,
 		"failed":         func(ev *store.Evidence) { ev.ExitCode = 1 },
@@ -824,8 +841,7 @@ func TestApprove_AcceptedWithoutPassingEvidence(t *testing.T) {
 		"unreadable":     nil,
 	} {
 		t.Run(name, func(t *testing.T) {
-			root, s, _ := accepted(t)
-			path := filepath.Join(s.AttemptDir("t", 2), "evidence.json")
+			defer write(t, path, saved)
 			switch {
 			case name == "unreadable":
 				write(t, path, "{")
@@ -1307,6 +1323,7 @@ func TestApprove_ShowsRisky(t *testing.T) {
 
 // Not parallel, because it changes the limit of goals.
 func TestApprove_AfterLimit(t *testing.T) {
+	t.Parallel()
 	const (
 		keeps  = "Attempt 1 passed its check before a limit ended the run. A yes keeps its work"
 		starts = "Attempt 1 passed its check before a limit ended the run. A yes does not use its work"
@@ -1315,28 +1332,28 @@ func TestApprove_AfterLimit(t *testing.T) {
 	// limitedAt leaves attempt n waiting for its review.
 	limitedAt := func(t *testing.T, n int, g goal, first, second, rev []string) (root, base, work string) {
 		t.Helper()
-		shortGoal(t, time.Hour)
 		root = reviewed(t, g, first, second, rev)
 		write(t, filepath.Join(root, ".draoi/DOGMA.md"), "Be brief.\n")
 		mustApprove(t, root)
 		// Its builder and the check are over by then, so only the review can meet the limit.
+		l, left := standard(), time.Hour
+		l.goal = func(contract.Goal) time.Duration { return left }
 		build := func(a contract.Agent) (agent.Agent, error) {
-			real, err := agent.New(a)
+			worker, err := agent.New(a)
 			return &spy{fn: func(ctx context.Context, r agent.Request) (agent.Result, error) {
-				res, err := real.Run(ctx, r)
+				res, err := worker.Run(ctx, r)
 				if r.Attempt == n {
-					goalLimit = func(contract.Goal) time.Duration { return 0 }
+					left = 0
 				}
 				return res, err
 			}}, err
 		}
 		base = tip(t, root)
-		outcome, err := Run(context.Background(), root, "g", noPersonal, build, io.Discard)
+		outcome, err := runWithin(context.Background(), l, root, "g", noPersonal, build, io.Discard)
 		if err != nil || outcome != OutOfBudget {
 			t.Fatalf("outcome %q, %v", outcome, err)
 		}
 		wantAll(t, report(t, root), fmt.Sprintf("Attempt %d passed its check and waits for its review", n), "keeps its work")
-		goalLimit = func(contract.Goal) time.Duration { return time.Hour }
 		return root, base, git(t, root, "rev-parse", fmt.Sprintf("refs/draoi/g/t/%d", n))
 	}
 	limited := func(t *testing.T, rev ...string) (root, base, work string) {
@@ -1346,6 +1363,7 @@ func TestApprove_AfterLimit(t *testing.T) {
 	raise := func(t *testing.T, root string) { edit(t, goalPath, "---\ncheck: true\n", more)(root) }
 
 	t.Run("only the limits changed", func(t *testing.T) {
+		t.Parallel()
 		root, base, work := limited(t, finds(t))
 		raise(t, root)
 		before := snapshot(t, root)
@@ -1375,6 +1393,7 @@ func TestApprove_AfterLimit(t *testing.T) {
 		wantAll(t, git(t, root, "show", branch+":"+goalPath), "goal_minutes: 90")
 	})
 	t.Run("approved twice, with other agents and no review", func(t *testing.T) {
+		t.Parallel()
 		root, _, _ := limited(t, finds(t))
 		raise(t, root)
 		mustApprove(t, root)
@@ -1390,6 +1409,7 @@ func TestApprove_AfterLimit(t *testing.T) {
 		wantRun(t, root, Accepted, 0, 0, 0)
 	})
 	t.Run("a standing finding", func(t *testing.T) {
+		t.Parallel()
 		root, _, _ := limited(t, finds(t, aBug("it is empty", "")), finds(t, aBug("it is empty", "")), finds(t))
 		raise(t, root)
 		mustApprove(t, root)
@@ -1414,6 +1434,7 @@ func TestApprove_AfterLimit(t *testing.T) {
 		}},
 	} {
 		t.Run(name+" on the kept work", func(t *testing.T) {
+			t.Parallel()
 			root, _, _ := limited(t, "true", c.second, finds(t))
 			raise(t, root)
 			mustApprove(t, root)
@@ -1424,6 +1445,7 @@ func TestApprove_AfterLimit(t *testing.T) {
 		})
 	}
 	t.Run("evidence on the kept work", func(t *testing.T) {
+		t.Parallel()
 		root, _, _ := limited(t, finds(t))
 		raise(t, root)
 		mustApprove(t, root)
@@ -1457,6 +1479,7 @@ func TestApprove_AfterLimit(t *testing.T) {
 	})
 	// What fails for another reason than the work is not kept for ever.
 	t.Run("dropped after a run that failed on it", func(t *testing.T) {
+		t.Parallel()
 		root, _, _ := limited(t, "true")
 		raise(t, root)
 		mustApprove(t, root)
@@ -1468,6 +1491,7 @@ func TestApprove_AfterLimit(t *testing.T) {
 		wantState(t, root, store.Pending, 0, 2)
 	})
 	t.Run("the ref of the kept work moved", func(t *testing.T) {
+		t.Parallel()
 		root, base, _ := limited(t, finds(t))
 		raise(t, root)
 		mustApprove(t, root)
@@ -1486,6 +1510,7 @@ func TestApprove_AfterLimit(t *testing.T) {
 	})
 	// The takeover agent made it, and has no role any more once it is kept.
 	t.Run("who made it", func(t *testing.T) {
+		t.Parallel()
 		root, _, _ := limitedAt(t, 2, goal{front: "attempts: 1\n"}, list(bad), list(good), list("true", "true", "sleep 30", finds(t)))
 		edit(t, goalPath, "attempts: 1", "attempts: 2")(root)
 		edit(t, ".draoi/config.json", `"takeover":"second"`, `"takeover":"first"`)(root)
@@ -1587,6 +1612,7 @@ func TestApprove_AfterLimit(t *testing.T) {
 		wantRun(t, root, Accepted, 1, 0, 1)
 	})
 	t.Run("cannot be saved", func(t *testing.T) {
+		t.Parallel()
 		root, base, _ := limited(t, finds(t))
 		raise(t, root)
 		refs := filepath.Join(root, ".git/refs/draoi/g/t")

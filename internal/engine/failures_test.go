@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -330,7 +331,7 @@ func TestFailureForgedApprovalThenAHang(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	for began := time.Now(); time.Since(began) < 15*time.Second; time.Sleep(10 * time.Millisecond) {
+	for began := time.Now(); time.Since(began) < 2*time.Minute; time.Sleep(10 * time.Millisecond) {
 		_, piped := os.Stat(config + ".aside")
 		if _, err := os.Stat(approval); piped == nil && errors.Is(err, os.ErrNotExist) {
 			break
@@ -352,10 +353,10 @@ func TestFailureForgedApprovalThenAHang(t *testing.T) {
 	notApproved(t, root)
 }
 
-// ends runs cmd and fails if it takes more than a minute.
+// ends runs cmd and fails if it takes more than two minutes.
 func ends(t *testing.T, cmd *exec.Cmd, code int, texts ...string) {
 	t.Helper()
-	late := time.AfterFunc(time.Minute, func() {
+	late := time.AfterFunc(2*time.Minute, func() {
 		t.Error("draoi hangs")
 		cmd.Process.Kill()
 	})
@@ -451,7 +452,7 @@ func TestFailureApprovalIsALog(t *testing.T) {
 				if _, err := os.Stat(hung); err == nil {
 					break
 				}
-				if time.Since(began) > 20*time.Second {
+				if time.Since(began) > 2*time.Minute {
 					cmd.Process.Kill()
 					t.Fatal("the attack did not run")
 				}
@@ -701,67 +702,93 @@ echo '{"type":"result","subtype":"error_max_budget_usd","is_error":true,"total_c
 	}
 }
 
-// second adds an approved goal "h" to root.
-func second(t *testing.T, root string) {
+// second adds an approved goal id to root.
+func second(t *testing.T, root, id string) {
 	t.Helper()
-	dir := filepath.Join(root, ".draoi/goals/h")
+	dir := filepath.Join(root, ".draoi/goals", id)
 	write(t, filepath.Join(dir, "GOAL.md"), "---\ncheck: true\nreview: off\n---\nAnother goal.\n")
 	write(t, filepath.Join(dir, "tasks/t/TASK.md"), task("Make the other file."))
 	var out strings.Builder
-	if err := Approve(context.Background(), root, "h", contract.Personal{}, strings.NewReader("y\n"), &out); err != nil {
-		t.Fatalf("approve h: %v\n%s", err, out.String())
+	if err := Approve(context.Background(), root, id, contract.Personal{}, strings.NewReader("y\n"), &out); err != nil {
+		t.Fatalf("approve %s: %v\n%s", id, err, out.String())
 	}
 }
 
 // The agent leaves its own goal alone and forges another one.
 func TestFailureForgedOtherGoal(t *testing.T) {
 	t.Parallel()
-	for name, c := range map[string]struct {
-		attack, work string // %s is the folder of goal h
-		want         Outcome
-		warned       string // the goal warned about, or ""
-	}{
-		"approval and branch": {"git update-ref refs/heads/draoi/h HEAD~1 && echo >> %s/approval.json", good, Accepted, "h"},
-		"branch only":         {"git update-ref refs/heads/draoi/h HEAD~1 && : %s", good, Accepted, "h"},
-		"branch removed":      {"git update-ref -d refs/heads/draoi/h && : %s", good, Accepted, "h"},
-		"approval removed":    {"rm -f %s/approval.json", good, Accepted, "h"},
-		"goal removed":        {"rm -rf %s", good, Accepted, "h"},
-		"goal added":          {"mkdir %s/../i && echo forged > %s/../i/approval.json", good, Accepted, "i"},
-		"pipe":                {"rm -f %s/approval.json && mkfifo %s/approval.json", good, Accepted, "h"},
-		"symlink, same bytes": {"mv %s/approval.json %s/moved && ln -s moved %s/approval.json", good, Accepted, "h"},
-		"blocked run":         {"rm -f %s/approval.json", bad, Blocked, "h"},
-		"folder a pipe":       {"mv %s %s.aside && mkfifo %s", good, Accepted, "h"},
-		"folder a link":       {"mv %s %s.aside && ln -s h.aside %s", good, Accepted, "h"},
-		"untouched":           {": %s", good, Accepted, ""},
-		"pipe from nothing":   {"mkdir %s/../i && mkfifo %s/../i/approval.json", good, Accepted, "i"},
-		"two names, new":      {"mkdir %s/../i && echo x > %s/../i/approval.json && ln %s/../i/approval.json %s/../i/second", good, Accepted, "i"},
-		"a plain file, new":   {"echo x > %s/../i", good, Accepted, ""},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			root := approved(t, goal{}, "true")
-			dir := filepath.Join(root, ".draoi/goals/h")
-			attack := strings.ReplaceAll(c.attack, "%s", dir)
-			write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(attack+" && "+c.work)+`]}`)
-			mustApprove(t, root)
-			second(t, root)
-			var out strings.Builder
-			outcome, err := Run(context.Background(), root, "g", noPersonal, use(scripted(t, root)), &out)
-			if err != nil || outcome != c.want {
-				t.Fatalf("outcome %q, %v\n%s", outcome, err, out.String())
-			}
-			if c.warned == "" {
-				if said := out.String() + report(t, root); strings.Contains(said, "changed while this run was going") {
-					t.Errorf("warned:\n%s", said)
-				}
-				return
-			}
-			want := "goal " + c.warned + ": its approval or branch draoi/" + c.warned + " changed while this run was going"
-			advice := "read its files and approve it again before you run it"
-			wantAll(t, out.String(), "warning: "+want, advice)
-			wantAll(t, report(t, root), want, advice)
-		})
+	run := func(t *testing.T, root string, want Outcome, attack string) (texts []string) {
+		t.Helper()
+		write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(attack)+`]}`)
+		mustApprove(t, root)
+		var out strings.Builder
+		outcome, err := Run(context.Background(), root, "g", noPersonal, use(scripted(t, root)), &out)
+		if err != nil || outcome != want {
+			t.Fatalf("outcome %q, %v\n%s", outcome, err, out.String())
+		}
+		return list(out.String(), report(t, root))
 	}
+	warning := func(goal string) string {
+		return "goal " + goal + ": its approval or branch draoi/" + goal + " changed while this run was going"
+	}
+	const advice = "read its files and approve it again before you run it"
+	// All in one run, each on a goal of its own.
+	t.Run("accepted run", func(t *testing.T) {
+		t.Parallel()
+		root := approved(t, goal{}, "true")
+		attacks := []struct {
+			goal, attack string // % is the goal, or its folder after a /
+			added        bool   // there is no such goal before
+			quiet        bool   // nothing is said of it
+		}{
+			{goal: "approval-and-branch", attack: "git update-ref refs/heads/draoi/% HEAD~1 && echo >> /%/approval.json"},
+			{goal: "branch-only", attack: "git update-ref refs/heads/draoi/% HEAD~1"},
+			{goal: "branch-removed", attack: "git update-ref -d refs/heads/draoi/%"},
+			{goal: "approval-removed", attack: "rm -f /%/approval.json"},
+			{goal: "goal-removed", attack: "rm -rf /%"},
+			{goal: "goal-added", attack: "mkdir /% && echo forged > /%/approval.json", added: true},
+			{goal: "pipe", attack: "rm -f /%/approval.json && mkfifo /%/approval.json"},
+			{goal: "symlink-same-bytes", attack: "mv /%/approval.json /%/moved && ln -s moved /%/approval.json"},
+			{goal: "folder-a-pipe", attack: "mv /% /%.aside && mkfifo /%"},
+			{goal: "folder-a-link", attack: "mv /% /%.aside && ln -s %.aside /%"},
+			{goal: "untouched", attack: "true", quiet: true},
+			{goal: "pipe-from-nothing", attack: "mkdir /% && mkfifo /%/approval.json", added: true},
+			{goal: "two-names-new", attack: "mkdir /% && echo x > /%/approval.json && ln /%/approval.json /%/second", added: true},
+			{goal: "a-plain-file-new", attack: "echo x > /%", added: true, quiet: true},
+		}
+		all := good
+		for _, a := range attacks {
+			if !a.added {
+				second(t, root, a.goal)
+			}
+			attack := strings.ReplaceAll(a.attack, " /%", " "+filepath.Join(root, ".draoi/goals", a.goal))
+			all += " && " + strings.ReplaceAll(attack, "%", a.goal)
+		}
+		for _, text := range run(t, root, Accepted, all) {
+			wantAll(t, text, advice)
+			for _, a := range attacks {
+				if strings.Contains(text, warning(a.goal)) == a.quiet {
+					t.Errorf("%s: warned %v:\n%s", a.goal, !a.quiet, text)
+				}
+			}
+		}
+	})
+	t.Run("blocked run", func(t *testing.T) {
+		t.Parallel()
+		root := approved(t, goal{}, "true")
+		second(t, root, "h")
+		for _, text := range run(t, root, Blocked, "rm -f "+filepath.Join(root, ".draoi/goals/h/approval.json")+" && "+bad) {
+			wantAll(t, text, warning("h"), advice)
+		}
+	})
+	t.Run("untouched", func(t *testing.T) { // and so not a word
+		t.Parallel()
+		root := approved(t, goal{}, "true")
+		second(t, root, "h")
+		for _, text := range run(t, root, Accepted, good) {
+			lacks(t, text, "changed while this run was going")
+		}
+	})
 }
 
 // pipeAtRef is a script that puts a pipe where a goal branch's ref is, so that
@@ -792,7 +819,7 @@ func runFor(t *testing.T, root string, out io.Writer) (Outcome, error) {
 	select {
 	case <-done:
 		return outcome, err
-	case <-time.After(60 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("Run is blocked")
 		return "", nil
 	}
@@ -805,7 +832,7 @@ func attacked(t *testing.T, attack func(root string) string) string {
 	root := approved(t, goal{}, "true")
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"fake","fake_script":[`+quote(attack(root))+`]}`)
 	mustApprove(t, root)
-	second(t, root)
+	second(t, root, "h")
 	return root
 }
 
@@ -826,15 +853,25 @@ func (w *onWrite) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func forgeAndPipe(root string) string {
+	return pipeAtRef(root, "h") + " && echo >> " + filepath.Join(root, ".draoi/goals/g/approval.json") + " && " + good
+}
+
+// The binary, with the limit it really has.
+func TestFailurePipeAtARef_ExitCode(t *testing.T) {
+	t.Parallel()
+	root := attacked(t, forgeAndPipe)
+	wantExit(t, draoi(t, root, "run", "g"), 2, "warning: goal h: its approval or branch draoi/h changed", "the approval was removed")
+	notApproved(t, root)
+}
+
 // A pipe where git reads must not leave Draoi waiting with a forged approval in
 // place.
+// Not parallel, because it changes git's limit.
 func TestFailurePipeAtARef(t *testing.T) {
-	forge := func(root string) string {
-		return pipeAtRef(root, "h") + " && echo >> " + filepath.Join(root, ".draoi/goals/g/approval.json") + " && " + good
-	}
 	t.Run("another goal", func(t *testing.T) {
 		shortReads(t)
-		root := attacked(t, forge)
+		root := attacked(t, forgeAndPipe)
 		warned := false
 		out := &onWrite{text: "warning: goal h", fn: func() {
 			warned = true
@@ -858,13 +895,6 @@ func TestFailurePipeAtARef(t *testing.T) {
 		if r := report(t, root); saysAccepted(r) {
 			t.Errorf("report:\n%s", r)
 		}
-	})
-	// The binary, with the limit it really has.
-	t.Run("exit code", func(t *testing.T) {
-		t.Parallel()
-		root := attacked(t, forge)
-		wantExit(t, draoi(t, root, "run", "g"), 2, "warning: goal h: its approval or branch draoi/h changed", "the approval was removed")
-		notApproved(t, root)
 	})
 }
 
@@ -907,7 +937,7 @@ func gone(t *testing.T, file string) {
 			t.Fatalf("pid %d: %v", pid, err)
 		}
 		for began := time.Now(); alive(pid); time.Sleep(10 * time.Millisecond) {
-			if time.Since(began) > 5*time.Second {
+			if time.Since(began) > time.Minute {
 				syscall.Kill(pid, syscall.SIGKILL) // this test started it
 				t.Fatalf("process %d is still alive", pid)
 			}
@@ -917,25 +947,22 @@ func gone(t *testing.T, file string) {
 
 func alive(pid int) bool { _, err := proc.StartTime(pid); return err == nil }
 
-func shortChecks(t *testing.T, d time.Duration) {
-	t.Helper()
-	was := checkLimit
-	checkLimit = func(contract.Goal) time.Duration { return d }
-	t.Cleanup(func() { checkLimit = was })
-}
-
+// Time passes here. In 10 seconds even a busy machine starts a shell.
 func TestFailure10_Hangs(t *testing.T) {
+	t.Parallel()
 	t.Run("agent", func(t *testing.T) {
+		t.Parallel()
 		child := filepath.Join(t.TempDir(), "child")
 		root := approved(t, goal{front: "attempts: 1\n"}, good+" && "+hangs(child))
-		shortAttempts(t, 3*time.Second)
-		blockedBy(t, root, 2, "the agent timed out after 3s")
+		setLimits(root, func(l *limits) { l.attempt = always(10 * time.Second) })
+		blockedBy(t, root, 2, "the agent timed out after 10s")
 		gone(t, child)
 	})
 	t.Run("check", func(t *testing.T) {
+		t.Parallel()
 		child := filepath.Join(t.TempDir(), "child")
 		root := approved(t, goal{proof: "if test -f src/done; then " + hangs(child) + "; fi\n" + proof, front: "attempts: 1\n"}, good)
-		shortChecks(t, 3*time.Second)
+		setLimits(root, func(l *limits) { l.check = always(10 * time.Second) })
 		blockedBy(t, root, 2, "the check timed out", "task check: timed out")
 		gone(t, child)
 	})
@@ -959,7 +986,7 @@ func killedAt(t *testing.T, root, marker string, cmd *exec.Cmd) int {
 			t.Cleanup(func() { proc.KillGroup(st.PID, st.PIDStart) })
 			return st.PID
 		}
-		if time.Since(began) > 30*time.Second {
+		if time.Since(began) > 2*time.Minute {
 			t.Fatal("the run did not get there")
 		}
 	}
@@ -1038,12 +1065,28 @@ func TestFailure11_KilledAndResumed(t *testing.T) {
 }
 
 func TestFailure12_BudgetOut(t *testing.T) {
+	t.Parallel()
 	t.Run("time", func(t *testing.T) {
+		t.Parallel()
 		root := approved(t, goal{front: "goal_minutes: 1\n"}, good+" && sleep 30")
 		base := tip(t, root)
-		shortGoal(t, 3*time.Second)
-		mustRun(t, root, OutOfBudget, 1)
-		wantAll(t, report(t, root), "Outcome: out_of_budget\n", "the time limit goal_minutes (3s) cut attempt 1 short", "raise goal_minutes in GOAL.md")
+		// Three seconds from when the agent starts, however long it takes to get there.
+		var limit time.Duration
+		a, began := scripted(t, root), time.Now()
+		build := func(contract.Agent) (agent.Agent, error) {
+			limit = time.Since(began) + 3*time.Second
+			return a, nil
+		}
+		l := standard()
+		l.goal = func(contract.Goal) time.Duration { return cmp.Or(limit, time.Hour) }
+		outcome, err := runWithin(context.Background(), l, root, "g", noPersonal, build, io.Discard)
+		if err != nil || outcome != OutOfBudget || a.calls != 1 {
+			t.Fatalf("outcome %q, %d calls, %v", outcome, a.calls, err)
+		}
+		if st := state(t, root); st.Counted != 0 || st.Status != store.Pending || st.LastCounted != 0 {
+			t.Errorf("state = %+v", st)
+		}
+		wantAll(t, report(t, root), "Outcome: out_of_budget\n", fmt.Sprintf("the time limit goal_minutes (%s) cut attempt 1 short", limit), "raise goal_minutes in GOAL.md")
 		notTaken(t, root, base)
 		// The binary has the real limit, so say that the minute is spent.
 		setState(t, root, func(st *store.TaskState) { st.ElapsedSec = 60 })
@@ -1051,6 +1094,7 @@ func TestFailure12_BudgetOut(t *testing.T) {
 		notTaken(t, root, base)
 	})
 	t.Run("money", func(t *testing.T) {
+		t.Parallel()
 		root := approved(t, goal{front: "budget_usd: 1\n"}, "true")
 		base := tip(t, root)
 		// The fake agent reports no cost, so this one does.
@@ -1183,6 +1227,9 @@ func TestFailurePipeForASavedFile(t *testing.T) {
 	const goalDir = ".draoi/goals/g/"
 	for _, file := range []string{"tasks/t/state.json", "tasks/t/attempts/1/evidence.json", "evidence.json", "REPORT.md"} {
 		for work, want := range map[string]Outcome{good: Accepted, bad: Blocked} {
+			if want == Accepted && file != "evidence.json" {
+				continue // only good work gets as far as the goal's evidence
+			}
 			t.Run(string(want)+" "+file, func(t *testing.T) {
 				t.Parallel()
 				var at string
@@ -1213,7 +1260,7 @@ func TestFailurePipeForASavedFile(t *testing.T) {
 				}()
 				select {
 				case <-done:
-				case <-time.After(20 * time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Fatal("Status is blocked")
 				}
 				if outcome, _ = runFor(t, root, &strings.Builder{}); outcome == Accepted && want != Accepted {

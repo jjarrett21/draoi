@@ -31,10 +31,6 @@ import (
 // ErrLarge means that the planner wants several tasks, which a goal cannot hold yet.
 var ErrLarge = errors.New("this needs several tasks, and a goal can hold only one so far")
 
-// planLimit is for one start of the planner. It is a variable so that tests need not
-// wait whole minutes.
-var planLimit = 30 * time.Minute
-
 // PlanRequest is what a person wants planned.
 type PlanRequest struct {
 	Issue string
@@ -49,6 +45,7 @@ const maxDrafts = 3
 
 // planner is one Plan.
 type planner struct {
+	limits   limits
 	repo     gitx.Repo
 	cfg      contract.Config
 	agent    contract.Agent
@@ -88,6 +85,10 @@ type spent struct {
 // then the agent's questions. A draft whose check fails as it says is copied into the
 // checkout. If there is none, nothing in the checkout is changed.
 func Plan(ctx context.Context, root string, req PlanRequest, personal contract.Personal, build Builder, tty io.ReadWriter, out io.Writer) (err error) {
+	return planWithin(ctx, standard(), root, req, personal, build, tty, out)
+}
+
+func planWithin(ctx context.Context, l limits, root string, req PlanRequest, personal contract.Personal, build Builder, tty io.ReadWriter, out io.Writer) (err error) {
 	r, err := gitx.Find(root)
 	if err != nil {
 		return err
@@ -139,7 +140,7 @@ func Plan(ctx context.Context, root string, req PlanRequest, personal contract.P
 		}
 	}
 
-	p := &planner{repo: r, cfg: cfg, agent: roles.Plan, reviewer: roles.Review, build: build, out: out, head: head, own: own}
+	p := &planner{limits: l, repo: r, cfg: cfg, agent: roles.Plan, reviewer: roles.Review, build: build, out: out, head: head, own: own}
 	if p.settings, err = r.SettingsFingerprint(); err != nil {
 		return err
 	}
@@ -274,7 +275,7 @@ func (p *planner) work(ctx context.Context, req PlanRequest, in *bufio.Reader, t
 		return err
 	}
 
-	fmt.Fprintf(p.out, "The planner looks for questions, for at most %s\n", planLimit)
+	fmt.Fprintf(p.out, "The planner looks for questions, for at most %s\n", p.limits.plan)
 	var questions []string
 	err = p.write(ctx, "the questions", plan.QuestionsFile, questionPrompt(p.dogma(), req.Issue), func() (err error) {
 		questions, err = plan.ReadQuestions(dir)
@@ -299,7 +300,7 @@ func (p *planner) work(ctx context.Context, req PlanRequest, in *bufio.Reader, t
 	task := draftPrompt(p.dogma(), p.cfg, req.Issue, questions, answers, taken, req.Small)
 	text, revised := task, false
 	for bad := 0; ; {
-		fmt.Fprintf(p.out, "The planner writes the draft, for at most %s\n", planLimit)
+		fmt.Fprintf(p.out, "The planner writes the draft, for at most %s\n", p.limits.plan)
 		err = p.write(ctx, "the draft", plan.DraftFile, text, func() (err error) {
 			if p.draft, err = plan.ReadDraft(dir); err != nil {
 				if changed, cerr := p.changed(); cerr == nil {
@@ -462,7 +463,7 @@ func (p *planner) prove(ctx context.Context) (why string, err error) {
 	}
 	defer os.Remove(log.Name())
 	defer func() { log.Close() }() // it can be replaced
-	ev, err := gate.Check(ctx, p.repo, g, p.cfg, gate.CheckSpec{Kind: "baseline", Command: task.Check, Commit: commit, Timeout: checkLimit(g), Log: &log})
+	ev, err := gate.Check(ctx, p.repo, g, p.cfg, gate.CheckSpec{Kind: "baseline", Command: task.Check, Commit: commit, Timeout: p.limits.check(g), Log: &log})
 	// The check is the planner's code.
 	if serr := sameSettings(p.repo, p.settings); err != nil || serr != nil {
 		if err != nil && ctx.Err() == nil {
@@ -628,7 +629,7 @@ func (p *planner) review(ctx context.Context) (misses []string, err error) {
 	}
 	defer func() { err = errors.Join(err, remove()) }()
 	// With a log of its own too: what the planner said is not for it.
-	rev := &planner{repo: p.repo, cfg: p.cfg, agent: p.reviewer, build: p.build, out: p.out, settings: p.settings, dir: dir, spent: p.spent}
+	rev := &planner{limits: p.limits, repo: p.repo, cfg: p.cfg, agent: p.reviewer, build: p.build, out: p.out, settings: p.settings, dir: dir, spent: p.spent}
 	defer func() { p.spent = rev.spent }()
 	done, err := rev.openLog()
 	if err != nil {
@@ -638,7 +639,7 @@ func (p *planner) review(ctx context.Context) (misses []string, err error) {
 	if err := rev.setup(ctx); err != nil {
 		return nil, err
 	}
-	fmt.Fprintf(p.out, "The task owns risky paths, so the review agent looks for bugs that its tests would miss, for at most %s\n", planLimit)
+	fmt.Fprintf(p.out, "The task owns risky paths, so the review agent looks for bugs that its tests would miss, for at most %s\n", p.limits.plan)
 	err = rev.write(ctx, "the review of the tests", plan.MissesFile, testsPrompt(p.dogma(), p.goal), func() (err error) {
 		misses, err = plan.ReadMisses(dir)
 		return err
@@ -861,7 +862,7 @@ func (p *planner) targets() (files []file, old map[string]file, err error) {
 }
 
 func (p *planner) setup(ctx context.Context) error {
-	timed, cancel := context.WithTimeout(ctx, checkLimit(contract.Goal{CheckTimeout: 10 * time.Minute})) // of a goal that sets none
+	timed, cancel := context.WithTimeout(ctx, p.limits.check(contract.Goal{CheckTimeout: 10 * time.Minute})) // of a goal that sets none
 	defer cancel()
 	err := gate.Setup(timed, p.repo, p.cfg, p.dir, p.log, nil, nil)
 	if err == nil {
@@ -923,7 +924,7 @@ func (p *planner) start(ctx context.Context, what, text string) (why string, err
 	if err != nil {
 		return "", err
 	}
-	timed, cancel := context.WithTimeout(ctx, planLimit)
+	timed, cancel := context.WithTimeout(ctx, p.limits.plan)
 	defer cancel()
 	p.spent.starts++
 	res, agentErr := worker.Run(timed, agent.Request{
@@ -946,7 +947,7 @@ func (p *planner) start(ctx context.Context, what, text string) (why string, err
 	}
 	switch {
 	case errors.Is(agentErr, context.DeadlineExceeded):
-		return fmt.Sprintf("it timed out after %s", planLimit), nil
+		return fmt.Sprintf("it timed out after %s", p.limits.plan), nil
 	case agentErr != nil:
 		// write names the log, if it stays.
 		return strings.ReplaceAll(agentErr.Error(), "; its output is in "+p.log.Name(), ""), nil

@@ -220,31 +220,53 @@ func TestReview_StillJoinsTheLastReview(t *testing.T) {
 
 func TestReview_ScriptProvesNothing(t *testing.T) {
 	t.Parallel()
-	for name, script := range map[string]string{"passes": "true", "127": "no-such-tool-here", "126": "exit 126", "syntax": "if then fi", "syntax later": "test -s src/done\nif then fi"} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			scriptProvesNothing(t, script)
-		})
-	}
+	scriptsProveNothing(t, time.Hour, "true", "no-such-tool-here", "exit 126", "if then fi", "test -s src/done\nif then fi")
 }
 
-// Not parallel, because it changes the limit of checks.
 func TestReview_ScriptThatTimesOutProvesNothing(t *testing.T) {
-	shortChecks(t, 3*time.Second)
-	scriptProvesNothing(t, "sleep 60")
+	t.Parallel()
+	scriptsProveNothing(t, time.Second, "sleep 60")
 }
 
-func scriptProvesNothing(t *testing.T, script string) {
+// scriptsProveNothing has one review report a finding with each script, which gets limit.
+func scriptsProveNothing(t *testing.T, limit time.Duration, scripts ...string) {
 	t.Helper()
-	root := approvedReview(t, goal{}, list(good, "echo 2 > src/done"), nil, list(finds(t, aBug("bad", script)), finds(t)))
-	wantRun(t, root, Accepted, 2, 0, 2) // it still blocks, and never joins
-	if f := reviews(t, root).List[0].Findings[0]; f.Shown {
-		t.Errorf("finding = %+v", f)
+	var found []store.Finding
+	for _, script := range scripts {
+		found = append(found, aBug("bad: "+script, script))
+	}
+	// The scripts are all that runs between the first review and the next attempt.
+	flag := filepath.Join(t.TempDir(), "flag")
+	root := approvedReview(t, goal{}, list(good, "rm "+flag+"; echo 2 > src/done"), nil, list("touch "+flag+"; "+finds(t, found...), finds(t)))
+	setLimits(root, func(l *limits) {
+		l.check = func(contract.Goal) time.Duration {
+			if _, err := os.Stat(flag); err == nil {
+				return limit
+			}
+			return time.Hour
+		}
+	})
+	wantRun(t, root, Accepted, 2, 0, 2) // they still block, and never join
+	shown := reviews(t, root).List[0].Findings
+	if len(shown) != len(scripts) {
+		t.Fatalf("findings = %+v", shown)
+	}
+	for i, f := range shown {
+		if f.Shown {
+			t.Errorf("finding = %+v", f)
+		}
+		// One that is no shell script is not even started.
+		_, err := os.Stat(attemptFile(root, 1, "finding-"+f.ID+".log"))
+		if ran := err == nil; ran == strings.Contains(scripts[i], "if then fi") {
+			t.Errorf("script %d ran on attempt 1: %v", i+1, ran)
+		}
+		if _, err := os.Stat(attemptFile(root, 2, "finding-"+f.ID+".log")); err == nil {
+			t.Errorf("script %d ran on attempt 2", i+1)
+		}
 	}
 	lacks(t, read(t, attemptFile(root, 2, "prompt.md")), "This script failed")
-	wantAll(t, report(t, root), "its script did not show the problem")
-	if _, err := os.Stat(attemptFile(root, 2, "finding-1-1.log")); err == nil {
-		t.Error("the script ran on attempt 2")
+	if n := strings.Count(report(t, root), "its script did not show the problem"); n != len(scripts) {
+		t.Errorf("the report says it of %d findings, not %d:\n%s", n, len(scripts), report(t, root))
 	}
 }
 
@@ -699,9 +721,10 @@ func TestReview_ForgedID(t *testing.T) {
 }
 
 func TestReview_Limits(t *testing.T) {
+	t.Parallel()
 	t.Run("attempt_minutes", func(t *testing.T) {
-		shortAttempts(t, 3*time.Second)
-		root := approvedReview(t, goal{}, list(good), nil, list(finds(t)+"; sleep 30"))
+		t.Parallel()
+		root := approvedReview(t, goal{}, list(good), nil, list(finds(t)+"; "+timesOut))
 		_, calls, _, err := runCrew(t, context.Background(), root)
 		wantError(t, err, "timed out", "agent rev")
 		if !errors.Is(err, gate.ErrEnvironment) || calls["rev"] != 2 || state(t, root).Status != store.Verifying {
@@ -709,8 +732,11 @@ func TestReview_Limits(t *testing.T) {
 		}
 	})
 	t.Run("goal_minutes", func(t *testing.T) {
-		shortGoal(t, 9*time.Second)
-		root := approvedReview(t, goal{}, list(good), nil, list("sleep 30"))
+		t.Parallel()
+		// The attempt limit is the longer one, so it is the goal's that cuts the review short.
+		flag := filepath.Join(t.TempDir(), "flag")
+		root := approvedReview(t, goal{front: "attempt_minutes: 90\n"}, list(good), nil, list("touch "+flag+"; "+timesOut))
+		setLimits(root, func(l *limits) { l.goal = until(flag) })
 		base := tip(t, root)
 		wantRun(t, root, OutOfBudget, 1, 0, 1)
 		wantAll(t, report(t, root), "raise goal_minutes in GOAL.md", "cut the review of attempt 1 short", "refs/draoi/g/t/1")
@@ -723,14 +749,14 @@ func TestReview_Limits(t *testing.T) {
 		wantAll(t, status(t, root), "attempt 1 waits for its review, out of budget: goal_minutes is reached", next)
 		wantRun(t, root, OutOfBudget, 0, 0, 0)
 		notTaken(t, root, base)
-		shortGoal(t, time.Hour)
-		shortAttempts(t, time.Second)
+		setLimits(root, func(l *limits) { l.goal = always(time.Hour) })
 		_, calls, _, _ := runCrew(t, context.Background(), root)
 		if calls["first"] != 0 || calls["rev"] == 0 {
 			t.Errorf("the finished work was not kept: calls %v", calls)
 		}
 	})
 	t.Run("budget_usd", func(t *testing.T) {
+		t.Parallel()
 		for spent, want := range map[float64][]string{
 			0.4: {"first 1.00", "rev 0.60"}, // the review's cost counts
 			1.0: {"first 1.00"},             // nothing left is not "no limit"
@@ -961,6 +987,9 @@ func TestRun_JunkRefs(t *testing.T) {
 			if now, err := os.Lstat(path); err != nil || !os.SameFile(now, planted) {
 				t.Errorf("the planted ref was touched: %v", err)
 			}
+			if c.n == 1 {
+				return // approved above
+			}
 			mustApprove(t, root)
 			mustRun(t, root, Accepted, 0)
 		})
@@ -1008,6 +1037,7 @@ func finished(t *testing.T, builds ...string) (root string, fix func()) {
 func TestRun_GitGoesWrongOnce(t *testing.T) {
 	t.Parallel()
 	for name, fault := range faults {
+		// Where it happens does not depend on how git fails, so each place gets one fault.
 		t.Run(name+"/verifying", func(t *testing.T) {
 			t.Parallel()
 			root, fix := finished(t, good)
@@ -1021,6 +1051,9 @@ func TestRun_GitGoesWrongOnce(t *testing.T) {
 			}
 			wantRun(t, root, Accepted, 0, 0, 1)
 		})
+		if name != "fails" {
+			continue
+		}
 		t.Run(name+"/last counted", func(t *testing.T) {
 			t.Parallel()
 			root := approved(t, goal{}, bad, "test -e src/x && "+good)
@@ -1139,14 +1172,13 @@ func TestReview_ForgedCommitIsNotPrinted(t *testing.T) {
 	wantRun(t, root, Accepted, 0, 0, 0)
 }
 
-// Not parallel, as it sets maxSkipped for all.
 func TestRun_AllAttemptNumbersTaken(t *testing.T) {
-	was := maxSkipped
-	maxSkipped = 5
-	t.Cleanup(func() { maxSkipped = was })
+	t.Parallel()
+	const most = 5
 	root := approved(t, goal{}, good)
+	setLimits(root, func(l *limits) { l.skipped = most })
 	taken := func(n int) string { return filepath.Join(root, ".git/refs/draoi/g/t", strconv.Itoa(n)) }
-	for n := 1; n <= maxSkipped; n++ {
+	for n := 1; n <= most; n++ {
 		write(t, taken(n), "junk")
 	}
 	_, calls, err := runGoal(t, root)
@@ -1154,7 +1186,7 @@ func TestRun_AllAttemptNumbersTaken(t *testing.T) {
 	if !errors.Is(err, gate.ErrEnvironment) || calls != 0 {
 		t.Errorf("%v, %d agent calls", err, calls)
 	}
-	if err := os.Remove(taken(maxSkipped)); err != nil {
+	if err := os.Remove(taken(most)); err != nil {
 		t.Fatal(err)
 	}
 	mustRun(t, root, Accepted, 1)
@@ -1173,6 +1205,7 @@ func TestRun_NoFreeAttemptNumber(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			root := approved(t, goal{}, good)
+			setLimits(root, func(l *limits) { l.skipped = 5 })
 			plant(t, filepath.Join(root, ".git/refs/draoi/g/t"))
 			_, calls, err := runGoal(t, root)
 			wantError(t, err, "refs/draoi/g/t")
@@ -1265,15 +1298,15 @@ func TestReview_PackedRefAboveTheAttempts(t *testing.T) {
 
 func TestRun_OddNumbersInState(t *testing.T) {
 	t.Parallel()
+	root := approved(t, goal{}, good) // one for all, as each is refused
+	saved := read(t, stateFile(root))
 	for name, c := range map[string]struct{ attempt, last, used int }{
 		"huge": {1 << 62, 0, 0}, "over the limit": {1_000_001, 0, 0}, "at the limit": {1_000_000, 0, 0}, "negative": {-1, 0, 0},
 		"negative last": {1, -1, 0}, "last over attempt": {1, 2, 0}, "used huge": {1, 0, 1 << 62}, "used negative": {1, 0, -1},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			root := approved(t, goal{}, good)
 			var st map[string]any
-			if err := json.Unmarshal([]byte(read(t, stateFile(root))), &st); err != nil {
+			if err := json.Unmarshal([]byte(saved), &st); err != nil {
 				t.Fatal(err)
 			}
 			st["attempt"], st["last_counted"], st["used"] = c.attempt, c.last, c.used
@@ -1291,13 +1324,14 @@ func TestRun_OddNumbersInState(t *testing.T) {
 				_, err = approve(root, "y\n")
 				wantError(t, err, "state.json", "delete")
 			}
-			if err := os.Remove(stateFile(root)); err != nil {
-				t.Fatal(err)
-			}
-			mustApprove(t, root)
-			mustRun(t, root, Accepted, 1)
 		})
 	}
+	// What the message says to do gets out of it.
+	if err := os.Remove(stateFile(root)); err != nil {
+		t.Fatal(err)
+	}
+	mustApprove(t, root)
+	mustRun(t, root, Accepted, 1)
 }
 
 // evilTree is the goal branch's tree with src/evil and src/done.
@@ -1413,10 +1447,9 @@ func TestReview_FindingsStayInThePrompt(t *testing.T) {
 	}
 }
 
-// Not parallel, because it changes the limit of attempts.
 func TestReview_FindingsStayInThePromptAfterATimeout(t *testing.T) {
-	shortAttempts(t, 3*time.Second)
-	findingsStay(t, goal{}, "touch src/x; sleep 30")
+	t.Parallel()
+	findingsStay(t, goal{}, "touch src/x; "+timesOut)
 }
 
 func findingsStay(t *testing.T, g goal, work string) {
@@ -1427,11 +1460,16 @@ func findingsStay(t *testing.T, g goal, work string) {
 }
 
 func TestReview_LimitBeforeAScript(t *testing.T) {
-	slow := "sleep 5; exit 1"
+	t.Parallel()
 	t.Run("of this review", func(t *testing.T) {
-		shortGoal(t, 7*time.Second)
-		root := approvedReview(t, goal{}, list(good), nil, list(finds(t, aBug("a", slow), aBug("b", slow), aBug("c", slow))))
+		t.Parallel()
+		flag := filepath.Join(t.TempDir(), "flag")
+		root := approvedReview(t, goal{}, list(good), nil, list(finds(t, aBug("a", "exit 1"), aBug("b", "touch "+flag+"; exit 1"), aBug("c", "exit 1"))))
+		setLimits(root, func(l *limits) { l.goal = until(flag) })
 		wantRun(t, root, OutOfBudget, 1, 0, 1)
+		if _, err := os.Stat(attemptFile(root, 1, "finding-1-2.log")); err != nil {
+			t.Errorf("the second script did not run: %v", err)
+		}
 		if _, err := os.Stat(attemptFile(root, 1, "finding-1-3.log")); err == nil {
 			t.Error("the last script ran")
 		}
@@ -1440,24 +1478,12 @@ func TestReview_LimitBeforeAScript(t *testing.T) {
 		}
 	})
 	t.Run("of an earlier review", func(t *testing.T) {
-		root := approvedReview(t, goal{}, list(good, "echo x > src/done"), nil, list(finds(t, aBug("a", "test -s src/done")), finds(t)))
+		t.Parallel()
 		// Attempt 2 has started by then, so only what comes after it can meet the limit.
-		build := func(a contract.Agent) (agent.Agent, error) {
-			return &spy{fn: func(ctx context.Context, r agent.Request) (agent.Result, error) {
-				real, err := agent.New(a)
-				if err != nil {
-					return agent.Result{}, err
-				}
-				if r.Attempt == 2 {
-					shortGoal(t, 0)
-				}
-				return real.Run(ctx, r)
-			}}, nil
-		}
-		outcome, err := Run(context.Background(), root, "g", noPersonal, build, io.Discard)
-		if err != nil || outcome != OutOfBudget {
-			t.Fatalf("outcome %q, %v", outcome, err)
-		}
+		flag := filepath.Join(t.TempDir(), "flag")
+		root := approvedReview(t, goal{}, list(good, "touch "+flag+"; echo x > src/done"), nil, list(finds(t, aBug("a", "test -s src/done")), finds(t)))
+		setLimits(root, func(l *limits) { l.goal = until(flag) })
+		wantRun(t, root, OutOfBudget, 2, 0, 1)
 		if _, err := os.Stat(attemptFile(root, 2, "finding-1-1.log")); err == nil {
 			t.Error("the script ran")
 		}

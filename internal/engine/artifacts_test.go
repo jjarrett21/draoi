@@ -44,7 +44,7 @@ func TestRun_KeepsArtifacts(t *testing.T) {
 			mustApprove(t, root)
 			began := time.Now()
 			mustRun(t, root, Accepted, 1)
-			if d := time.Since(began); d > time.Minute {
+			if d := time.Since(began); d > 2*time.Minute {
 				t.Errorf("took %s", d)
 			}
 

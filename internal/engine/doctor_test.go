@@ -16,7 +16,7 @@ import (
 
 func doctor(root string, personal contract.Personal, in io.Reader) (string, error) {
 	var out strings.Builder
-	err := Doctor(context.Background(), root, personal, in, &out)
+	err := doctorWithin(context.Background(), limitsOf(root), root, personal, in, &out)
 	return out.String(), err
 }
 
@@ -124,11 +124,9 @@ func TestDoctor_AgentCannotStart(t *testing.T) {
 }
 
 func TestDoctor_CheckTimesOut(t *testing.T) {
-	was := checkLimit
-	checkLimit = func(contract.Goal) time.Duration { return 500 * time.Millisecond }
-	t.Cleanup(func() { checkLimit = was })
 	onlyOnPath(t, map[string]string{"claude": loggedIn})
 	root := bare(t, true)
+	setLimits(root, func(l *limits) { l.check = always(500 * time.Millisecond) })
 	write(t, filepath.Join(root, ".draoi/config.json"), `{"agent":"claude","check":"while :; do :; done"}`)
 	out, err := doctor(root, contract.Personal{}, strings.NewReader("y\n"))
 	if err == nil || statuses(out) != "ok ok ok ok ok ok problem" {

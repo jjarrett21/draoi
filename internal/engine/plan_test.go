@@ -137,7 +137,7 @@ func planWith(t *testing.T, root, typed string, small bool, steps ...step) (p *p
 	p.steps = append(p.steps, steps...)
 	screen := &console{Reader: strings.NewReader("y\n" + typed)}
 	var printed strings.Builder
-	err = Plan(context.Background(), root, PlanRequest{Issue: "the issue", Small: small}, contract.Personal{}, use(p), screen, &printed)
+	err = planWithin(context.Background(), limitsOf(root), root, PlanRequest{Issue: "the issue", Small: small}, contract.Personal{}, use(p), screen, &printed)
 	t.Logf("%v\nterminal:\n%s\noutput:\n%s", err, screen, &printed)
 	if err != nil {
 		unchanged(t, root, before)
@@ -252,9 +252,6 @@ func TestPlan_Questions(t *testing.T) {
 }
 
 func TestPlan_SecondTry(t *testing.T) {
-	was := planLimit
-	planLimit = 50 * time.Millisecond
-	t.Cleanup(func() { planLimit = was })
 	fails := func(_ context.Context, r agent.Request) (agent.Result, error) {
 		return agent.Result{CostUSD: 1, CostKnown: true}, fmt.Errorf("%w: exit code 1; its output is in %s", agent.ErrUnavailable, r.Log.Name())
 	}
@@ -286,7 +283,11 @@ func TestPlan_SecondTry(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			temp := t.TempDir()
 			t.Setenv("TMPDIR", temp)
-			p, _, out, err := planWith(t, planRepo(t, claudeOnly), "", false, c.steps...)
+			root := planRepo(t, claudeOnly)
+			if name == "timed out" {
+				setLimits(root, func(l *limits) { l.plan = 50 * time.Millisecond })
+			}
+			p, _, out, err := planWith(t, root, "", false, c.steps...)
 			if len(p.prompts) != len(c.steps) {
 				t.Errorf("%d starts, want %d", len(p.prompts), len(c.steps))
 			}
@@ -444,6 +445,7 @@ func TestPlan_ListsUncommittedFiles(t *testing.T) {
 }
 
 func TestPlan_Refused(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct {
 		config   string // "" for none
 		commit   bool

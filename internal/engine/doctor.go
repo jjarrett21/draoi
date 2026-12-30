@@ -22,6 +22,7 @@ import (
 
 // diagnosis prints what Doctor finds, one check at a time.
 type diagnosis struct {
+	limits   limits
 	out      io.Writer
 	problems int
 }
@@ -53,7 +54,11 @@ func (d *diagnosis) err() error {
 // Doctor says on out whether the repo that holds root is ready for a goal, and what to
 // do if not. It changes nothing in the repo. in is nil if no person can answer on it.
 func Doctor(ctx context.Context, root string, personal contract.Personal, in io.Reader, out io.Writer) error {
-	d := &diagnosis{out: out}
+	return doctorWithin(ctx, standard(), root, personal, in, out)
+}
+
+func doctorWithin(ctx context.Context, l limits, root string, personal contract.Personal, in io.Reader, out io.Writer) error {
+	d := &diagnosis{limits: l, out: out}
 	const getGit = "install git 2.36 or newer"
 	version, err := gitx.Repo{Root: root}.Version()
 	if err != nil {
@@ -177,7 +182,7 @@ func (d *diagnosis) commands(ctx context.Context, r gitx.Repo, cfg contract.Conf
 	}
 	defer os.Remove(log.Name())
 	defer log.Close()
-	limit := checkLimit(contract.Goal{CheckTimeout: 10 * time.Minute}) // of a goal that sets none
+	limit := d.limits.check(contract.Goal{CheckTimeout: 10 * time.Minute}) // of a goal that sets none
 	showOutput := func() error {
 		output, err := tail(log)
 		if output != "" {
