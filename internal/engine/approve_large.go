@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,7 +19,7 @@ import (
 )
 
 // approvedRef has all files that the last approval of a goal with several tasks covers, as
-// the goal branch lacks the proof of open tasks. No task can have this name. An agent can
+// the goal branch lacks the proof of open tasks, or has an older version of it. No task can have this name. An agent can
 // move it, so what it holds counts only if its hash is Approval.Hash.
 func approvedRef(goal string) string { return "refs/draoi/" + goal + "/_approved" }
 
@@ -180,15 +181,9 @@ func acceptedOn(r gitx.Repo, s *store.Store, g contract.Goal, joined store.Joine
 // lone is the only task that the goal had, if it is among removed and its work was
 // accepted, or "". Its own state is gone with its folder, but not the goal's evidence.
 func lone(r gitx.Repo, s *store.Store, goal, old string, removed []string) (string, error) {
-	files, err := r.Files(old)
+	tasks, err := tasksAt(r, old, goal)
 	if err != nil {
 		return "", err
-	}
-	var tasks []string
-	for _, p := range files {
-		if id, ok := taskOf(goal, p); ok {
-			tasks = append(tasks, id)
-		}
 	}
 	if len(tasks) != 1 || !contract.ValidName(tasks[0]) || !slices.Contains(removed, taskFile(goal, tasks[0])) {
 		return "", nil
@@ -201,6 +196,17 @@ func lone(r gitx.Repo, s *store.Store, goal, old string, removed []string) (stri
 		return "", nil
 	}
 	return tasks[0], nil
+}
+
+// tasksAt lists the tasks that a goal has at commit.
+func tasksAt(r gitx.Repo, commit, goal string) (tasks []string, err error) {
+	files, err := r.Files(commit)
+	for _, p := range files {
+		if id, ok := taskOf(goal, p); ok {
+			tasks = append(tasks, id)
+		}
+	}
+	return tasks, err
 }
 
 // unedited reports whether the task's files are those that its accepted work passed with, and
@@ -216,7 +222,7 @@ func (p *part) unedited(r gitx.Repo, s *store.Store, goal string, attempt int, f
 			return false, err
 		}
 		i := slices.IndexFunc(files, func(f file) bool { return f.path == path })
-		if err != nil || i < 0 || string(contract.LF(data)) != string(contract.LF(files[i].data)) || modes && exec != files[i].exec {
+		if err != nil || i < 0 || !sameText(data, files[i].data) || modes && exec != files[i].exec {
 			return false, nil
 		}
 	}
@@ -230,23 +236,138 @@ func only(files []file, view contract.Goal) []file {
 	return slices.DeleteFunc(slices.Clone(files), func(f file) bool { return !slices.Contains(paths, f.path) })
 }
 
-// openProof lists the proof files of g that are in commit and not part of view.
-func openProof(r gitx.Repo, commit string, g, view contract.Goal) ([]string, error) {
-	all, err := r.Files(commit)
-	if err != nil {
-		return nil, err
+// earlier is what an approval does with the proof of open tasks that the repo has already.
+type earlier struct {
+	off       []string // taken off the goal branch
+	committed bool     // one of them is as approved, so no older version is known
+	stay      []file   // in an older version, which other tests can need
+	from      string   // the commit that has that version
+	put       []file   // those of stay that the goal branch has in another version, or not at all
+	foreign   []string // those of stay that are not as they were where the branch left HEAD
+}
+
+// earlierProof looks at base, the goal branch at old if there is one. An older version stays
+// if it does not fail for want of work: it is the repo's own, or accepted work passes with it.
+func earlierProof(r gitx.Repo, s *store.Store, g, view contract.Goal, files []file, list []store.Join, base, old string) (e earlier, err error) {
+	e.from = base
+	left := base
+	if old != "" {
+		head, err := r.Head()
+		if err != nil {
+			return e, err
+		}
+		if left, err = r.MergeBase(head, old); err != nil {
+			return e, err
+		}
+		if left == "" {
+			left = head
+		}
+		tasks, err := tasksAt(r, old, g.ID)
+		if err != nil {
+			return e, err
+		}
+		// The approval of a single task puts its failing proof on the branch; that of several
+		// never does. Of the versions before it, only that of the person's branch is sure not
+		// to be one that an agent committed on the way.
+		if len(tasks) < 2 && !passes(r, s, g, list, old) {
+			e.from = left
+		}
 	}
-	have, want := g.ProofFiles(), append(goalFiles(view), ownFiles...)
-	return slices.DeleteFunc(all, func(p string) bool { return !slices.Contains(have, p) || slices.Contains(want, p) }), nil
+	on, err := r.Files(base)
+	if err != nil {
+		return e, err
+	}
+	fixed := append(goalFiles(view), ownFiles...)
+	for _, p := range g.ProofFiles() {
+		if slices.Contains(fixed, p) {
+			continue
+		}
+		i := slices.IndexFunc(files, func(f file) bool { return f.path == p })
+		data, exec, err := r.File(e.from, p)
+		if err != nil && !errors.Is(err, gitx.ErrNoRef) {
+			return e, err
+		}
+		same := err == nil && sameText(data, files[i].data)
+		if err != nil || same {
+			if slices.Contains(on, p) {
+				e.off = append(e.off, p)
+				e.committed = e.committed || same
+			}
+			continue
+		}
+		f := file{p, data, exec}
+		e.stay = append(e.stay, f)
+		if e.from != base {
+			e.put = append(e.put, f)
+		}
+		if e.from != left {
+			if was, _, err := r.File(left, p); err != nil || !sameText(was, data) {
+				e.foreign = append(e.foreign, p)
+			}
+		}
+	}
+	return e, nil
+}
+
+func sameText(a, b []byte) bool { return bytes.Equal(contract.LF(a), contract.LF(b)) }
+
+// passes reports whether saved evidence shows accepted work of list passing with the proof
+// that the goal branch, at old, has.
+func passes(r gitx.Repo, s *store.Store, g contract.Goal, list []store.Join, old string) bool {
+	return slices.ContainsFunc(list, func(j store.Join) bool {
+		ev, err := s.LoadEvidence(j.Task, j.Attempt)
+		if err != nil || ev.Kind != "task" || !ev.Proves(ev.Commit, ev.ContractHash) {
+			return false
+		}
+		on, err := r.Descends(old, ev.Commit)
+		if err != nil || !on {
+			return false
+		}
+		changed, err := r.ChangedFiles(ev.Commit, old)
+		return err == nil && !slices.ContainsFunc(changed, func(p string) bool { return slices.Contains(g.ProofFiles(), p) })
+	})
+}
+
+// show says what becomes of the files, and shows those that the person's branch never had.
+func (e earlier) show(out io.Writer, g contract.Goal) {
+	if len(e.off) > 0 {
+		fmt.Fprintln(out, "\nTests that leave the goal branch until the work they are for is accepted:")
+		for _, p := range e.off {
+			fmt.Fprintf(out, "  %s\n", name(p))
+		}
+		if e.committed {
+			fmt.Fprintln(out, "If other tests need one of these files, change it without committing it. The goal branch then keeps the version from before.")
+		}
+	}
+	if len(e.stay) > 0 {
+		fmt.Fprintf(out, "\nTests that the goal branch has in an older version for now, that of commit %s:\n", e.from)
+	}
+	for _, f := range e.stay {
+		var tasks []string
+		for _, t := range g.Tasks {
+			if slices.Contains(t.Proof, f.path) {
+				tasks = append(tasks, t.ID)
+			}
+		}
+		with := "once all tasks are done"
+		if len(tasks) > 0 {
+			with = "with the accepted work of " + strings.Join(tasks, ", ")
+		}
+		fmt.Fprintf(out, "  %s: the version shown above comes in %s\n", name(f.path), with)
+		if slices.Contains(e.foreign, f.path) {
+			fmt.Fprintf(out, "  Your own branch does not have the older one:\n%s", block(f.data))
+		}
+	}
 }
 
 // partial builds what a goal with several tasks has approved on its branch, on top of base:
-// files for view, without the paths in removed.
-func partial(r gitx.Repo, files []file, view contract.Goal, removed []string, base string, modes bool) (commit, hash string, err error) {
+// files for view and those in older, which the hash leaves out, without the paths in removed.
+func partial(r gitx.Repo, files []file, view contract.Goal, older []file, removed []string, base string, modes bool) (commit, hash string, err error) {
 	files = only(files, view)
 	if hash, err = sum(files, view); err != nil {
 		return "", "", err
 	}
+	files = append(files, older...)
 	if commit, err = build(r, files, removed, base, view.ID); err != nil {
 		return "", "", err
 	}
@@ -275,7 +396,7 @@ func tryAll(ctx context.Context, r gitx.Repo, g, view contract.Goal, cfg contrac
 			}
 			var err error
 			t.view = g.View(append(slices.Clone(kept), p.task.ID), false)
-			if t.commit, t.hash, err = partial(r, files, t.view, nil, commit, modes); err != nil {
+			if t.commit, t.hash, err = partial(r, files, t.view, nil, nil, commit, modes); err != nil {
 				return err
 			}
 		}
@@ -378,7 +499,7 @@ func inWords(g contract.Goal) string {
 }
 
 // showParts says what a yes does with the work that there is already. list is the accepted.
-func showParts(out io.Writer, parts []*part, list []store.Join, kept, open []string, reviewOff bool) {
+func showParts(out io.Writer, parts []*part, list []store.Join, kept []string, early earlier, g contract.Goal) {
 	line := func(text string, what []string) {
 		if len(what) > 0 {
 			fmt.Fprintf(out, "\n"+text+": %s\n", strings.Join(what, ", "))
@@ -389,7 +510,7 @@ func showParts(out io.Writer, parts []*part, list []store.Join, kept, open []str
 		switch id := p.task.ID; {
 		case id == store.Final:
 		case p.was != "":
-			if !reviewOff && settled(p.reviews, p.was) < 0 {
+			if !g.ReviewOff && settled(p.reviews, p.was) < 0 {
 				unreviewed = append(unreviewed, id)
 			}
 		case slices.ContainsFunc(list, func(j store.Join) bool { return j.Task == id }):
@@ -402,12 +523,7 @@ func showParts(out io.Writer, parts []*part, list []store.Join, kept, open []str
 	line("warning: a yes keeps work that was accepted without a review on record", unreviewed)
 	line("Accepted before, but open again, as TASK.md or its tests changed or its evidence is gone", changed)
 	line("A yes starts these tasks over from the goal branch", again)
-	if len(open) > 0 {
-		fmt.Fprintln(out, "\nTests that leave the goal branch until the work they are for is accepted:")
-		for _, p := range open {
-			fmt.Fprintf(out, "  %s\n", name(p))
-		}
-	}
+	early.show(out, g)
 }
 
 // partsOf lists the tasks of g in the order of the work.

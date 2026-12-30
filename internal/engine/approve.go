@@ -177,7 +177,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	}
 	// What the goal branch will hold.
 	view, kept := g, []string(nil)
-	var early []string // proof of open tasks that it holds now
+	var early earlier
 	if g.Large() {
 		for _, j := range list {
 			i := slices.IndexFunc(parts, func(p *part) bool { return p.task.ID == j.Task })
@@ -188,7 +188,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 			}
 		}
 		view = g.View(kept, false)
-		if early, err = openProof(r, base, g, view); err != nil {
+		if early, err = earlierProof(r, s, g, view, files, list, base, old); err != nil {
 			return err
 		}
 	}
@@ -215,7 +215,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	var was *run
 	var work, why string
 	if g.Large() {
-		showParts(&shown, parts, list, kept, early, g.ReviewOff)
+		showParts(&shown, parts, list, kept, early, g)
 	} else {
 		if old != "" && one.state.Status == store.Accepted && !g.ReviewOff && settled(one.reviews, old) < 0 {
 			fmt.Fprintln(&shown, "\nwarning: the accepted work has no review on record. If its check still passes, a yes accepts it without one.")
@@ -308,7 +308,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 
 	all, viewHash := commit, hash
 	if g.Large() {
-		if commit, viewHash, err = partial(r, files, view, slices.Concat(removed, early), base, modes); err != nil {
+		if commit, viewHash, err = partial(r, files, view, early.put, slices.Concat(removed, early.off), base, modes); err != nil {
 			return err
 		}
 		if err := tryAll(ctx, r, g, view, cfg, files, parts, kept, commit, viewHash, old != "", modes, seal, out); err != nil {

@@ -129,8 +129,9 @@ func joinedAs(t *testing.T, root string, want ...store.Join) {
 	}
 	files := onBranch(t, root)
 	for _, p := range g.ProofFiles() {
-		if slices.Contains(files, p) != slices.Contains(view.ProofFiles(), p) {
-			t.Errorf("%s is on the branch: %v", p, slices.Contains(files, p))
+		is := slices.Contains(files, p) && git(t, root, "show", goalBranch+":"+p) == strings.TrimSpace(read(t, filepath.Join(root, p)))
+		if is != slices.Contains(view.ProofFiles(), p) {
+			t.Errorf("%s is on the branch as approved: %v", p, is)
 		}
 	}
 }
@@ -266,7 +267,7 @@ func TestApproveLarge_ProofStaysOut(t *testing.T) {
 	git(t, root, "add", "b_test.sh")
 	git(t, root, "commit", "-qm", "test first")
 	out := mustApprove(t, root)
-	wantAll(t, out, "\nTests that leave the goal branch until the work they are for is accepted:\n  b_test.sh\n\n")
+	wantAll(t, out, "\nTests that leave the goal branch until the work they are for is accepted:\n  b_test.sh\nIf other tests need one of these files, change it without committing it.")
 	joinedAs(t, root)
 	if got, want := onBranch(t, root), []string{".draoi/.gitignore", ".draoi/config.json", goalPath, taskFile("g", "a"), taskFile("g", "b"), "base.txt"}; !slices.Equal(got, want) {
 		t.Errorf("the branch holds %q", got)
@@ -278,6 +279,131 @@ func TestApproveLarge_ProofStaysOut(t *testing.T) {
 	if _, err := Run(context.Background(), root, "g", noPersonal, use(&spy{}), &strings.Builder{}); err == nil || !strings.Contains(err.Error(), "not supported yet") {
 		t.Errorf("run: %v", err)
 	}
+}
+
+// The tests of a are added to a file that the tests of b need too.
+func TestApproveLarge_OlderProof(t *testing.T) {
+	t.Parallel()
+	const (
+		helper = "helper() { echo help; }\n"
+		stays  = "  a_test.sh: the version shown above comes in with the accepted work of a\n"
+		off    = "until the work they are for is accepted:\n  a_test.sh\n"
+	)
+	setup := func(t *testing.T, tasks ...string) string {
+		t.Helper()
+		root, _ := largeRepo(t, nil)
+		write(t, filepath.Join(root, "a_test.sh"), helper)
+		git(t, root, "add", "a_test.sh")
+		git(t, root, "commit", "-qm", "a helper")
+		for _, task := range tasks {
+			addTask(t, root, task, "")
+		}
+		write(t, filepath.Join(root, "a_test.sh"), helper+proofOf("a"))
+		return root
+	}
+	addB := func(t *testing.T, root string) {
+		t.Helper()
+		addTask(t, root, "b", "")
+		write(t, filepath.Join(root, "b_test.sh"), ". ./a_test.sh\ntest \"$(helper)\" = help || exit 9\n"+proofOf("b"))
+	}
+	// has requires the branch to have a_test.sh with body, or not at all.
+	has := func(t *testing.T, root, body string) {
+		t.Helper()
+		joinedAs(t, root)
+		if !slices.Contains(onBranch(t, root), "a_test.sh") {
+			if body != "" {
+				t.Error("a_test.sh is not on the branch")
+			}
+		} else if got := git(t, root, "show", goalBranch+":a_test.sh"); got != strings.TrimSpace(body) {
+			t.Errorf("the branch has %q, want %q", got, body)
+		}
+	}
+	t.Run("not committed", func(t *testing.T) {
+		t.Parallel()
+		root := setup(t, "a")
+		addB(t, root)
+		for range 2 {
+			out := mustApprove(t, root)
+			wantAll(t, out, stays, "Baseline of task a: fails, as expected", "Baseline of task b: fails, as expected")
+			if strings.Contains(out, off) || strings.Contains(out, "Your own branch does not") {
+				t.Error(out)
+			}
+			has(t, root, helper)
+		}
+		// Work on the older version is out of scope too.
+		g := mustLoad(t, root)
+		if err := gate.Scope([]string{"a_test.sh"}, g, g.Tasks[1], contract.Config{}); err == nil {
+			t.Error("a task may change the older version")
+		}
+		// Only a commit with the approved version counts as accepted.
+		s := opened(root)
+		if err := errors.Join(s.SaveTask("a", store.TaskState{Status: store.Accepted, Attempt: 1}),
+			s.SaveEvidence("a", 1, store.Evidence{Commit: tip(t, root), ContractHash: "h", Kind: "task"})); err != nil {
+			t.Fatal(err)
+		}
+		wantAll(t, mustApprove(t, root), "open again, as TASK.md or its tests changed or its evidence is gone: a\n")
+		has(t, root, helper)
+	})
+	t.Run("committed first", func(t *testing.T) {
+		t.Parallel()
+		root := setup(t, "a", "c")
+		git(t, root, "commit", "-qam", "test first")
+		out := mustApprove(t, root)
+		wantAll(t, out, off+"If other tests need one of these files, change it without committing it. The goal branch then keeps the version from before.\n")
+		has(t, root, "")
+	})
+	t.Run("of the goal", func(t *testing.T) {
+		t.Parallel()
+		root := setup(t, "b", "c")
+		edit(t, goalPath, "review: off\n", "review: off\nproof:\n  - a_test.sh\n")(root)
+		wantAll(t, mustApprove(t, root), "  a_test.sh: the version shown above comes in once all tasks are done\n")
+		has(t, root, helper)
+	})
+	// The approval of one task put its failing test on the branch.
+	for name, change := range map[string]func(t *testing.T, root string){
+		"grown, edited":     func(t *testing.T, root string) { edit(t, "a_test.sh", "exit 1", "exit 2")(root) },
+		"grown, not edited": func(*testing.T, string) {},
+		"grown, approved twice": func(t *testing.T, root string) {
+			edit(t, "a_test.sh", "exit 1", "exit 2")(root)
+			mustApprove(t, root)
+			edit(t, "a_test.sh", "exit 2", "exit 3")(root)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := setup(t, "a")
+			left := git(t, root, "rev-parse", "HEAD")
+			mustApprove(t, root)
+			change(t, root)
+			addB(t, root)
+			wantAll(t, mustApprove(t, root), "in an older version for now, that of commit "+left+":\n"+stays, "Baseline of task b: fails, as expected")
+			has(t, root, helper)
+		})
+	}
+	t.Run("grown, and there was none", func(t *testing.T) {
+		t.Parallel()
+		root, _ := largeRepo(t, map[string]string{"a": ""})
+		mustApprove(t, root)
+		edit(t, "a_test.sh", "exit 1", "exit 2")(root)
+		addTask(t, root, "b", "")
+		out := mustApprove(t, root)
+		wantAll(t, out, off)
+		if strings.Contains(out, "without committing it") {
+			t.Error(out)
+		}
+		has(t, root, "")
+	})
+	t.Run("grown from accepted work", func(t *testing.T) {
+		t.Parallel()
+		root := setup(t, "a")
+		mustApprove(t, root)
+		joins(t, root, "a", 1)
+		old := git(t, root, "show", goalBranch+":a_test.sh")
+		write(t, filepath.Join(root, "a_test.sh"), helper+"test -f a/more || { echo a is missing; exit 1; }\n")
+		addB(t, root)
+		wantAll(t, mustApprove(t, root), stays, "Your own branch does not have the older one:\n  | helper()")
+		has(t, root, old)
+	})
 }
 
 func TestApproveLarge_KeepsAccepted(t *testing.T) {
@@ -397,15 +523,23 @@ func TestApproveLarge_KeepsAccepted(t *testing.T) {
 			before := snapshot(t, root)
 			out, err := approve(root, "y\n")
 			wantError(t, err, "task a: ", "already passes", "may already hold finished work")
-			wantAll(t, out, "\nAccepted before, but open again, as TASK.md or its tests changed or its evidence is gone: a\n",
-				"until the work they are for is accepted:\n  a_test.sh\n\n")
+			wantAll(t, out, "\nAccepted before, but open again, as TASK.md or its tests changed or its evidence is gone: a\n")
+			// The old test passes with the old work, so it stays if it is not the new one.
+			if older := "  a_test.sh: the version shown above comes in with the accepted work of a\n  Your own branch does not have the older one:\n  | test -f a/done"; strings.Contains(out, older) != (file == "a_test.sh") {
+				t.Error(out)
+			}
 			unchanged(t, root, before)
 
 			// A test that the old work does not pass.
 			write(t, filepath.Join(root, "a_test.sh"), "test -f a/more || { echo a is missing; exit 1; }\n")
-			mustApprove(t, root)
-			joinedAs(t, root, store.Join{Task: "b", Attempt: 3})
-			states(t, root, map[string]store.TaskState{"a": again(2), "b": b, "c": again(4)})
+			for range 2 { // the second finds a open, and the old test there still
+				mustApprove(t, root)
+				if got := git(t, root, "show", goalBranch+":a_test.sh"); got+"\n" != proofOf("a") {
+					t.Errorf("the branch has %q", got)
+				}
+				joinedAs(t, root, store.Join{Task: "b", Attempt: 3})
+				states(t, root, map[string]store.TaskState{"a": again(2), "b": b, "c": again(4)})
+			}
 		})
 	}
 	t.Run("the branch is gone", func(t *testing.T) {
