@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -150,7 +149,7 @@ func (r *run) together(ctx context.Context, n int, commit string) (verdict, erro
 			break // a moment ago, and nothing but those checks has run since
 		}
 		task := lane.task
-		_, v, err := r.judge(ctx, "joined", "check of task "+task.ID, task.Check, commit, filepath.Join(r.s.AttemptDir(task.ID, lane.st.Attempt), "check.log"))
+		_, v, err := r.judge(ctx, "joined", "check of task "+task.ID, task.Check, commit, r.s.LastCheckLog(task.ID, n))
 		if err != nil {
 			return v, err
 		}

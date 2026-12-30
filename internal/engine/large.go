@@ -236,6 +236,9 @@ func (t *team) read() ([]*run, error) {
 		}
 	}
 	t.final.hash = t.approval.Hash
+	if len(t.joined.List) < len(lanes) { // they start only once all tasks have joined
+		t.final.st.Status = store.Pending
+	}
 	return lanes, nil
 }
 
@@ -366,7 +369,7 @@ func (t *team) holds(ctx context.Context) error {
 		}
 		r.say("Checking that it still passes")
 		r.hash, r.view = hash, view
-		_, v, err := r.judge(ctx, "joined", "check of task "+r.task.ID, r.task.Check, at, filepath.Join(t.s.AttemptDir(r.task.ID, r.st.Attempt), "check.log"))
+		_, v, err := r.judge(ctx, "joined", "check of task "+r.task.ID, r.task.Check, at, t.s.LastCheckLog(r.task.ID, 0))
 		if err != nil {
 			return err
 		}

@@ -234,6 +234,15 @@ func (s *Store) BaselineLog(task string) string {
 	return filepath.Join(s.taskDir(task), "baseline.log")
 }
 
+// LastCheckLog returns the path for the log of a task's check when attempt n of the last
+// checks runs it, or with n 0 when a run looks whether joined work still passes. It creates
+// the folder. No task has a dot in its name, and the lines of gitignore cover the path.
+func (s *Store) LastCheckLog(task string, n int) string {
+	dir := filepath.Join(s.taskDir(Final), "attempts", fmt.Sprintf("%d.%s", n, task))
+	_ = os.MkdirAll(dir, 0o755) // a failure shows when the log is made
+	return filepath.Join(dir, "check.log")
+}
+
 func (s *Store) stateFile(task string) string { return filepath.Join(s.taskDir(task), "state.json") }
 
 func (s *Store) approvalFile() string { return filepath.Join(s.dir, "approval.json") }

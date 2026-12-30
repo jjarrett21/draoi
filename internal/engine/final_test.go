@@ -781,3 +781,56 @@ func TestWaive_Large(t *testing.T) {
 	}
 	wantAll(t, report(t, root), "- finding b/1-1: blocking, wrong-result, waived\n")
 }
+
+// Only a damaged file says that the last checks blocked a goal which lacks work of a task.
+func TestFinal_BlockedWithNothingJoined(t *testing.T) {
+	t.Parallel()
+	root, dir := large(t, map[string]string{"a": "", "b": afterA}, "attempts: 1\n", nil)
+	changes(t, root, store.Final, func(st *store.TaskState) { st.Status, st.Reason = store.Blocked, "forged" })
+	outcome, _, err := runLarge(t, context.Background(), root, dir, &squad{scripts: map[string][]string{"a": {"true"}}})
+	endsAs(t, outcome, Blocked, err)
+	sound(t, root)
+	wantAll(t, report(t, root), "change the task or its tests", "## The goal as a whole\nnot started\n")
+	lacks(t, report(t, root), "forged", "add a task that repairs it")
+	lacks(t, status(t, root), "last checks", "final: blocked")
+}
+
+// The log of a task's own attempt stays that of the commit it joined with.
+func TestFinal_LogsOfTaskChecks(t *testing.T) {
+	t.Parallel()
+	root, dir := large(t, map[string]string{"a": "", "b": afterA}, "", func(root string) {
+		withProof(t)(root)
+		write(t, filepath.Join(root, "a_test.sh"), "echo there: */done all*\n"+proofOf("a"))
+	})
+	outcome, _, err := runLarge(t, context.Background(), root, dir, ab(nil))
+	endsAs(t, outcome, Accepted, err)
+	own := filepath.Join(opened(root).AttemptDir("a", 1), "check.log")
+	logOf := func(section, title string) string {
+		t.Helper()
+		_, after, _ := strings.Cut(report(t, root), "\n## "+section+"\n")
+		after, _, _ = strings.Cut(after, "\n## ")
+		_, after, _ = strings.Cut(after, "- "+title+": passed\n")
+		_, after, _ = strings.Cut(after, "  log: ")
+		path, _, ok := strings.Cut(after, "\n")
+		if !ok {
+			t.Fatalf("no log of %q in %q", title, section)
+		}
+		return path
+	}
+	want := func(path, what string) {
+		t.Helper()
+		if got := read(t, path); got != "there: "+what+"\n" {
+			t.Errorf("%s: %s", path, got)
+		}
+	}
+	if path := logOf("Task a", "task check"); path != own {
+		t.Errorf("the report has %s", path)
+	}
+	want(own, "a/done all*")
+	want(logOf("The goal as a whole", "check of task a"), "a/done b/done all_test.sh")
+
+	again(t, root, Accepted)
+	want(own, "a/done all*")
+	want(logOf("Task a", "check of task a"), "a/done b/done all_test.sh")
+	lacks(t, git(t, root, "status", "--porcelain", "--untracked-files=all"), ".log")
+}
