@@ -94,7 +94,7 @@ Each line starts with `ok`, `problem` or `unknown`. A problem comes with what to
 
 1. The `plan` agent reads your last commit in a worktree of its own. Uncommitted files are listed, because it does not see them.
 2. It can ask you up to five questions. Press Enter to let it decide. You cannot go back to an answer: to correct one, press Ctrl-C and plan again. It is told to plan only what the issue asks, and to write down what it assumed.
-3. It writes `GOAL.md`, and a `TASK.md` and tests for each task. Draoi runs each task's check on them. It has to fail, with the text that the draft says. If the draft is not good, the agent is told why. After three bad drafts `plan` gives up.
+3. It writes `GOAL.md`, and a `TASK.md` and tests for each task. Draoi runs each task's check on them. It has to fail, with the text that the draft says. That of a task that waits for others may fail for another reason. If the draft is not good, the agent is told why. After three bad drafts `plan` gives up.
 4. If a task owns a [`risky`](#files) path, or if there are several, the review agent says which bugs the tests would miss, and the planner improves them once. `approve` shows you what is still missed.
 5. Draoi copies the files into your checkout. It commits nothing and makes no branch. Read them, change what you like, and approve the goal.
 
@@ -102,7 +102,7 @@ Only the goal's own files and its proof files are copied. Anything else that the
 
 The files of one plan can be up to 100 MiB, all of them together.
 
-`plan` can take long. Each start of an agent may take 30 minutes, and one that fails or leaves no valid file gets a second try. At worst that is 8 starts, or 4 hours: 2 for the questions and 6 for three drafts. With a risky path or several tasks it is 14 starts, or 7 hours. Setup and the checks come on top. Usually it is one start for the questions and one for the draft.
+`plan` can take long. Each start of an agent may take 30 minutes, and one that fails or leaves no valid file gets a second try. At worst that is 8 starts, or 4 hours: 2 for the questions and 6 for three drafts. With a risky path or several tasks it is 14 starts, or 7 hours. Setup and the checks come on top. Usually it is one start for the questions and one for the draft, and with a risky path or several tasks one more for the review.
 
 ## Demo
 
@@ -183,7 +183,7 @@ The review agent is a new process in its own new worktree. Draoi gives it the go
 - A **blocking** finding is a concrete case where the change is wrong. It fails the attempt. An extreme input that nobody would plausibly send does not count, unless it loses data or is unsafe. A **note** goes into the report and blocks nothing.
 - A blocking finding can come with a small shell script that fails while the bug is there. Draoi runs it on the commit. If it fails there, it joins the checks: every later attempt has to pass it, until you waive the finding or a new approval starts the task again. If it passes, times out or cannot run, it is not used, but the finding still blocks.
 - A review can only block. Work that fails a check is never reviewed, and never accepted.
-- If the reviewer fails, times out or leaves no valid findings, Draoi tries once more. Then it stops with exit code 3 and keeps the work. The next `run` reviews the same commit and starts no builder.
+- If the reviewer fails, times out or leaves no valid findings, Draoi tries once more. Then it stops with exit code 3 and keeps the work. The next `run` reviews the same commit and starts no builder for that task.
 - Work with the same files as some that a review refused is refused again without a new review. Once you have [waived](#when-a-finding-is-wrong) everything that blocked it, work with the same files needs no new review either.
 
 `review: off` in `GOAL.md` turns the review off for that goal, and `approve` and the report say so. Nothing turns Draoi's own checks off.
@@ -226,9 +226,9 @@ It accepts nothing by itself, and a waiver never passes a failed check. If nothi
 
 ## Large issues
 
-Use several tasks when the work has parts that can each be tested alone. Every task costs at least one agent start and one review, so leave together what fits in one. `draoi plan --large <text>` writes 2 to 8 tasks. By hand you can write up to 20. A task lists in `depends_on` the tasks whose work it needs. Two tasks that could run at the same time may not own the same path.
+Use several tasks when the work has parts that can each be tested alone. Every task costs at least one agent start and one review, so leave together what fits in one. `draoi plan --large <text>` writes 2 to 8 tasks. By hand you can write up to 20. None may be named `final`. A task lists in `depends_on` the tasks whose work it needs. Two tasks that could run at the same time may not own the same path.
 
-`draoi approve` shows every task, what it waits for and the order of the work, and asks once for all of them. While a task waits for others, its check may fail for any reason, but not pass. When the task starts, its check has to do what `TASK.md` says, or the task is blocked. `draoi run` works on up to three tasks at once, or as many as [`parallel`](#files) says. This is trimmed output of `plan` and `run`. The agent was a script here too:
+`draoi approve` shows every task, what it waits for and the order of the work, and asks once for all of them. While a task waits for others, its check may fail for any reason, but not pass, unless it says `baseline: pass`. When the task starts, its check has to do what `TASK.md` says, or the task is blocked. `draoi run` works on up to three tasks at once, or as many as [`parallel`](#files) says. This is trimmed output of `plan` and `run`. The agent was a script here too:
 
 ```
 Tasks:
@@ -259,7 +259,7 @@ Outcome: accepted
 Each task has its own worktrees, and starts from the goal branch plus its own tests. Its work goes through its check and a review of its own. Then it joins:
 
 1. Tasks join one at a time.
-2. If others joined since the task started, Draoi puts its change on top of theirs and runs its check again.
+2. If others joined since the task started, Draoi puts its change on top of theirs and runs its check again. Its review is not repeated: only the last review sees the work together.
 3. It also runs the check of every task that joined before.
 4. If a check fails, or the changes conflict, that is a failed attempt, and the next one is told why.
 5. If all pass, the goal branch moves to that commit, which has the task's tests too.
@@ -274,7 +274,7 @@ After the last task, Draoi adds the `proof` of `GOAL.md`, runs all checks and th
 - **The last checks or the last review fail.** Add a task that repairs it, with `draoi plan --goal <goal> "what is wrong"`, then approve and run. Or waive the finding. If your computer is the cause, repair that and run again.
 - **A limit is reached.** If the report says to run again first, do that. It lets finished work join, which an approval would drop. Then raise the limit, approve and run.
 
-When you approve again, a task that is done stays done if its `TASK.md` and tests are unchanged and its check still passes. **All other tasks start over**, without their earlier work, even if you only raised a limit. Time and money are counted from zero again.
+When you approve again, a task that is done stays done if its `TASK.md` and tests are unchanged. Its check has to pass still, or the approval is refused: repair the cause, or change the task, which opens it again. **All other tasks start over**, without their earlier work, even if you only raised a limit. Time and money are counted from zero again.
 
 `plan --goal` adds one task, or 2 to 8 with `--large`. It plans on top of the goal branch, and changes no task that is there. In `GOAL.md` it can only add to `requirements`. The goal's files in your checkout have to be as you last approved them.
 
@@ -433,13 +433,13 @@ Make add.sh print the sum of its two arguments.
 |---|---|---|
 | `check` | `check` in `config.json` | Run on the same commit after the task's check has passed. With several tasks, run once all have joined. Required if the config has none. |
 | `requirements` | none | List of what has to be true at the end, each as `R1: some text`. The builder and the reviewer are told them. The report shows each with the check and the accepted commit. |
-| `proof` | none | List of more files the agent may not change. With several tasks, only the goal check gets to see them. |
+| `proof` | none | List of more files the agent may not change. With several tasks, they are added only after the last task has joined. |
 | `review` | `on` | `off` accepts work on its checks alone. It can be set only here. |
 | `parallel` | 3 | How many tasks may be worked on at the same time, from 1 to 10. |
 | `attempts` | 3 | For each task: failed attempts before the takeover, and again before the task is blocked. |
 | `attempt_minutes` | 30 | Time limit for one attempt or one try at a review. |
 | `check_minutes` | 10 | Time limit for setup, for each check and for each script of a finding. |
-| `goal_minutes` | 180 | Time spent running since approval, waiting for `uses` included. It cuts an agent short, or such a wait. A check runs on, but with several tasks, a limit that ends the run also stops the checks of other tasks. The next run does those again. |
+| `goal_minutes` | 180 | Time spent running since approval, waiting for `uses` included. It cuts an agent short, or such a wait. A check runs on, but with several tasks, a limit that ends the run also stops the checks of other tasks. A task whose own check was stopped that way starts over after you raise the limit and approve. Work that had passed its check and review can still join: the report then says to run again first. |
 | `budget_usd` | 0 (no limit) | Money limit in dollars, over all attempts and reviews of all tasks since approval, as reported by the agents. |
 
 | `config.json` key | Meaning |
@@ -573,7 +573,7 @@ Built-in support for Cursor.
 - Draoi detects changes to the repo's settings that can alter what git checks out or commits, to the goal branch and saved approval during a run, and to the proof files. It does not detect every write elsewhere.
 - It does not check remotes, credentials, aliases, or hooks in `.git/hooks`. A hook that an agent leaves there runs the next time you use git yourself.
 - An agent that kills Draoi during its attempt can still forge the local approval, because it runs as you. After a `run` or `verify` that did not end by itself or with one Ctrl-C, such as after `kill -9`, run `draoi approve <goal>` again before the next `run`, and read the files and agents it shows. Reading the files on `draoi/<goal>` is not enough: the agent can also have changed your personal config, `~/.config/draoi/config.json` or `$XDG_CONFIG_HOME/draoi/config.json`, which says what runs as the agent, and forged an approval to match.
-- With several tasks, approving again also starts the open ones over. A plain `run` after a kill goes on where it was, but trusts the local approval and the saved state. A forged review of a single task can count then. The checks and a new last review still run.
+- With several tasks, approving again also starts the open ones over. A plain `run` after a kill goes on where it was, but trusts the local approval and the saved state. If an agent forged those, forged reviews can count, the last one included. If you are not sure, approve again.
 - Whoever can write to `.draoi/` between runs can forge what is saved there, a review or a waiver included.
 - An agent or a check can change your personal config, which every goal in every repo uses. Draoi warns if the file changed during a run or during the check at approval, and each `approve` shows the agents before it asks. `verify` does not look at that file.
 - Where Draoi last left the goal branch, and where your `HEAD` was, are saved [outside the repo](#files), in one record per goal. All worktrees of the repo share it, so a replaced task folder or another worktree does not lose it, and two worktrees cannot work on one goal at once. `init`, `doctor`, `plan`, `approve`, `run` and `waive` need that folder. `verify` needs it only if there is a saved approval, and `status` never does.
@@ -613,7 +613,7 @@ Built-in support for Cursor.
 
 - Git filters, ssh and signing that prompt on the terminal do not work during Draoi commands. Use an ssh agent or a keychain.
 - The settings check covers the repo's `core`, `filter`, `diff`, `merge`, `include`, `submodule` and `extensions` settings, `.git/info/attributes` and `.git/info/exclude`. It does not cover your global git config, or the default global ignore and attributes files. A file named by `core.excludesFile` or `core.attributesFile` is covered. A `setup` command that changes those settings can stop a run. `approve` and `verify` only warn.
-- `run` on an accepted goal runs both checks again. If the goal check then fails, the goal is blocked, but `draoi/<goal>` still holds the work. Runs leave refs under `refs/draoi/<goal>/`, one for each attempt that was committed.
+- `run` on an accepted goal runs all its checks again. If the goal check then fails, the goal is blocked, but `draoi/<goal>` still holds the work. With several tasks, every run first checks the tasks that are done, and ends with exit code 3 if one fails. Runs leave refs under `refs/draoi/<goal>/`, one for each attempt that was committed.
 - Edits inside an initialised submodule are not captured. An agent that runs `git init` in a new folder fails the attempt.
 - Draoi refuses a repo with `core.symlinks=false` that contains a symlink, and a repo whose line endings are not normalized.
 
@@ -623,7 +623,7 @@ Built-in support for Cursor.
 - In a goal with one task, if a limit is reached when only the review is missing, raise it in `GOAL.md` and approve again. If you changed nothing but limits, agents and `review`, the approval keeps the finished work, and `approve` says so before it asks. The next run puts that work through the checks and a review again before any builder starts. Scripts of findings from before the approval are not run.
 - `budget_usd` works only if the agent reports its cost, and one attempt or review can go past it. Codex, your own commands and the scripted agent report none. Claude Code reports it at the end, so an attempt that is stopped before that, by a time limit or by you, adds nothing to the total. The report and `status` then say "at least", or "not reported" if no attempt reported a cost.
 - The cost comes from the agent's log. A process that the agent started and that writes there around the time of Claude Code's last line, or after it, can forge it.
-- If Draoi is killed during an attempt, the time in that attempt is not counted.
+- If Draoi is killed, the time since it last saved its state is not counted, such as that of the running attempt.
 - Logs may contain secrets. They stay in `.draoi/`, where Draoi tells git to ignore them. Claude Code also keeps its own record of each session under `~/.claude`.
 
 **Platforms**
