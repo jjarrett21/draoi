@@ -194,6 +194,11 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		}
 		view = g.View(kept, false)
 	}
+	if old != "" {
+		if err := early.putBack(r, s, g, old, wasApproved); err != nil {
+			return err
+		}
+	}
 
 	var shown bytes.Buffer
 	show(&shown, g, cfg, setup, files, removed, dirty, base, from, modes)
@@ -209,7 +214,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		fmt.Fprintf(&shown, "\nwarning: %s", moved)
 	}
 	if old != "" {
-		if err := showBranch(&shown, r, g, cfg, files, slices.Concat(removed, early.clear), old, rec.Tip, moved != ""); err != nil {
+		if err := showBranch(&shown, r, g, cfg, files, slices.Concat(removed, early.clear, early.back), old, rec.Tip, moved != ""); err != nil {
 			return err
 		}
 	}
@@ -219,6 +224,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	if g.Large() {
 		showParts(&shown, parts, list, kept, early, g)
 	} else {
+		early.show(&shown, g)
 		if old != "" && one.state.Status == store.Accepted && !g.ReviewOff && settled(one.reviews, old) < 0 {
 			fmt.Fprintln(&shown, "\nwarning: the accepted work has no review on record. If its check still passes, a yes accepts it without one.")
 		}
@@ -306,7 +312,11 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 	}
 
 	removed = append(removed, early.clear...) // files has the approved versions
-	commit, err := build(r, files, removed, base, approves(goalID))
+	with := files
+	if !g.Large() { // else partial takes them
+		with = slices.Concat(files, early.put)
+	}
+	commit, err := build(r, with, removed, base, approves(goalID))
 	if err != nil {
 		return err
 	}
@@ -314,7 +324,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		return err
 	}
 	// Before anything runs: the commit must hold what was shown.
-	if err := verify(r, g, commit, hash, files, modes); err != nil {
+	if err := verify(r, g, commit, hash, with, modes); err != nil {
 		return err
 	}
 

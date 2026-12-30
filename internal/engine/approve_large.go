@@ -274,6 +274,8 @@ type earlier struct {
 	foreign   []string // those of stay that are not as they were where the branch left HEAD
 	gone      []string // what becomes of the tests that only the earlier approval had
 	clear     []string // what the commit is built without, before its files are written
+	back      []string // tests of the person that the goal branch lacks and gets back: also in put
+	backAs    string   // in which version
 }
 
 // earlierProof looks at base, the goal branch at old if there is one. An older version stays
@@ -377,6 +379,92 @@ func earlierProof(r gitx.Repo, s *store.Store, g, view contract.Goal, files []fi
 	return e, nil
 }
 
+// putBack finds the tests that the person's branch has, that the last approval, of several tasks,
+// took off the goal branch, at old, and that no task of g lists now. That approval is at
+// approved. The version is that of where the branches parted, so that a merge changes nothing.
+func (e *earlier) putBack(r gitx.Repo, s *store.Store, g contract.Goal, old, approved string) error {
+	if tasks, err := tasksAt(r, old, g.ID); err != nil || len(tasks) < 2 || approved == "" {
+		return err
+	}
+	head, err := r.Head()
+	if err != nil {
+		return err
+	}
+	left, err := r.MergeBase(head, old)
+	if err != nil {
+		return err
+	}
+	if left == "" {
+		left = head
+	}
+	changes, err := compare(r, left, old)
+	if err != nil {
+		return err
+	}
+	last := contract.Goal{ID: g.ID}
+	tasks, err := tasksAt(r, approved, g.ID)
+	if err != nil {
+		return err
+	}
+	if last.Proof, err = proofAt(r, approved, g.ID, tasks); err != nil {
+		return err
+	}
+	for _, id := range tasks {
+		last.Tasks = append(last.Tasks, contract.Task{ID: id})
+	}
+	var files []file
+	for _, p := range last.ProofFiles() {
+		if changes[p] != "removed" || slices.Contains(g.ProofFiles(), p) {
+			continue
+		}
+		if _, _, err := r.File(head, p); errors.Is(err, gitx.ErrNoRef) {
+			continue // a merge has nothing to delete
+		} else if err != nil && !noFile(err) {
+			return err
+		}
+		data, exec, err := r.File(left, p)
+		if noFile(err) {
+			continue // a link, which stays with the warning
+		}
+		if err != nil {
+			return err
+		}
+		files = append(files, file{p, data, exec})
+	}
+	if len(files) == 0 {
+		return nil
+	}
+	note := ""
+	if approval, err := s.LoadApproval(); err != nil {
+		note = ", though no approval is left to say that it was listed"
+	} else if ok, err := holdsApproved(r, last, approved, approval.Hash); err != nil || !ok {
+		return err
+	}
+	for _, f := range files {
+		e.back = append(e.back, f.path)
+	}
+	e.backAs = "the version of commit " + left + note
+	e.put = append(e.put, files...)
+	return nil
+}
+
+// holdsApproved reports whether the files of g at commit have this hash. It checks out nothing.
+func holdsApproved(r gitx.Repo, g contract.Goal, commit, hash string) (bool, error) {
+	var files []file
+	for _, p := range append(goalFiles(g), ownFiles...) {
+		data, exec, err := r.File(commit, p)
+		if noFile(err) {
+			continue // the hash says if it is needed
+		}
+		if err != nil {
+			return false, err
+		}
+		files = append(files, file{p, data, exec})
+	}
+	got, err := sum(files, g)
+	return err == nil && got == hash, nil
+}
+
 func noFile(err error) bool { return errors.Is(err, gitx.ErrNoRef) || errors.Is(err, gitx.ErrNotFile) }
 
 // proofAt lists the proof that a goal, with these tasks, has at commit, or nothing if its
@@ -444,6 +532,12 @@ func (e earlier) show(out io.Writer, g contract.Goal) {
 	}
 	if len(e.gone) > 0 {
 		fmt.Fprintf(out, "\nTests of the earlier approval that no task lists now, and that fail without its work:\n  %s\n", strings.Join(e.gone, "\n  "))
+	}
+	if len(e.back) > 0 {
+		fmt.Fprintln(out, "\nTests of yours that an earlier approval took off the goal branch, and that no task lists now. They go back on it, or a merge would delete them:")
+		for _, p := range e.back {
+			fmt.Fprintf(out, "  %s: %s\n", name(p), e.backAs)
+		}
 	}
 	if len(e.stay) > 0 {
 		fmt.Fprintf(out, "\nTests that the goal branch has in an older version for now, that of commit %s:\n", e.from)

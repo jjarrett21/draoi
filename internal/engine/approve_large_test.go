@@ -723,6 +723,130 @@ func mustLoad(t *testing.T, root string) contract.Goal {
 	return g
 }
 
+// The tests of a, b and c are the person's own, and committed. The approval took them off the
+// goal branch. Once no task lists that of b, a merge must not delete it.
+func TestApproveLarge_PutsTestBack(t *testing.T) {
+	t.Parallel()
+	const says = "\nTests of yours that an earlier approval took off the goal branch, and that no task lists now. They go back on it, or a merge would delete them:\n"
+	setup := func(t *testing.T, tasks ...string) (root, left string) {
+		t.Helper()
+		root, _ = largeRepo(t, nil)
+		for _, task := range tasks {
+			addTask(t, root, task, "")
+			git(t, root, "add", task+"_test.sh")
+		}
+		git(t, root, "commit", "-qm", "tests first")
+		mustApprove(t, root)
+		if slices.Contains(onBranch(t, root), "b_test.sh") {
+			t.Fatal("the test of b is on the branch")
+		}
+		return root, git(t, root, "rev-parse", "HEAD")
+	}
+	// merged requires a merge of the goal branch to leave b_test.sh as the person has it.
+	merged := func(t *testing.T, root string) {
+		t.Helper()
+		was := git(t, root, "show", "HEAD:b_test.sh")
+		dir := filepath.Join(t.TempDir(), "at")
+		git(t, root, "worktree", "add", "-q", "--detach", dir, "HEAD")
+		shellOut(t, dir, "git -c user.name=T -c user.email=t@example.com merge -q -m merge draoi/g")
+		if got := strings.TrimSpace(read(t, filepath.Join(dir, "b_test.sh"))); got != was {
+			t.Errorf("the merge leaves %q, want %q", got, was)
+		}
+	}
+	back := func(t *testing.T, root, left, note string) {
+		t.Helper()
+		out := mustApprove(t, root)
+		wantAll(t, out, says+"  b_test.sh: the version of commit "+left+note+"\n")
+		lacks(t, out, "WARNING")
+		if git(t, root, "show", goalBranch+":b_test.sh")+"\n" != proofOf("b") {
+			t.Error("the branch has another version")
+		}
+		merged(t, root)
+	}
+	silent := func(t *testing.T, root string) {
+		t.Helper()
+		lacks(t, mustApprove(t, root), "WARNING", "b_test.sh")
+		merged(t, root)
+	}
+	t.Run("several left", func(t *testing.T) {
+		t.Parallel()
+		root, left := setup(t, "a", "b", "c")
+		joins(t, root, "a", 1)
+		dropTask(t, root, "b")
+		back(t, root, left, "")
+		joinedAs(t, root, store.Join{Task: "a", Attempt: 1})
+		silent(t, root)
+		// It is listed again, and then not.
+		addTask(t, root, "b", "")
+		wantAll(t, mustApprove(t, root), "until the work they are for is accepted:\n  b_test.sh\n")
+		joinedAs(t, root, store.Join{Task: "a", Attempt: 1})
+		dropTask(t, root, "b")
+		back(t, root, left, "")
+	})
+	t.Run("one left", func(t *testing.T) {
+		t.Parallel()
+		root, left := setup(t, "a", "b")
+		dropTask(t, root, "b")
+		back(t, root, left, "")
+		silent(t, root)
+	})
+	t.Run("changed since", func(t *testing.T) {
+		t.Parallel()
+		root, left := setup(t, "a", "b", "c")
+		write(t, filepath.Join(root, "b_test.sh"), "true\n")
+		git(t, root, "commit", "-qam", "another test")
+		dropTask(t, root, "b")
+		back(t, root, left, "")
+	})
+	t.Run("owned now", func(t *testing.T) {
+		t.Parallel()
+		root, left := setup(t, "a", "b", "c")
+		dropTask(t, root, "b")
+		edit(t, taskFile("g", "a"), "owns:\n", "owns:\n  - b_test.sh\n")(root)
+		back(t, root, left, "")
+	})
+	t.Run("no approval", func(t *testing.T) {
+		t.Parallel()
+		root, left := setup(t, "a", "b", "c")
+		if err := opened(root).RemoveApproval(); err != nil {
+			t.Fatal(err)
+		}
+		dropTask(t, root, "b")
+		back(t, root, left, ", though no approval is left to say that it was listed")
+	})
+	for name, change := range map[string]func(t *testing.T, root string){
+		"deleted by the person too": func(t *testing.T, root string) {
+			git(t, root, "rm", "-q", "b_test.sh")
+			git(t, root, "commit", "-qm", "gone")
+		},
+		"of no task": func(t *testing.T, root string) {
+			commitOnBranch(t, root, func(dir string) { os.Remove(filepath.Join(dir, "base.txt")) })
+		},
+		"by another ref": func(t *testing.T, root string) {
+			dir := filepath.Join(t.TempDir(), "at")
+			git(t, root, "worktree", "add", "-q", "--detach", dir, approvedRef("g"))
+			shellOut(t, dir, "echo >> a_test.sh; git add -A; git -c user.name=T -c user.email=t@example.com commit -qm forged; git update-ref "+approvedRef("g")+" HEAD")
+		},
+	} {
+		t.Run("not "+name, func(t *testing.T) {
+			t.Parallel()
+			root, _ := setup(t, "a", "b", "c")
+			dropTask(t, root, "b")
+			gone := "b_test.sh"
+			if name == "of no task" {
+				gone = "base.txt"
+			}
+			change(t, root)
+			out := mustApprove(t, root)
+			wantAll(t, held(t, out), "WARNING: ", "  removed: "+gone+"\n")
+			lacks(t, out, "  "+gone+": the version of")
+			if slices.Contains(onBranch(t, root), gone) {
+				t.Errorf("%s is back", gone)
+			}
+		})
+	}
+}
+
 // Its work is on the branch, and nothing would check it any more.
 func TestApproveLarge_AcceptedRemoved(t *testing.T) {
 	t.Parallel()
