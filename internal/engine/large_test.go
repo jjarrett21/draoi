@@ -914,7 +914,8 @@ func TestLarge_CutOffIsNotNowhere(t *testing.T) {
 	}
 }
 
-// b's last agent uses up a part of the money, and by then a has spent the rest.
+// b's last agent uses up a part of the money, and by then a has spent the rest and joined. No
+// lane may wait for money then: it would end the run first, and b would only be stopped.
 func TestLarge_CutOffWithTheMoneyGone(t *testing.T) {
 	t.Parallel()
 	t.Run("builder", func(t *testing.T) {
@@ -948,12 +949,14 @@ func TestLarge_CutOffWithTheMoneyGone(t *testing.T) {
 		c := &squad{scripts: map[string][]string{
 			"a":        {"touch " + dir + "/a-here; wait_for " + dir + "/b-second\n" + makes("a")},
 			"b":        {"wait_for " + dir + "/a-here", makes("b")},
-			"b review": {"true", "touch " + dir + "/b-second; wait_for " + saved(root, "a", 1, "review.md")},
+			"b review": {"true", "touch " + dir + "/b-second; wait_for " + dir + "/a-Done"},
 			"a review": {finds(t)},
 		}}
 		c.cost = s.by(func(who string, n int, share float64) (float64, error) {
 			switch {
 			case who == "a":
+				return 1, nil
+			case who == "a review": // all that is free
 				return share, nil
 			case who == "b":
 				return 0.25, nil
@@ -964,6 +967,7 @@ func TestLarge_CutOffWithTheMoneyGone(t *testing.T) {
 		})
 		outcome, _, err := runLarge(t, context.Background(), root, dir, c)
 		endsAs(t, outcome, OutOfBudget, err)
+		sound(t, root, "a")
 		if st := taskState(t, root, "b"); st.Status != store.Verifying || st.Counted != 0 || !st.OverLimit || c.starts("b review") != 2 {
 			t.Errorf("b: %+v, %d reviews", st, c.starts("b review"))
 		}
