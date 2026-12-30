@@ -39,7 +39,7 @@ func (b *bytewise) Write(p []byte) (int, error) {
 func TestTerminal_SaysWholeLines(t *testing.T) {
 	t.Parallel()
 	var out bytewise
-	r := &run{out: &terminal{out: &out}}
+	r := &run{whole: &whole{out: &terminal{out: &out}}}
 	together(8, func(i int) {
 		for range 50 {
 			r.say("one of %d\ntwo of %d", i, i)

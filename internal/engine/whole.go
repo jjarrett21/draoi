@@ -11,7 +11,43 @@ import (
 	"github.com/jjarrett21/draoi/internal/agent"
 	"github.com/jjarrett21/draoi/internal/contract"
 	"github.com/jjarrett21/draoi/internal/gitx"
+	"github.com/jjarrett21/draoi/internal/store"
 )
+
+// whole is what a run has once for its goal, however many tasks it works on. While they are
+// worked on, only out, branch, purse and rec change. The first three have locks of their own.
+// shortcut: rec has none, though each save of a task writes it; add one before two tasks run
+// at once.
+type whole struct {
+	limits limits
+	repo   gitx.Repo
+	s      *store.Store
+	build  Builder
+	out    *terminal
+	branch *branch
+	purse  *purse
+	// Reads the personal config afresh. An agent can write to that file, so it is
+	// used only where it gives the approved agents.
+	personal func() (contract.Personal, error)
+
+	// From one copy of the files, verified against the approval.
+	g      contract.Goal
+	cfg    contract.Config
+	agents contract.Setup
+	dogma  []byte
+
+	approval store.Approval
+	saved    store.Seen       // the approval file as this run loaded it
+	atStart  map[string]other // the other goals, before anything ran
+	config   contract.Seen    // the personal config, before anything ran
+	settings string           // git's settings before anything untrusted ran
+	rec      store.Record
+	recorded bool // where HEAD was is in rec
+
+	warnings []string // of other goals
+	headNote string   // that HEAD moved, or ""
+	confNote string   // that the personal config changed, or ""
+}
 
 // terminal is where a run tells the person how it goes. Several tasks can use it at once.
 type terminal struct {

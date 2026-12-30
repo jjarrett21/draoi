@@ -44,7 +44,7 @@ func Waive(ctx context.Context, root, goalID, findingID string, in io.Reader, ou
 		return err
 	}
 	defer unlock()
-	r := &run{limits: standard(), repo: repo, s: s, g: g, purse: newPurse(standard(), g)}
+	r := &run{whole: &whole{limits: standard(), repo: repo, s: s, g: g, purse: newPurse(standard(), g)}}
 	if r.approval, err = s.LoadApproval(); err != nil {
 		return err
 	}

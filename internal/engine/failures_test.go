@@ -1310,7 +1310,7 @@ func TestWarnOthers_StopsOnCancel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	var out strings.Builder
-	r := &run{repo: gitx.Repo{Root: root}, s: opened(root), g: contract.Goal{ID: "g"}, out: &terminal{out: &out}}
+	r := &whole{repo: gitx.Repo{Root: root}, s: opened(root), g: contract.Goal{ID: "g"}, out: &terminal{out: &out}}
 	began := time.Now()
 	r.warnOthers(ctx)
 	if took := time.Since(began); took > 5*time.Second {
@@ -1325,7 +1325,7 @@ func TestWarnOthers_StopsOnCancel(t *testing.T) {
 func TestRun_SettingsAreReadOnceAfterAProcess(t *testing.T) {
 	t.Parallel()
 	root := approved(t, goal{}, good)
-	r := &run{repo: gitx.Repo{Root: root}, s: opened(root), task: contract.Task{ID: "t"}}
+	r := &run{whole: &whole{repo: gitx.Repo{Root: root}, s: opened(root)}, task: contract.Task{ID: "t"}}
 	var err error
 	if r.settings, err = r.repo.SettingsFingerprint(); err != nil {
 		t.Fatal(err)

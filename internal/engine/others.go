@@ -35,12 +35,12 @@ func replaced(path string) bool {
 
 // others reads every other goal under .draoi/goals, and those in known. It
 // returns nil if ctx ended first.
-func (r *run) others(ctx context.Context, known map[string]other) map[string]other {
+func (w *whole) others(ctx context.Context, known map[string]other) map[string]other {
 	var names []string
 	for goal := range known {
 		names = append(names, goal)
 	}
-	goals := filepath.Join(r.repo.Root, ".draoi", "goals")
+	goals := filepath.Join(w.repo.Root, ".draoi", "goals")
 	// Never waits, even if a pipe is where the folder was. A failure loses
 	// nothing: those in known are read anyway.
 	entries, _ := safefile.ReadDir(goals)
@@ -52,14 +52,14 @@ func (r *run) others(ctx context.Context, known map[string]other) map[string]oth
 	}
 	found := map[string]other{}
 	for _, goal := range names {
-		if goal == r.g.ID || !contract.ValidName(goal) {
+		if goal == w.g.ID || !contract.ValidName(goal) {
 			continue
 		}
 		if ctx.Err() != nil {
 			return nil
 		}
-		approval := r.s.Goal(goal).SeeApproval()
-		tip, err := r.repo.Resolve("refs/heads/draoi/" + goal)
+		approval := w.s.Goal(goal).SeeApproval()
+		tip, err := w.repo.Resolve("refs/heads/draoi/" + goal)
 		if ctx.Err() != nil {
 			return nil // an interrupt also reaches git
 		}
@@ -70,12 +70,12 @@ func (r *run) others(ctx context.Context, known map[string]other) map[string]oth
 
 // warnOthers says which other goals changed since the run started. Nothing is
 // removed: the person may have been working on them.
-func (r *run) warnOthers(ctx context.Context) {
+func (w *whole) warnOthers(ctx context.Context) {
 	warn := func(warning string) {
-		r.warnings = append(r.warnings, warning)
-		r.out.say("warning: %s", warning)
+		w.warnings = append(w.warnings, warning)
+		w.out.say("warning: %s", warning)
 	}
-	now := r.others(ctx, r.atStart)
+	now := w.others(ctx, w.atStart)
 	if now == nil {
 		warn("the run was stopped, so other goals were not compared with what they were when it started.")
 		return
@@ -86,7 +86,7 @@ func (r *run) warnOthers(ctx context.Context) {
 	}
 	slices.Sort(goals)
 	for _, goal := range goals {
-		if now[goal].same(r.atStart[goal]) {
+		if now[goal].same(w.atStart[goal]) {
 			continue
 		}
 		warn(fmt.Sprintf("goal %s: its approval or branch draoi/%s changed while this run was going. Unless you did that yourself, read its files and approve it again before you run it.", goal, goal))

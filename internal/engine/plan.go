@@ -155,7 +155,7 @@ func planWithin(ctx context.Context, l limits, root string, req PlanRequest, per
 	if err != nil {
 		return err
 	}
-	goals := &run{repo: r, s: s, out: &terminal{out: out}}
+	goals := &whole{repo: r, s: s, out: &terminal{out: out}}
 	if goals.atStart = goals.others(ctx, nil); goals.atStart == nil {
 		return ctx.Err()
 	}

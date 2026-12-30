@@ -180,7 +180,7 @@ func Approve(ctx context.Context, root, goalID string, personal contract.Persona
 		fmt.Fprintln(&shown, "\nwarning: the accepted work has no review on record. If its check still passes, a yes accepts it without one.")
 	}
 	// The state, approval and evidence as they are before anything runs.
-	was := &run{limits: standard(), repo: r, s: s, g: g, cfg: cfg, task: task, st: state, reviews: reviews, purse: newPurse(standard(), g)}
+	was := &run{whole: &whole{limits: standard(), repo: r, s: s, g: g, cfg: cfg, purse: newPurse(standard(), g)}, task: task, st: state, reviews: reviews}
 	was.purse.earlier(state.ElapsedSec, state.CostUSD)
 	work, why := was.finished(files, removed, old, modes)
 	if work != "" || why != "" {

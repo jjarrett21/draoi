@@ -52,24 +52,11 @@ func standard() limits {
 // Builder makes an approved agent ready to run; agent.New is one.
 type Builder func(contract.Agent) (agent.Agent, error)
 
-// run is one Run. What it holds in memory is the truth: an agent can write to
-// the user's .draoi, so nothing saved there is read back once one has run.
+// run is one task of a Run. What it and whole hold in memory is the truth: an agent can
+// write to the user's .draoi, so nothing saved there is read back once one has run.
 type run struct {
-	limits limits
-	repo   gitx.Repo
-	s      *store.Store
-	build  Builder
-	out    *terminal
-	// Reads the personal config afresh. An agent can write to that file, so it is
-	// used only where it gives the approved agents.
-	personal func() (contract.Personal, error)
-
-	// From one copy of the files, verified against the approval.
-	g      contract.Goal
-	cfg    contract.Config
-	agents contract.Setup
-	task   contract.Task
-	dogma  []byte
+	*whole
+	task contract.Task
 
 	// What the task's work builds on, and what its commits have to hold of the goal: the
 	// hash of view, which has only the proof that is there. view is for gate.Check alone.
@@ -77,20 +64,11 @@ type run struct {
 	hash string
 	view contract.Goal
 
-	approval store.Approval
-	saved    store.Seen       // the approval file as this run loaded it
-	atStart  map[string]other // the other goals, before anything ran
-	config   contract.Seen    // the personal config, before anything ran
-	warnings []string
-	ran      bool // setup, an agent or a check may have run
-	branch   *branch
-	st       store.TaskState
-	rec      store.Record
-	reviews  store.Reviews // unless GOAL.md turns review off
-	settings string        // git's settings before anything untrusted ran
-	looked   bool          // lookErr is what unchanged found since the last process
-	lookErr  error
-	purse    *purse
+	st      store.TaskState
+	reviews store.Reviews // unless GOAL.md turns review off
+	ran     bool          // setup, an agent or a check may have run
+	looked  bool          // lookErr is what unchanged found since the last process
+	lookErr error
 
 	moved    bool              // the goal branch holds passing work: the task is not pending again
 	proven   bool              // an attempt's commit passed its check and failed no gate since: the task is not pending again
@@ -105,9 +83,6 @@ type run struct {
 	judging  bool              // a resume is judging an attempt that approving would drop
 	dir      string            // the current attempt's worktree, which may be gone
 	limit    string            // the GOAL.md limit that ended the run
-	recorded bool              // where HEAD was is in rec
-	headNote string            // that HEAD moved, or ""
-	confNote string            // that the personal config changed, or ""
 	note     string            // what an earlier run left that the report should mention
 
 	checks    []checked
@@ -151,7 +126,8 @@ func runWithin(ctx context.Context, l limits, root, goalID string, personal func
 	}
 	defer unlock()
 
-	r := &run{limits: l, repo: repo, s: s, build: build, personal: personal, out: &terminal{out: out}, g: g, cfg: cfg, task: g.Tasks[0], branch: &branch{repo: repo, goal: goalID}, purse: newPurse(l, g)}
+	w := &whole{limits: l, repo: repo, s: s, build: build, personal: personal, out: &terminal{out: out}, g: g, cfg: cfg, branch: &branch{repo: repo, goal: goalID}, purse: newPurse(l, g)}
+	r := &run{whole: w, task: g.Tasks[0]}
 	// An old report must not outlive a run that dies before writing its own.
 	if err := os.Remove(s.ReportPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
@@ -180,6 +156,7 @@ func runWithin(ctx context.Context, l limits, root, goalID string, personal func
 	return outcome, err
 }
 
+// do has the goal's one task worked on, and then looks at what that did to the rest.
 func (r *run) do(ctx context.Context) (Outcome, error) {
 	outcome, err := r.proceed(ctx)
 	if err != nil && r.judging && ctx.Err() == nil && !gitx.Interrupted(err) {
@@ -188,33 +165,14 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 	written := true // back from memory, all that a later run believes
 	// Here, so that every way out of the run goes through it.
 	if r.ran {
-		if !errors.Is(err, ErrVoided) {
-			if ok, stopped := r.intact(); !ok {
-				outcome, err = "", r.void(err)
-			} else if stopped != nil {
-				outcome, err = "", errors.Join(err, stopped)
-			}
-		}
-		// Only now that the approval is gone: git can be made to wait.
-		if errors.Is(err, ErrVoided) && !errors.Is(err, errMoved) {
-			if stray := r.branch.stayed(); !gitx.Interrupted(stray) {
-				err = errors.Join(err, stray)
-			}
-		}
+		outcome, err = r.sealed(outcome, err)
 		if kerr := r.keep(); kerr != nil {
 			outcome, err, written = "", errors.Join(err, kerr), false
 		}
-		if r.confNote = configNote(r.config, "this run"); r.confNote != "" {
-			r.out.say("warning: %s", r.confNote)
-		}
-		r.warnOthers(ctx) // after the approval is safe: looking at other goals can be slow
+		r.lookAround(ctx) // after the approval is safe: looking at other goals can be slow
 	}
 	if r.recorded {
-		if r.headNote = headNote(r.repo, r.g, r.cfg, noted(r.rec, r.repo.Root)); r.headNote == "" {
-			note(r.rec, r.repo.Root, headAt{})
-		} else {
-			r.out.say("warning: %s", r.headNote)
-		}
+		r.lookAtHead()
 		// From memory, after every process: an agent can write to the saved record.
 		serr := r.save()
 		if !r.g.ReviewOff {
@@ -224,16 +182,72 @@ func (r *run) do(ctx context.Context) (Outcome, error) {
 			outcome, err, written = "", errors.Join(err, serr), false
 		}
 	}
-	// Last, as without the fingerprint the next run takes this one for a clean end. It
-	// stays while a process may be left, or the settings are not what they were: the next
-	// run then refuses them.
-	if written && !r.stray && r.st.Settings != "" && r.st.Settings == r.settings && r.st.PID == 0 && r.st.LeftPID == 0 && r.unchanged() == nil {
-		r.st.Settings = ""
-		if serr := r.save(); serr != nil {
+	if written {
+		if serr := r.endClean(); serr != nil {
 			outcome, err = "", errors.Join(err, serr)
 		}
 	}
 	return outcome, err
+}
+
+// sealed voids the approval if it or the goal branch is not as this run left it. It returns
+// how the run then ends, which is outcome and err if all is well.
+func (w *whole) sealed(outcome Outcome, err error) (Outcome, error) {
+	if !errors.Is(err, ErrVoided) {
+		if ok, stopped := w.intact(); !ok {
+			outcome, err = "", w.void(err)
+		} else if stopped != nil {
+			outcome, err = "", errors.Join(err, stopped)
+		}
+	}
+	// Only now that the approval is gone: git can be made to wait.
+	if errors.Is(err, ErrVoided) && !errors.Is(err, errMoved) {
+		if stray := w.branch.stayed(); !gitx.Interrupted(stray) {
+			err = errors.Join(err, stray)
+		}
+	}
+	return outcome, err
+}
+
+// lookAround warns of what changed outside the goal while the run was going.
+func (w *whole) lookAround(ctx context.Context) {
+	if w.confNote = configNote(w.config, "this run"); w.confNote != "" {
+		w.out.say("warning: %s", w.confNote)
+	}
+	w.warnOthers(ctx)
+}
+
+// recordHead notes where HEAD is, unless an earlier run's note still stands.
+func (w *whole) recordHead() error {
+	if noted(w.rec, w.repo.Root) == (headAt{}) {
+		at, err := seeHead(w.repo)
+		if err != nil {
+			return err
+		}
+		note(w.rec, w.repo.Root, at)
+	}
+	w.recorded = true
+	return nil
+}
+
+// lookAtHead warns if HEAD moved, and else forgets where it was.
+func (w *whole) lookAtHead() {
+	if w.headNote = headNote(w.repo, w.g, w.cfg, noted(w.rec, w.repo.Root)); w.headNote == "" {
+		note(w.rec, w.repo.Root, headAt{})
+	} else {
+		w.out.say("warning: %s", w.headNote)
+	}
+}
+
+// endClean takes git's settings off the task's state, once all else is saved, as without
+// the fingerprint the next run takes this one for a clean end. It stays while a process may
+// be left, or the settings are not what they were: the next run then refuses them.
+func (r *run) endClean() error {
+	if r.stray || r.st.Settings == "" || r.st.Settings != r.settings || r.st.PID != 0 || r.st.LeftPID != 0 || r.unchanged() != nil {
+		return nil
+	}
+	r.st.Settings = ""
+	return r.save()
 }
 
 // keep writes back from memory what agents and checks can have changed: the refs of
@@ -346,17 +360,17 @@ func (r *run) remember() error {
 // intact reports whether the goal branch is where this run left it and the
 // approval file is what it loaded. What cannot be read is not intact, except that
 // stopped is set if only an interrupt kept git from reading the branch.
-func (r *run) intact() (ok bool, stopped error) {
-	at, tip, err := r.branch.look()
+func (w *whole) intact() (ok bool, stopped error) {
+	at, tip, err := w.branch.look()
 	if gitx.Interrupted(err) {
 		stopped = err
 	}
-	return (stopped != nil || err == nil && at == tip) && r.s.SeeApproval().Same(r.saved), stopped
+	return (stopped != nil || err == nil && at == tip) && w.s.SeeApproval().Same(w.saved), stopped
 }
 
 // void removes the approval, which can no longer be trusted, and returns cause
 // with the reason added.
-func (r *run) void(cause error) error { return void(r.s, r.g.ID, cause) }
+func (w *whole) void(cause error) error { return void(w.s, w.g.ID, cause) }
 
 func void(s *store.Store, goalID string, cause error) error {
 	what := fmt.Sprintf("something changed the approval or branch draoi/%s since Draoi last looked", goalID)
@@ -383,50 +397,16 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	if err := stopLeftover(&r.st, r.say); err != nil {
 		return "", err
 	}
-	if r.rec, err = r.s.LoadRecord(); err != nil {
-		return "", err
-	}
-	if err := r.repo.PruneWorktrees(); err != nil {
-		return "", fmt.Errorf("%w: remove stale worktrees: %w", gate.ErrEnvironment, err)
-	}
-	if r.atStart = r.others(ctx, nil); r.atStart == nil {
-		return "", ctx.Err()
-	}
-	p, _ := r.personal() // what is wrong with it is said below
-	r.config = p.See()
-	if r.approval, err = r.s.LoadApproval(); err != nil {
-		if errors.Is(err, store.ErrNotApproved) { // say now what approving would find
-			if _, _, rerr := r.resolved(r.cfg); rerr != nil {
-				err = errors.Join(err, rerr)
-			}
-		}
-		return "", err
-	}
-	if r.saved = r.s.SeeApproval(); r.saved.Err != nil {
-		return "", r.saved.Err
-	}
-	g, cfg, dogma, err := r.verified()
+	err = r.begin(ctx)
+	r.task = r.g.Tasks[0] // also for the report of a run that ends here
 	if err != nil {
 		return "", err
 	}
-	r.g, r.cfg, r.task, r.dogma = g, cfg, g.Tasks[0], dogma
-	r.purse.bound(g)
 	r.alone()
-	if r.agents, err = r.approved(r.cfg); err != nil {
+	used, err := r.recall()
+	if err != nil {
 		return "", err
 	}
-	used := []contract.Agent{r.agents.Build, r.agents.Takeover}
-	if r.st.Takeover {
-		used = used[1:]
-	}
-	if !r.g.ReviewOff {
-		used = append(used, r.agents.Review)
-		if r.reviews, err = r.s.LoadReviews(r.task.ID); err != nil {
-			return "", err
-		}
-	}
-	settle(&r.st, r.reviews)
-	r.say("%s", unset(r.cfg, used...))
 	again := fmt.Sprintf("run \"draoi approve %s\"", r.g.ID)
 	if err := r.branch.find(); err != nil {
 		return "", needsApproval{fmt.Errorf("branch draoi/%s: %w: %s", r.g.ID, err, again)}
@@ -455,14 +435,9 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	// Saved before any process starts, so that a kill cannot lose them. What an
 	// earlier run left stands until an approval.
 	r.st.Settings = r.settings
-	if noted(r.rec, r.repo.Root) == (headAt{}) {
-		at, err := seeHead(r.repo)
-		if err != nil {
-			return "", err
-		}
-		note(r.rec, r.repo.Root, at)
+	if err := r.recordHead(); err != nil {
+		return "", err
 	}
-	r.recorded = true
 	if err := r.save(); err != nil {
 		return "", err
 	}
@@ -523,7 +498,67 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	} else if at != "" {
 		return "", fmt.Errorf("branch draoi/%s is checked out in %s: switch that folder to another branch", r.g.ID, name(at))
 	}
-	outcome, err := r.work(ctx)
+	return r.work(ctx)
+}
+
+// begin reads all that a run needs once for its goal, before anything has run, and requires
+// it to be what was approved.
+func (w *whole) begin(ctx context.Context) error {
+	var err error
+	if w.rec, err = w.s.LoadRecord(); err != nil {
+		return err
+	}
+	if err := w.repo.PruneWorktrees(); err != nil {
+		return fmt.Errorf("%w: remove stale worktrees: %w", gate.ErrEnvironment, err)
+	}
+	if w.atStart = w.others(ctx, nil); w.atStart == nil {
+		return ctx.Err()
+	}
+	p, _ := w.personal() // what is wrong with it is said below
+	w.config = p.See()
+	if w.approval, err = w.s.LoadApproval(); err != nil {
+		if errors.Is(err, store.ErrNotApproved) { // say now what approving would find
+			if _, _, rerr := w.resolved(w.cfg); rerr != nil {
+				err = errors.Join(err, rerr)
+			}
+		}
+		return err
+	}
+	if w.saved = w.s.SeeApproval(); w.saved.Err != nil {
+		return w.saved.Err
+	}
+	g, cfg, dogma, err := w.verified()
+	if err != nil {
+		return err
+	}
+	w.g, w.cfg, w.dogma = g, cfg, dogma
+	w.purse.bound(g)
+	w.agents, err = w.approved(w.cfg)
+	return err
+}
+
+// recall reads the task's reviews and brings its state up to date with them. It returns the
+// agents that the task can still need.
+func (r *run) recall() (used []contract.Agent, err error) {
+	used = []contract.Agent{r.agents.Build, r.agents.Takeover}
+	if r.st.Takeover {
+		used = used[1:]
+	}
+	if !r.g.ReviewOff {
+		used = append(used, r.agents.Review)
+		if r.reviews, err = r.s.LoadReviews(r.task.ID); err != nil {
+			return nil, err
+		}
+	}
+	settle(&r.st, r.reviews)
+	r.say("%s", unset(r.cfg, used...))
+	return used, nil
+}
+
+// work runs attempts until one decides the outcome. If it is stopped before one passed its
+// checks, the task is pending again.
+func (r *run) work(ctx context.Context) (Outcome, error) {
+	outcome, err := r.attempts(ctx)
 	if err != nil && !r.moved && !r.proven {
 		// Nothing is counted against the task for a run that stopped. A PID is
 		// still recorded only if its processes may be alive.
@@ -533,8 +568,7 @@ func (r *run) proceed(ctx context.Context) (Outcome, error) {
 	return outcome, err
 }
 
-// work runs attempts until one decides the outcome.
-func (r *run) work(ctx context.Context) (Outcome, error) {
+func (r *run) attempts(ctx context.Context) (Outcome, error) {
 	if r.st.Counted == 0 {
 		if limit, why := r.purse.spent(); limit != "" {
 			return r.outOf(limit, why)
@@ -555,16 +589,16 @@ func (r *run) alone() { r.base, r.hash, r.view = r.approval.BaseCommit, r.approv
 
 // verified takes one private copy of the goal's files, parses and hashes that
 // copy, and requires it to be what was approved.
-func (r *run) verified() (contract.Goal, contract.Config, []byte, error) {
+func (w *whole) verified() (contract.Goal, contract.Config, []byte, error) {
 	var g contract.Goal
 	var cfg contract.Config
 	var hash string
 	var dogma []byte
-	files, err := readContract(r.repo.Root, r.g)
+	files, err := readContract(w.repo.Root, w.g)
 	if err == nil {
-		g, cfg, hash, err = parse(files, r.g.ID)
+		g, cfg, hash, err = parse(files, w.g.ID)
 	}
-	if err == nil && hash == r.approval.Hash {
+	if err == nil && hash == w.approval.Hash {
 		for _, f := range files {
 			if f.path == ".draoi/DOGMA.md" {
 				dogma = f.data
@@ -572,12 +606,12 @@ func (r *run) verified() (contract.Goal, contract.Config, []byte, error) {
 		}
 		return g, cfg, dogma, nil
 	}
-	err = errors.Join(fmt.Errorf("the goal's files changed since approval: run \"draoi approve %s\"", r.g.ID), err)
+	err = errors.Join(fmt.Errorf("the goal's files changed since approval: run \"draoi approve %s\"", w.g.ID), err)
 	return g, cfg, nil, needsApproval{err}
 }
 
-func (r *run) resolved(cfg contract.Config) (contract.Setup, string, error) {
-	p, err := r.personal()
+func (w *whole) resolved(cfg contract.Config) (contract.Setup, string, error) {
+	p, err := w.personal()
 	if err != nil {
 		return contract.Setup{}, "", err
 	}
@@ -589,10 +623,10 @@ const otherAgents = "the agents changed since approval, or this version of Draoi
 
 // approved returns the agents of cfg and the personal config, and requires them to
 // be those that were approved.
-func (r *run) approved(cfg contract.Config) (contract.Setup, error) {
-	setup, hash, err := r.resolved(cfg)
-	if err != nil || hash != r.approval.Setup {
-		err = errors.Join(fmt.Errorf("%s: run \"draoi approve %s\"", otherAgents, r.g.ID), err)
+func (w *whole) approved(cfg contract.Config) (contract.Setup, error) {
+	setup, hash, err := w.resolved(cfg)
+	if err != nil || hash != w.approval.Setup {
+		err = errors.Join(fmt.Errorf("%s: run \"draoi approve %s\"", otherAgents, w.g.ID), err)
 		return contract.Setup{}, needsApproval{err}
 	}
 	return setup, nil
@@ -600,10 +634,10 @@ func (r *run) approved(cfg contract.Config) (contract.Setup, error) {
 
 // unedited requires the checkout and the personal config to still hold what was
 // approved. Nothing read here is adopted.
-func (r *run) unedited() error {
-	_, _, _, err := r.verified()
+func (w *whole) unedited() error {
+	_, _, _, err := w.verified()
 	if err == nil {
-		_, err = r.approved(r.cfg)
+		_, err = w.approved(w.cfg)
 	}
 	return err
 }
