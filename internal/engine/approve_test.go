@@ -89,8 +89,10 @@ func TestMain(m *testing.M) {
 		// A run saves its state to the disk dozens of times, and the disk does that for one
 		// test at a time: past 8 at once, each only waits longer.
 		flag.Parse()
-		if p := flag.Lookup("test.parallel"); p.Value.String() == p.DefValue && runtime.GOMAXPROCS(0) > 8 {
-			p.Value.Set("8")
+		asked := false
+		flag.Visit(func(f *flag.Flag) { asked = asked || f.Name == "test.parallel" })
+		if !asked && runtime.GOMAXPROCS(0) > 8 {
+			flag.Set("test.parallel", "8")
 		}
 		return m.Run()
 	}())
@@ -1321,7 +1323,6 @@ func TestApprove_ShowsRisky(t *testing.T) {
 	}
 }
 
-// Not parallel, because it changes the limit of goals.
 func TestApprove_AfterLimit(t *testing.T) {
 	t.Parallel()
 	const (

@@ -1037,7 +1037,6 @@ func finished(t *testing.T, builds ...string) (root string, fix func()) {
 func TestRun_GitGoesWrongOnce(t *testing.T) {
 	t.Parallel()
 	for name, fault := range faults {
-		// Where it happens does not depend on how git fails, so each place gets one fault.
 		t.Run(name+"/verifying", func(t *testing.T) {
 			t.Parallel()
 			root, fix := finished(t, good)
@@ -1051,8 +1050,8 @@ func TestRun_GitGoesWrongOnce(t *testing.T) {
 			}
 			wantRun(t, root, Accepted, 0, 0, 1)
 		})
-		if name != "fails" {
-			continue
+		if name == "slow" {
+			continue // an error like that of "fails"; to fail quietly can read as "no such ref"
 		}
 		t.Run(name+"/last counted", func(t *testing.T) {
 			t.Parallel()

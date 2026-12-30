@@ -342,15 +342,44 @@ func TestFailureForgedApprovalThenAHang(t *testing.T) {
 	if ws := cmd.ProcessState.Sys().(syscall.WaitStatus); !ws.Signaled() {
 		t.Fatalf("the run did not hang: %s", cmd.ProcessState)
 	}
-	// Lets the git that Draoi left behind finish.
-	if f, err := os.OpenFile(config, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-		f.Close()
-	}
-	if err := os.Rename(config+".aside", config); err != nil {
-		t.Fatal(err)
-	}
+	unpipe(t, config)
 	wantExit(t, draoi(t, root, "run", "g"), 2, "not approved")
 	notApproved(t, root)
+}
+
+// unpipe puts config back, which is aside, and lets a git go that waits on the pipe in
+// its place. git opens the file several times, so the pipe has to be gone first.
+func unpipe(t *testing.T, config string) {
+	t.Helper()
+	pipe := config + ".pipe"
+	if err := errors.Join(os.Rename(config, pipe), os.Rename(config+".aside", config)); err != nil {
+		t.Fatal(err)
+	}
+	for began := time.Now(); time.Since(began) < 2*time.Minute; time.Sleep(10 * time.Millisecond) {
+		f, err := os.OpenFile(pipe, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if errors.Is(err, syscall.ENXIO) { // nobody reads it
+			return
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+	}
+	t.Fatal("a process still reads the pipe")
+}
+
+// waitsOnGit reports whether the process pid has a git running.
+func waitsOnGit(t *testing.T, pid int) bool {
+	t.Helper()
+	out, err := exec.Command("ps", "-A", "-o", "ppid=,comm=").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if f := strings.Fields(line); len(f) == 2 && f[0] == fmt.Sprint(pid) && filepath.Base(f[1]) == "git" {
+			return true
+		}
+	}
+	return false
 }
 
 // ends runs cmd and fails if it takes more than two minutes.
@@ -449,23 +478,19 @@ func TestFailureApprovalIsALog(t *testing.T) {
 				t.Fatal(err)
 			}
 			for began := time.Now(); ; time.Sleep(10 * time.Millisecond) {
-				if _, err := os.Stat(hung); err == nil {
+				// Draoi runs no git beside setup, so this one came after it and waits on the pipe.
+				if _, err := os.Stat(hung); err == nil && waitsOnGit(t, cmd.Process.Pid) {
 					break
 				}
 				if time.Since(began) > 2*time.Minute {
 					cmd.Process.Kill()
-					t.Fatal("the attack did not run")
+					cmd.Wait()
+					t.Fatal("Draoi did not come to wait on git after the attack")
 				}
 			}
-			time.Sleep(3 * time.Second) // for what Draoi does before it waits on git
 			cmd.Process.Kill()
 			cmd.Wait()
-			if f, err := os.OpenFile(config, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-				f.Close() // lets the git that Draoi left behind finish
-			}
-			if err := os.Rename(config+".aside", config); err != nil {
-				t.Fatal(err)
-			}
+			unpipe(t, config)
 			mustNotAccept(t, root)
 		})
 	}
@@ -947,22 +972,22 @@ func gone(t *testing.T, file string) {
 
 func alive(pid int) bool { _, err := proc.StartTime(pid); return err == nil }
 
-// Time passes here. In 10 seconds even a busy machine starts a shell.
+// Time passes here. In 30 seconds even a busy machine starts a shell.
 func TestFailure10_Hangs(t *testing.T) {
 	t.Parallel()
 	t.Run("agent", func(t *testing.T) {
 		t.Parallel()
 		child := filepath.Join(t.TempDir(), "child")
 		root := approved(t, goal{front: "attempts: 1\n"}, good+" && "+hangs(child))
-		setLimits(root, func(l *limits) { l.attempt = always(10 * time.Second) })
-		blockedBy(t, root, 2, "the agent timed out after 10s")
+		setLimits(root, func(l *limits) { l.attempt = always(30 * time.Second) })
+		blockedBy(t, root, 2, "the agent timed out after 30s")
 		gone(t, child)
 	})
 	t.Run("check", func(t *testing.T) {
 		t.Parallel()
 		child := filepath.Join(t.TempDir(), "child")
 		root := approved(t, goal{proof: "if test -f src/done; then " + hangs(child) + "; fi\n" + proof, front: "attempts: 1\n"}, good)
-		setLimits(root, func(l *limits) { l.check = always(10 * time.Second) })
+		setLimits(root, func(l *limits) { l.check = always(30 * time.Second) })
 		blockedBy(t, root, 2, "the check timed out", "task check: timed out")
 		gone(t, child)
 	})

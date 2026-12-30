@@ -317,17 +317,22 @@ func TestCost_AnAttemptDidNotReport(t *testing.T) {
 	})
 	t.Run("interrupted", func(t *testing.T) {
 		t.Parallel()
-		root := approved(t, goal{}, "sleep 30")
+		marker := filepath.Join(t.TempDir(), "started")
+		root := approved(t, goal{}, "touch "+marker+"; sleep 300")
 		priced(t, root)
-		a := scripted(t, root)
-		run := a.fn
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		a.fn = func(c context.Context, r agent.Request) (agent.Result, error) {
-			time.AfterFunc(500*time.Millisecond, cancel)
-			return run(c, r)
-		}
-		if _, err := Run(ctx, root, "g", noPersonal, use(a), io.Discard); !errors.Is(err, context.Canceled) {
+		go func() {
+			for ; ctx.Err() == nil; time.Sleep(10 * time.Millisecond) {
+				if _, err := os.Stat(marker); err != nil {
+					continue
+				}
+				if st, _ := opened(root).LoadTask("t"); st.PID != 0 {
+					cancel()
+				}
+			}
+		}()
+		if _, err := Run(ctx, root, "g", noPersonal, use(scripted(t, root)), io.Discard); !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
 		wantAll(t, report(t, root), "Cost: at least $0.1000"+partly)
