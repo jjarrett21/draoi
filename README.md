@@ -439,7 +439,7 @@ Make add.sh print the sum of its two arguments.
 | `attempts` | 3 | For each task: failed attempts before the takeover, and again before the task is blocked. |
 | `attempt_minutes` | 30 | Time limit for one attempt or one try at a review. |
 | `check_minutes` | 10 | Time limit for setup, for each check and for each script of a finding. |
-| `goal_minutes` | 180 | Time spent running since approval, waiting for `uses` included. It cuts an agent short, or such a wait. A check runs on, but with several tasks, a limit that ends the run also stops the checks of other tasks. A task whose own check was stopped that way starts over after you raise the limit and approve. Work that had passed its check and review can still join: the report then says to run again first. |
+| `goal_minutes` | 180 | Time spent running since approval, waiting for `uses` included. It cuts an agent short, or such a wait. A check runs on, and with several tasks, work that has passed its check and review can still join. But no review can start: a task that lacks only that starts over after you raise the limit and approve. |
 | `budget_usd` | 0 (no limit) | Money limit in dollars, over all attempts and reviews of all tasks since approval, as reported by the agents. |
 
 | `config.json` key | Meaning |

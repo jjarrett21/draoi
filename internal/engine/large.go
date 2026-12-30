@@ -31,6 +31,10 @@ type team struct {
 
 	joining chan struct{} // holds one token while a lane joins
 
+	// What the agents of lanes run under. A limit ends it, with the limit's name as the cause,
+	// but not the checks and joins of other lanes.
+	forAgents context.Context
+
 	mu     sync.Mutex
 	joined store.Joined // List: the tasks whose work the tip has
 
@@ -434,10 +438,14 @@ func (t *team) ids(list []store.Join) []string {
 }
 
 // work starts a lane for each task whose turn it is, and waits for them until nothing more
-// can start. What ends the run stops all lanes. It returns the first cause.
+// can start. What ends the run stops all lanes, but a limit only their agents. It returns the
+// first cause.
 func (t *team) work(ctx context.Context) (Outcome, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	forAgents, stopAgents := context.WithCancelCause(ctx)
+	defer stopAgents(nil)
+	t.forAgents = forAgents
 	type end struct {
 		r       *run
 		outcome Outcome
@@ -513,7 +521,6 @@ func (t *team) work(ctx context.Context) (Outcome, error) {
 		running--
 		id := e.r.task.ID
 		t.fates[id] = stopped
-		ending := first != nil || t.limit != "" && limit == ""
 		switch {
 		case e.outcome == Accepted:
 			t.fates[id] = joined
@@ -526,10 +533,8 @@ func (t *team) work(ctx context.Context) (Outcome, error) {
 			if t.limit == "" && first == nil {
 				t.limit, t.why = e.r.limit, e.r.why
 			}
-			if limit == "" { // else no other lane runs
-				cancel()
-			}
-		case !ending:
+			stopAgents(errors.New(e.r.limit))
+		case first == nil:
 			first = e.err
 			if !echo(first) {
 				first = fmt.Errorf("task %s: %w", id, first)

@@ -618,8 +618,8 @@ func TestLarge_BaseWithoutWork(t *testing.T) {
 	lacks(t, out, "[b] The commit")
 }
 
-// The time is up while a, which is finished, joins. Approving now would drop its work, and a
-// run needs no agent to join it.
+// A run is stopped while a, which is finished, joins, and the time is up. Approving now would
+// drop its work, and a run needs no agent to join it.
 func TestLarge_FinishedAtTheLimit(t *testing.T) {
 	t.Parallel()
 	for _, review := range []string{"off", "on"} {
@@ -631,23 +631,29 @@ func TestLarge_FinishedAtTheLimit(t *testing.T) {
 				write(t, filepath.Join(root, "a_test.sh"), proofOf("a")+"if test -f b/done && ! test -f "+dir+"/free; then\n"+stays(dir, "check")+"fi\n")
 			})
 			setLimits(root, func(l *limits) { l.goal = until(dir + "/late") })
-			late := "wait_for " + dir + "/check-pid\ntouch " + dir + "/late\n"
 			one, two := aBug("one", ""), aBug("two", "")
 			one.File, two.File = "c/done", "c/done"
 			c := ab(map[string][]string{
 				"a":        {"wait_for " + dir + "/b-Done\n" + makes("a")},
 				"b":        {"wait_for " + dir + "/a-Attempt\n" + makes("b")},
-				"c":        {makes("c")},
-				"c review": {late + finds(t, one, two)},
+				"c":        {makes("c"), stays(dir, "c")},
+				"c review": {finds(t, one, two)},
 			})
 			if review == "off" {
-				c.scripts["c"] = []string{late}
+				c.scripts["c"] = c.scripts["c"][1:]
 			}
-			outcome, _, err := runLarge(t, context.Background(), root, dir, c)
-			endsAs(t, outcome, OutOfBudget, err)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() {
+				waitFor(t, dir+"/check-pid")
+				waitFor(t, dir+"/c-pid")
+				write(t, dir+"/late", "")
+				cancel()
+			}()
+			outcome, _, err := runLarge(t, ctx, root, dir, c)
+			endsAs(t, outcome, "", err)
 			sound(t, root, "b")
 			next := "Next: run \"draoi run g\" again first: the work of these tasks is finished, but not on branch draoi/g yet, and approving now would drop it: a. "
-			wantAll(t, report(t, root), next)
 			wantAll(t, status(t, root), "out of budget: goal_minutes is reached\n", next)
 			if review == "on" {
 				// It uses the limits of GOAL.md.

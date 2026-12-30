@@ -696,6 +696,110 @@ func TestLarge_MoneyGone(t *testing.T) {
 	wantAll(t, report(t, root), "Outcome: out_of_budget\nNext: raise budget_usd in GOAL.md", "the money limit budget_usd ($2.00) was reached")
 }
 
+// b reaches a limit while a's check runs and c's agent does. The agent is cut short, the check
+// is not, and no agent starts any more: not d's, which waits for a, nor a's reviewer.
+func TestLarge_LimitLeavesChecks(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []string{"goal_minutes", "budget_usd"} {
+		for _, review := range []string{"off", "on"} {
+			t.Run(limit+", review "+review, func(t *testing.T) {
+				t.Parallel()
+				var dir string
+				root, _ := large(t, map[string]string{"a": "", "b": "", "c": "", "d": afterA}, "budget_usd: 9\nreview: "+review+"\n", func(root string) {
+					dir = t.TempDir()
+					write(t, filepath.Join(root, "a_test.sh"), proofOf("a")+waitScript+"touch "+dir+"/a-checks\nwait_for "+dir+"/c-pid "+dir+"/b-the\n"+
+						"i=0; while kill -0 $(cat "+dir+"/c-pid) 2>/dev/null; do i=$((i+1)); [ $i -gt 6000 ] && exit 9; sleep 0.02; done\n")
+				})
+				late := "wait_for " + dir + "/a-checks " + dir + "/c-pid\n"
+				if limit == "goal_minutes" {
+					setLimits(root, func(l *limits) { l.goal = until(dir + "/late") })
+					late += "touch " + dir + "/late\n"
+				}
+				c := ab(map[string][]string{"b": {late}, "c": {stays(dir, "c")}, "d": {makes("d")}})
+				c.cost = func(who string, _ agent.Request) (agent.Result, error) {
+					if who == "b" && limit == "budget_usd" {
+						return agent.Result{CostUSD: 9, CostKnown: true}, nil
+					}
+					return agent.Result{CostUSD: 0.5, CostKnown: true}, nil
+				}
+				outcome, out, err := runLarge(t, context.Background(), root, dir, c)
+				endsAs(t, outcome, OutOfBudget, err)
+				stoppedClean(t, root, dir, "c")
+				if len(c.prompts) != 3 || c.starts("a") != 1 || c.starts("b") != 1 || c.starts("c") != 1 {
+					t.Errorf("agents started: %d of a, %d of b, %d of c, %d kinds", c.starts("a"), c.starts("b"), c.starts("c"), len(c.prompts))
+				}
+				lacks(t, out, "This went wrong too")
+				wantAll(t, out, "[c] the limit "+limit+" was reached before attempt 1 was done, which is not counted\n")
+				lacks(t, report(t, root), "went wrong")
+				rs := []string{report(t, root), status(t, root)}
+				if limit == "goal_minutes" { // status has the limit of GOAL.md too
+					wantAll(t, rs[1], "out of budget: goal_minutes is reached\n")
+				}
+				if review == "off" {
+					sound(t, root, "a")
+					for _, r := range rs {
+						wantAll(t, r, "Next: raise "+limit+" in GOAL.md", "What is done stays done: a. What starts again from nothing: ")
+					}
+					return
+				}
+				sound(t, root)
+				if a := taskState(t, root, "a"); a.Status != store.Verifying || a.Counted != 0 || !a.OverLimit {
+					t.Errorf("a: %+v", a)
+				}
+				for _, r := range rs {
+					wantAll(t, r, "Next: raise "+limit+" in GOAL.md", "What starts again from nothing: a, b, c, d")
+				}
+				again(t, root, OutOfBudget) // the check runs again, and ends at once
+				if a := taskState(t, root, "a"); a.Status != store.Verifying || a.Counted != 0 {
+					t.Errorf("a: %+v", a)
+				}
+				wantAll(t, mustApprove(t, root), "A yes starts these tasks over from the goal branch: a (1 attempts so far), ")
+				if a := taskState(t, root, "a"); a.Status != store.Pending {
+					t.Errorf("a after the approval: %+v", a)
+				}
+			})
+		}
+	}
+}
+
+// An agent that still waits for a name when a limit is reached does not get to start.
+func TestLarge_LimitEndsAnAgentsWait(t *testing.T) {
+	t.Parallel()
+	var dir string
+	root, runs := large(t, map[string]string{"a": "", "b": "", "c": usesLine("limit-wait")}, "budget_usd: 9\n", func(root string) {
+		dir = t.TempDir()
+		// Between c's first check and its agent, something else takes the name.
+		usesConfig(t, root, "if test -f c_test.sh; then "+ambush(dir)+"; fi")
+		write(t, filepath.Join(root, "c_test.sh"), "touch "+dir+"/arm\n"+proofOf("c"))
+	})
+	os.Remove(filepath.Join(dir, "arm")) // of the approval
+	free := make(chan func(), 1)
+	go func() {
+		defer close(free)
+		waitFor(t, filepath.Join(dir, "want"))
+		f, err := store.Use(context.Background(), []string{"limit-wait"}, func(string) {})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		free <- f
+		os.WriteFile(filepath.Join(dir, "held"), nil, 0o600)
+	}()
+	c := &squad{scripts: map[string][]string{"a": {stays(runs, "a")}, "b": {"wait_for " + runs + "/a-pid " + runs + "/c-Waiting"}, "c": {makes("c")}}}
+	c.cost = func(string, agent.Request) (agent.Result, error) {
+		return agent.Result{CostUSD: 9, CostKnown: true}, nil
+	}
+	outcome, _, err := runLarge(t, context.Background(), root, runs, c)
+	if f := <-free; f != nil {
+		f()
+	}
+	endsAs(t, outcome, OutOfBudget, err)
+	stoppedClean(t, root, runs, "a")
+	if st := taskState(t, root, "c"); c.starts("c") != 0 || st.Status != store.Pending || st.Counted != 0 {
+		t.Errorf("c started %d times: %+v", c.starts("c"), st)
+	}
+}
+
 func TestPurse_Shares(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

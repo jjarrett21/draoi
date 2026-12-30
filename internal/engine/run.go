@@ -927,16 +927,34 @@ func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log
 	if err != nil {
 		return agentEnd{}, err
 	}
-	budget, part, ok, err := r.purse.claim(ctx)
+	// In a lane, agents end also when another lane reaches a limit. All else goes on.
+	forAgents := ctx
+	if r.team != nil && r.team.forAgents != nil {
+		forAgents = r.team.forAgents
+	}
+	cut := func(err error) bool {
+		return ctx.Err() == nil && forAgents.Err() != nil && errors.Is(err, context.Canceled)
+	}
+	byOther := func() agentEnd {
+		limit := context.Cause(forAgents).Error()
+		return agentEnd{limit: limit, why: fmt.Sprintf("the limit %s was reached before %s was done, which is not counted", limit, what)}
+	}
+	budget, part, ok, err := r.purse.claim(forAgents)
+	if cut(err) {
+		return byOther(), nil
+	}
 	if err != nil {
 		return agentEnd{}, err
 	}
 	if !ok { // to the agent, no money left would read as no limit
 		return agentEnd{limit: "budget_usd", why: fmt.Sprintf("the money limit budget_usd ($%.2f) leaves nothing for %s", r.g.BudgetUSD, what)}, nil
 	}
-	free, err := r.hold(ctx, r.task.Uses)
+	free, err := r.hold(forAgents, r.task.Uses)
 	if err != nil {
 		r.purse.settle(budget, agent.Result{})
+		if cut(err) {
+			return byOther(), nil
+		}
 		if over, ok := waited(err); ok {
 			return agentEnd{limit: "goal_minutes", why: over.why}, nil
 		}
@@ -944,7 +962,7 @@ func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log
 	}
 	free = sync.OnceFunc(free)
 	defer free() // after a panic
-	watched, onStart, onEnd, done := r.watch(ctx, r.st.Status)
+	watched, onStart, onEnd, done := r.watch(forAgents, r.st.Status)
 	limit := r.limits.attempt(r.g)
 	left := r.left()
 	goalCut := left < limit
@@ -986,6 +1004,8 @@ func (r *run) start(ctx context.Context, a contract.Agent, dir, text string, log
 		return agentEnd{}, errors.Join(ctx.Err(), agentErr)
 	case ctx.Err() != nil: // before the attempt's own deadline, which looks alike
 		return agentEnd{}, ctx.Err()
+	case cut(agentErr):
+		return byOther(), nil
 	case errors.Is(agentErr, agent.ErrBudget) && part && r.purse.gone(): // others spent the rest meanwhile
 		return agentEnd{limit: "budget_usd", why: fmt.Sprintf("the money limit budget_usd ($%.2f) was reached", r.g.BudgetUSD)}, nil
 	case errors.Is(agentErr, agent.ErrBudget) && part:
