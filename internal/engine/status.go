@@ -157,22 +157,42 @@ func (t *team) standing() (status, next string, err error) {
 		last = t.joined.List[n-1].Commit
 	}
 	proven := done && t.final.wasAt(tip)
+	reviewed := t.final.lets(t.final.st.Base) && !t.killed() // else the next run has it reviewed again
 	if next := t.joined.Next; tip != last && !proven && (next == nil || next.Commit != tip) {
 		return "branch draoi/" + t.g.ID + " is not where the saved state has it", approve, nil
 	}
 	limit := t.reached(t.final.st)
-	stuck := slices.ContainsFunc(t.lanes, func(r *run) bool { return r.st.Status == store.Blocked })
+	p := newPurse(t.limits, t.g)
+	if p.earlier(0, t.final.st.CostUSD); limit == "" && p.gone() {
+		limit = "budget_usd"
+	}
+	var stuck []string
+	open, short := false, false // open: a task can go on
+	for _, r := range t.lanes {
+		if r.landedAt != "" {
+			continue
+		}
+		if r.st.Status == store.Blocked {
+			stuck, short = append(stuck, r.task.ID), short || r.short()
+		} else if !slices.ContainsFunc(t.lanes, func(o *run) bool { return o.st.Status == store.Blocked && t.g.Before(o.task.ID, r.task.ID) }) {
+			open = true
+		}
+	}
 	switch {
-	case done && t.final.st.Status == store.Accepted && proven:
+	case done && t.final.st.Status == store.Accepted && proven && reviewed:
 		return "accepted, by the saved evidence (\"draoi run " + t.g.ID + "\" runs the checks again)", t.merge(), nil
 	case done && t.final.st.Status == store.Blocked:
 		return "blocked by the last checks", t.retry(), nil
-	case done && cleared(t.final.reviews, t.final.st.Attempt) != "":
+	case done && reviewed:
 		return "the work of all tasks is on the branch, the last checks are not finished", again, nil
+	case !done && !open && !(short && p.gone()): // as work ends a run
+		return "blocked", t.retry(), nil
 	case limit != "" && (!done || !t.g.ReviewOff):
 		return "out of budget: " + limit + " is reached", t.raise(limit), nil
-	case stuck:
-		return "blocked", t.retry(), nil
+	case len(stuck) == 1:
+		return "pending, but " + stuck[0] + " is blocked", again + " to go on with the other tasks", nil
+	case len(stuck) > 1:
+		return "pending, but these are blocked: " + names(stuck), again + " to go on with the other tasks", nil
 	case done:
 		return "the work of all tasks is on the branch, the last checks are not finished", again, nil
 	}
@@ -203,10 +223,10 @@ func (r *run) waitsFor() string {
 			return "blocked"
 		case len(t.joined.List) < len(t.lanes):
 			return "waits for all tasks"
-		case r.st.Status == store.Accepted:
+		case r.st.Status == store.Accepted && !t.killed():
 			return "passed, commit " + name(r.st.Base)
-		case r.st.Status == store.Verifying:
-			return "interrupted"
+		case r.st.Status == store.Accepted || r.st.Status == store.Verifying:
+			return "not finished"
 		}
 		return "ready to start"
 	}

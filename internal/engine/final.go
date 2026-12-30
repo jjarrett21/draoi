@@ -50,11 +50,12 @@ func (r *run) named(n int) string {
 	return fmt.Sprintf("attempt %d", n)
 }
 
-// wasAt reports whether an earlier run accepted commit, which has the goal's own proof, and
-// moved the goal branch there. finish looks at what is in it.
+// wasAt reports whether the saved state has commit, with the goal's own proof, as what an
+// earlier run moved the goal branch to. That says nothing of a review, and an agent can have
+// written it: holds and last look at what is in commit.
 func (r *run) wasAt(commit string) bool {
 	ev, err := r.s.LoadGoalEvidence()
-	if err != nil || r.st.Base != commit || ev.Kind != "goal" || !ev.Proves(commit, r.hash) || !r.lets(commit) {
+	if err != nil || r.st.Base != commit || ev.Kind != "goal" || !ev.Proves(commit, r.hash) {
 		return false
 	}
 	// With this, close saves again what an agent can write over.

@@ -75,6 +75,12 @@ func (t *team) mark() {
 	}
 }
 
+// killed reports whether the last run was killed, or still runs: a run that ends takes its
+// settings off every state.
+func (t *team) killed() bool {
+	return slices.ContainsFunc(t.all(), func(r *run) bool { return r.st.Settings != "" })
+}
+
 // all is every lane and the last checks, once their states are loaded.
 func (t *team) all() []*run {
 	if len(t.lanes) == 0 {
@@ -112,9 +118,12 @@ func (t *team) proceed(ctx context.Context) (Outcome, error) {
 		return "", err
 	}
 	// Before the settings are known, as with them close takes the mark of the kill off.
-	if slices.ContainsFunc(t.all(), func(r *run) bool { return r.st.Settings != "" }) {
+	if t.killed() {
+		if t.final.st.Status == store.Accepted {
+			t.final.st.Status = store.Verifying
+		}
 		for _, r := range t.all() {
-			if r.landedAt != "" {
+			if r.landedAt != "" && !r.isFinal() {
 				continue
 			}
 			if err := r.disbelieve(); err != nil {
@@ -966,7 +975,10 @@ func (r *run) standsAt() string {
 		}
 		return s
 	case state == "blocked":
-		return "blocked\n" + strings.TrimSuffix(block([]byte(r.st.Reason)), "\n")
+		if r.isFinal() && r.st.Base != r.team.joined.List[len(r.team.joined.List)-1].Commit && r.team.branch.at() == r.st.Base {
+			state += fmt.Sprintf(", though branch draoi/%s is at this commit already", r.g.ID)
+		}
+		return state + "\n" + strings.TrimSuffix(block([]byte(r.st.Reason)), "\n")
 	case state == "not started" && r.team.fates[r.task.ID] == barred:
 		return "not started: " + r.why
 	case state == "not started":

@@ -163,7 +163,7 @@ func (r *run) spares(commit string) int {
 // counts reports whether commit needs no review any more, as spares says.
 func (r *run) counts(commit string) bool { return r.spares(commit) >= 0 }
 
-// disbelieve takes the contract off every saved review but those of work that the goal
+// disbelieve takes the contract off every saved review but those of tasks whose work the goal
 // branch holds, so that none lets work be accepted: a killed run did not write them back
 // from memory. Saved at once, as only this run knows of the kill. Findings still block.
 func (r *run) disbelieve() error {
@@ -171,7 +171,7 @@ func (r *run) disbelieve() error {
 		return nil
 	}
 	for i := range r.reviews.List {
-		if rv := &r.reviews.List[i]; !r.onBranch(rv.Commit) {
+		if rv := &r.reviews.List[i]; r.isFinal() || !r.onBranch(rv.Commit) {
 			rv.ContractHash = ""
 		}
 	}

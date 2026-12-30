@@ -277,13 +277,8 @@ func TestFinal_KilledAtEachStep(t *testing.T) {
 			endsAs(t, outcome, Accepted, err)
 			sound(t, root, "a", "b")
 			finalAt(t, root, store.Accepted, 1)
-			// A review that an agent can have written does not count, but for one that Draoi
-			// moved the branch for.
-			want := 1
-			if moved {
-				want = 0
-			}
-			if c.starts("final review") != want || len(c.prompts) != want {
+			// An agent can have written the review, and moved the branch too.
+			if c.starts("final review") != 1 || len(c.prompts) != 1 {
 				t.Errorf("%d reviews, prompts: %v", c.starts("final review"), c.prompts)
 			}
 		})
@@ -382,18 +377,20 @@ func TestFinal_Forged(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	root, dir := large(t, map[string]string{"a": "", "b": ""}, "review: on\n", nil)
+	root, dir := large(t, map[string]string{"a": "", "b": ""}, "review: on\n", withProof(t))
 	approval, err := opened(root).LoadApproval()
 	if err != nil {
 		t.Fatal(err)
 	}
-	copied := ""
+	copied, moved := "", ""
 	setLimits(root, func(l *limits) {
 		l.step = func() {
 			switch st := taskState(t, root, store.Final); {
 			case st.Base != "" && copied == "": // the last checks have begun
 				copied = copyOf(t, root)
 				forge(copied, st.Base, approval.Hash) // and the program is gone
+				moved = copyOf(t, copied)
+				git(t, moved, "update-ref", "refs/heads/draoi/g", st.Base)
 				forge(root, st.Base, approval.Hash)
 			}
 		}
@@ -411,6 +408,86 @@ func TestFinal_Forged(t *testing.T) {
 	if c.starts("final review") != 1 {
 		t.Error("a forged review was believed")
 	}
+
+	// The same with the branch at the commit that was to be reviewed.
+	at := tip(t, moved)
+	lacks(t, status(t, moved), "Status: accepted", "final: passed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dir = t.TempDir()
+	go func() {
+		waitFor(t, filepath.Join(dir, "review-pid"))
+		cancel()
+	}()
+	c = &squad{scripts: map[string][]string{"final review": {stays(dir, "review")}}}
+	outcome, _, err = runLarge(t, ctx, moved, dir, c)
+	if endsAs(t, outcome, "", err); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	lacks(t, report(t, moved), "| final | passed")
+	c = &squad{scripts: map[string][]string{"final review": {"cp .draoi-review/changes.diff " + dir + "/diff\n" + finds(t, bugInAll("one"))}}}
+	outcome, _, err = runLarge(t, context.Background(), moved, dir, c)
+	endsAs(t, outcome, Blocked, err)
+	finalAt(t, moved, store.Blocked, 1)
+	if c.starts("final review") != 1 || tip(t, moved) != at {
+		t.Errorf("%d reviews, the branch is at %s, was at %s", c.starts("final review"), tip(t, moved), at)
+	}
+	wantAll(t, read(t, filepath.Join(dir, "diff")), "a/done", "b/done")
+	wantAll(t, report(t, moved), "blocked, though branch draoi/g is at this commit already\n")
+	wantAll(t, status(t, moved), "Status: blocked by the last checks\n")
+	again(t, moved, Blocked)
+
+	repaired := copyOf(t, moved)
+	addTask(t, repaired, "c", "")
+	mustApprove(t, repaired)
+	c = &squad{scripts: map[string][]string{"c": {makes("c")}, "c review": {finds(t)}}}
+	outcome, _, err = runLarge(t, context.Background(), repaired, t.TempDir(), c)
+	endsAs(t, outcome, Accepted, err)
+	sound(t, repaired, "a", "b", "c")
+
+	mustWaive(t, moved, "final/1-1")
+	again(t, moved, Accepted)
+	sound(t, moved, "a", "b")
+}
+
+// a is stuck. What status says is what a run would come to.
+func TestStatus_LargeStuck(t *testing.T) {
+	t.Parallel()
+	t.Run("others can go on", func(t *testing.T) {
+		t.Parallel()
+		root, dir := large(t, map[string]string{"a": "", "b": "", "c": afterA}, "attempts: 1\n", nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			waitFor(t, filepath.Join(dir, "a-Blocked"))
+			waitFor(t, filepath.Join(dir, "b-pid"))
+			cancel()
+		}()
+		outcome, _, err := runLarge(t, ctx, root, dir, &squad{scripts: map[string][]string{"a": {"true"}, "b": {stays(dir, "b")}}})
+		endsAs(t, outcome, "", err)
+		wantAll(t, status(t, root), "Status: pending, but a is blocked\n", "\n  b: ready to start\n", "\n  c: waits for a, which is blocked\n", "\nNext: run \"draoi run g\" to go on with the other tasks\n")
+		outcome, _, err = runLarge(t, context.Background(), root, t.TempDir(), &squad{scripts: map[string][]string{"b": {makes("b")}}})
+		endsAs(t, outcome, Blocked, err)
+		sound(t, root, "b")
+		wantAll(t, status(t, root), "Status: blocked\n", "What starts again from nothing: a, c")
+	})
+	t.Run("the money is gone too", func(t *testing.T) {
+		t.Parallel()
+		root, dir := large(t, map[string]string{"a": "", "b": ""}, "budget_usd: 10\nattempts: 1\n", nil)
+		var s spends
+		c := &squad{scripts: map[string][]string{"a": {"true"}, "b": {"wait_for " + dir + "/a-Blocked\n" + makes("b")}}}
+		c.cost = s.by(func(who string, _ int, _ float64) (float64, error) {
+			if who == "a" {
+				return 1, nil
+			}
+			return 8, nil
+		})
+		outcome, _, err := runLarge(t, context.Background(), root, dir, c)
+		endsAs(t, outcome, Blocked, err)
+		sound(t, root, "b")
+		wantAll(t, status(t, root), "Status: blocked\n")
+		again(t, root, Blocked)
+	})
 }
 
 func TestFinal_Money(t *testing.T) {
