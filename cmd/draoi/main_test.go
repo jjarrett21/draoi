@@ -432,6 +432,40 @@ func interrupted(t *testing.T, signal syscall.Signal) {
 	wantExit(t, root, 0, run1)
 }
 
+// Whatever reads the output is gone, as with "| head".
+func TestRun_ReaderGone(t *testing.T) {
+	t.Parallel()
+	marker, release := filepath.Join(t.TempDir(), "started"), filepath.Join(t.TempDir(), "release")
+	// The first attempt ends once the reader is gone, so that draoi has something to say while
+	// the second is at work.
+	root := approvedRepo(t, "touch "+marker+"; while [ ! -e "+release+" ]; do sleep 0.05; done", good)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin, run1...)
+	cmd.Dir, cmd.Stdout = root, w
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill() })
+	w.Close()
+	waitFor(t, marker)
+	r.Close()
+	write(t, release, "")
+	cmd.Wait()
+	if code := cmd.ProcessState.ExitCode(); code != 130 {
+		t.Errorf("exit %d: %s", code, cmd.ProcessState)
+	}
+	if st := state(t, root); st.PID != 0 || st.Status == store.Accepted {
+		t.Errorf("state = %+v", st)
+	}
+	if _, err := os.Stat(opened(root).ReportPath()); err != nil {
+		t.Error(err)
+	}
+	wantExit(t, root, 0, run1, "Outcome: accepted")
+}
+
 // A voided approval is exit 2, even where the run was interrupted.
 func TestRun_InterruptedAfterForging(t *testing.T) {
 	t.Parallel()

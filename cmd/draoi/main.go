@@ -60,6 +60,19 @@ func code(ctx context.Context, err error) int {
 
 const usage = "usage: draoi init|doctor|version\n       draoi plan [--small|--large] [--goal <goal>] <text>|<file>|-\n       draoi approve|run|status|verify <goal>\n       draoi waive <goal> <finding>  (with several tasks: <task>/<finding>)"
 
+// output is standard output. Once nobody reads it any more, as after "| head", it calls gone.
+type output struct{ gone func() }
+
+func (o output) Write(p []byte) (int, error) {
+	n, err := os.Stdout.Write(p)
+	if errors.Is(err, syscall.EPIPE) {
+		o.gone()
+	}
+	return n, err
+}
+
+var stdout io.Writer = os.Stdout
+
 func run(args []string) int {
 	if len(args) == 1 && (args[0] == "version" || args[0] == "--version") {
 		printVersion()
@@ -90,6 +103,9 @@ func run(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), signals...)
 	defer stop()
+	// Unless it is caught, SIGPIPE ends draoi at once, and its agents work on.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+	stdout = output{stop}
 	err := commands[args[0]](ctx, args[1])
 	if err != nil {
 		// An error can quote what an agent wrote.
@@ -112,7 +128,7 @@ func setUp(ctx context.Context, _ string) error {
 	if err := person("init"); err != nil {
 		return err
 	}
-	return engine.Init(ctx, ".", os.Stdin, os.Stdout)
+	return engine.Init(ctx, ".", os.Stdin, stdout)
 }
 
 func doctor(ctx context.Context, _ string) error {
@@ -124,7 +140,7 @@ func doctor(ctx context.Context, _ string) error {
 	if person("doctor") == nil {
 		in = os.Stdin
 	}
-	return engine.Doctor(ctx, ".", personal, in, os.Stdout)
+	return engine.Doctor(ctx, ".", personal, in, stdout)
 }
 
 // plan takes what follows its name on the command line.
@@ -171,7 +187,7 @@ func plan(ctx context.Context, args []string) error {
 	if err != nil {
 		return exit{2, err}
 	}
-	return engine.Plan(ctx, ".", req, personal, agent.New, tty, os.Stdout)
+	return engine.Plan(ctx, ".", req, personal, agent.New, tty, stdout)
 }
 
 // issue reads what args name. It does not wait for input once ctx ends.
@@ -223,7 +239,7 @@ func waive(ctx context.Context, goalID, findingID string) error {
 	if err != nil {
 		return err
 	}
-	return engine.Waive(ctx, repo.Root, goalID, findingID, os.Stdin, os.Stdout)
+	return engine.Waive(ctx, repo.Root, goalID, findingID, os.Stdin, stdout)
 }
 
 func approve(ctx context.Context, goalID string) error {
@@ -238,7 +254,7 @@ func approve(ctx context.Context, goalID string) error {
 	if err != nil {
 		return exit{2, err}
 	}
-	return engine.Approve(ctx, repo.Root, goalID, personal, os.Stdin, os.Stdout)
+	return engine.Approve(ctx, repo.Root, goalID, personal, os.Stdin, stdout)
 }
 
 func loop(ctx context.Context, goalID string) error {
@@ -246,7 +262,7 @@ func loop(ctx context.Context, goalID string) error {
 	if err != nil {
 		return err
 	}
-	outcome, err := engine.Run(ctx, repo.Root, goalID, contract.ReadPersonal, agent.New, os.Stdout)
+	outcome, err := engine.Run(ctx, repo.Root, goalID, contract.ReadPersonal, agent.New, stdout)
 	if err == nil && outcome != engine.Accepted {
 		code := 1
 		if outcome == engine.OutOfBudget {
@@ -266,7 +282,7 @@ func status(_ context.Context, goalID string) error {
 	if err != nil {
 		return exit{2, err}
 	}
-	return engine.Status(repo.Root, goalID, personal, os.Stdout)
+	return engine.Status(repo.Root, goalID, personal, stdout)
 }
 
 func verify(ctx context.Context, goalID string) error {
@@ -274,7 +290,7 @@ func verify(ctx context.Context, goalID string) error {
 	if err != nil {
 		return err
 	}
-	passed, err := engine.Verify(ctx, repo.Root, goalID, os.Stdout)
+	passed, err := engine.Verify(ctx, repo.Root, goalID, stdout)
 	if err == nil && !passed {
 		err = exit{1, fmt.Errorf("goal %s does not pass on HEAD", goalID)}
 	}
