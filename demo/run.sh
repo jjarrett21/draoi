@@ -34,7 +34,7 @@ git config user.email demo@example.com
 git add -A
 if [ "$goal" = checkout ]; then
 	# Not committed yet, as after draoi plan.
-	git rm -rq --cached .draoi ./*_test.sh
+	git rm -rq --cached --ignore-unmatch .draoi ./*_test.sh
 	# For the scripted builder, which waits for lines in run.log.
 	cp "$here/large/builder.sh" "$work"
 	export DEMO="$work"
@@ -48,8 +48,8 @@ echo
 
 echo
 if [ "$goal" = checkout ]; then
-	# tee stays until draoi has ended, also after Ctrl-C.
-	"$work/draoi" run checkout | tee -i "$work/run.log"
+	# tee stays until draoi has ended, also after Ctrl-C or if nobody reads on.
+	"$work/draoi" run checkout | { trap "" PIPE; tee -i "$work/run.log"; }
 	grep -qx "Outcome: accepted" "$work/run.log" # the pipe hides how draoi ended
 else
 	"$work/draoi" run add
