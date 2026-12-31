@@ -2,8 +2,6 @@
 
 This program compares a plain Claude Code run with Draoi on the same finished issues. This page is the method. It is published before the first paid run, and the results are published even if Draoi loses.
 
-So far the program reads the issues, makes the containers, checks the issues for free and scores a change. The two sides come next.
-
 ## The method
 
 | | Choice | Why |
@@ -34,13 +32,42 @@ So far the program reads the issues, makes the containers, checks the issues for
 - A plain run that says neither DONE nor NOT DONE, or both, counts as not done, and is listed.
 - Changes to test files by either side are removed before scoring. Test files are `_test.go` files and everything in `testdata` folders. The hidden tests bring the fix's `testdata`.
 - The test command that both sides get covers the packages that do not fail before the fix.
-- A run that dies from the network, a rate limit or Docker is repeated once, on both sides alike, and the lost cost counts. The second time it counts as failed.
+- Only the word that closes the plain run's last message counts, in capitals. If the other one is anywhere in that message, it said both.
+- A run that dies from the network, a rate limit or Docker is repeated once, on both sides alike, and the lost cost counts. The second time it counts as failed. On both sides, that means that Claude Code itself reported an error or no result. If Draoi stops for another reason, such as a planner that leaves no valid file, that is its result.
+- Planning and running each have that one repeat. A run that a person stopped, or that the API account refused, is not a run that died. Its cost counts, and it is started again.
+- Work is scored even if the side said "not done". For Draoi that is the last attempt, or with several tasks what has joined.
 - No issue is dropped after the first paid run on it.
 - Draoi does not change between the first and the last measured run.
 
 With 30 issues only a large difference is clear. Each number and the difference between the paired results come with a 95% interval. Nothing is claimed about a difference whose interval includes zero.
 
 **Known weaknesses:** all issues come from one private codebase, so others can repeat the method but not the numbers. For 30 of the 43 issues only some of the fix's test files can be used, so "correct" can be too generous, for both sides alike. Descriptions may have been edited after the fix.
+
+## The two sides
+
+The plain side gets this prompt, and the same Claude Code flags that Draoi uses, with a limit of $2:
+
+```
+<title and description>
+
+Test command:
+<the test command>
+
+Fix this, run the tests, end with DONE or NOT DONE.
+```
+
+It may take 3 hours, Draoi's own default for a goal.
+
+Draoi gets the title and description as the issue, and the test command as the check of the repo. `plan` runs unattended: each question gets an Enter, which lets the planner decide. The program then adds `budget_usd: 2` to the plan, because Draoi has no limit without it. Nothing else of a plan is changed, no finding is waived, and a rejected plan is not made again. Planning has no limit of its own. What it costs is added to Draoi's cost.
+
+For both sides:
+
+- `Bash` is the only tool that is allowed by name, so the agent can run any command in its container. Draoi's flags allow edits. Web search and web fetch are off by a setting in the image that no repo can change.
+- Agents that an agent starts use the same model.
+- The test command has run once before the agent starts, so that the first test run need not compile everything. That time is not counted.
+- Agents get the same environment variables.
+
+The first issue starts with the plain side, the next one with Draoi's `run`, and so on.
 
 ## The containers
 
@@ -59,7 +86,7 @@ docker network ls -q --filter label=draoi-measure | xargs docker network rm
 
 | | |
 |---|---|
-| `list.json` | An array with one entry per issue: `issue` (its id), `repo`, `commit` (the full hash of the fix), `kept` (the fix's test files that can be used) and `tagged` (how many of those have a build tag). Other fields are allowed |
+| `list.json` | An array with one entry per issue: `issue` (its id), `repo`, `commit` (the full hash of the fix), `kept` (the fix's test files that can be used) and `tagged` (how many of those have a build tag). `group` is optional: the report has a part for each group, under this name, which gets published. Without it, the group is `private`. Other fields are allowed |
 | `issues/<id>.json` | `title` and `description` |
 | `repos/<repo>.git` | A bare mirror |
 | `sums.json` | From each id to a SHA-256, in hex, of its entry in `list.json` without spaces between the values, followed by the bytes of `issues/<id>.json` |
@@ -75,13 +102,53 @@ An issue that does not match its checksum stops the program.
 | `tasks.json` | For each issue the test command and the hidden tests, or the reason for leaving it out. `drawn` has the sample |
 | `check/<id>.log` | What the tests that did not pass said |
 
-A person who reads the issues can add two files to the same folder:
+A person who reads the issues can add three files to the same folder:
 
 | | |
 |---|---|
 | `left-out.json` | From the id of an issue to the reason for leaving it out |
+| `pilot.json` | A list of ids for a pilot. They are checked, also if `left-out.json` has them, and never drawn |
 | `fair.json` | From the id of an issue to a list of its fair tests for the fix, each as `<full package path>.<TestName>`. Its other tests for the fix are ignored: scoring does not run them, and `dropped` in `tasks.json` has them. Tests that passed before still count. If the list has a test and none of its subtests, all of its subtests belong to it. If it has some of them, the others are ignored too. `not_for_fix` in `tasks.json` has the names in the list that are no stable test for the fix. Without an entry, all tests count |
 
 The program prints ids and counts, never those reasons or names.
 
 If it is stopped, or Docker fails, run it again: it goes on with the issues that have no result yet. A result holds for the issue's checksum, the Go version and its entry in `fair.json`. If one of them changes, the issue is checked again. **Delete `tasks.json` after a change of this program or its image**, which it does not notice.
+
+## Running the measurement
+
+**This costs money.** Make an API key only for this, and give it a spending limit in the Claude Console. Save the key alone in `~/.config/draoi-measure/api-key`, and run `chmod 600` on that file. `-key <file>` names another one.
+
+```
+go run ./measure plan -dir <folder> -limit 40
+go run ./measure approve -dir <folder>
+go run ./measure run -dir <folder> -limit 40
+go run ./measure report -dir <folder>
+```
+
+| | |
+|---|---|
+| `plan` | Has Draoi plan each issue |
+| `approve` | Shows one issue and its plan after the other. Only a person at a terminal can answer, with Draoi's own question. `y` approves. Any other answer, also Enter alone, rejects the plan for good. Ctrl-C stops without an answer |
+| `run` | Does what is left of both sides, and scores it. An issue whose plan has no answer yet waits |
+| `plain` | Does only the plain side. Not needed, and it does not change the order of the sides |
+| `report` | Prints the totals. It costs nothing |
+
+With `-pilot`, each command works on the issues of `pilot.json` and not on the sample. **Do not run `check` again after the first paid run:** it draws again.
+
+**The limit** is for all that was ever started in the folder: both sides, planning, the pilot, and starts that died or were stopped. Once the total reaches it, nothing more starts. What runs then goes on, so the total can end above the limit, by up to about $2 or by what one plan costs. Each start is on record as $2 before it begins, and with its real cost afterwards. If the cost is not known, because a run was stopped, it stays at $2, or more if more is known.
+
+If a command is stopped, run it again. What is finished is not started again. A command goes on after a run that died, but two in a row end it. Then look at the logs and run it again. That is also how a run that died gets its repeat. If the key or its spending limit is the problem, the command ends at once.
+
+If the program was killed, the agent in its container works on. Remove the containers as shown above.
+
+Everything is in `runs/` in the private folder. **Do not delete records there: the total would forget them.**
+
+| | |
+|---|---|
+| `runs/<id>/plain.json`, `draoi.json` | The record: each start with its cost and time, what the side said, the result, the versions |
+| `runs/<id>/*.log` | What each start and each scoring printed |
+| `runs/<id>/*.tar.gz` | What the agents did, step by step, and Draoi's own logs. `draoi-state.tar.gz` has the plan |
+| `runs/<id>/*.patch` | The change that was scored |
+| `runs/by-hand.json` | From `report`: results that a person should read, false "done" first. Also each change that touches `vendor`, touches a `replace` line, or could print test events |
+
+**The key** goes to the container on the standard input of the command, so `docker inspect` and `ps` do not show it. The agents and all that they start have it in their environment. In what is saved, `x` takes its place. That does not find a key that an agent wrote in another form, such as base64.

@@ -2,8 +2,9 @@
 ARG GO_VERSION=1.26.12
 FROM golang:${GO_VERSION}-alpine3.24
 
-# procps: Draoi needs a ps that knows -A and lstart.
-RUN apk add --no-cache bash curl git procps-ng tinyproxy
+# procps: Draoi needs a ps that knows -A and lstart. util-linux-misc: script, which makes
+# the terminal that draoi plan needs.
+RUN apk add --no-cache bash curl git procps-ng tinyproxy util-linux-misc
 
 ARG TARGETARCH
 ARG CLAUDE_VERSION=2.1.358
@@ -38,6 +39,15 @@ ConnectPort 443
 EOT
 COPY <<'EOT' /etc/tinyproxy/allow
 ^api\.anthropic\.com$
+EOT
+
+# Holds for every Claude Code in the box, on both sides, whatever the repo's own settings
+# allow. Anthropic runs web search itself, so the proxy cannot stop it.
+COPY <<'EOT' /etc/claude-code/managed-settings.json
+{
+  "permissions": {"deny": ["WebSearch", "WebFetch"]},
+  "env": {"CLAUDE_CODE_SUBAGENT_MODEL": "claude-haiku-5-5"}
+}
 EOT
 
 RUN adduser -D agent && mkdir /work && chown agent /work

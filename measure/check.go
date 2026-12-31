@@ -34,6 +34,7 @@ type Checked struct {
 	Sum             string   `json:"sum"` // as in sums.json
 	Go              string   `json:"go"`
 	Fair            []string `json:"fair"` // as in fair.json, null if the issue is not there
+	Pilot           bool     `json:"pilot,omitempty"`
 	LeftOut         string   `json:"left_out,omitempty"`
 	LeftOutByReader string   `json:"left_out_by_reader,omitempty"`
 	Command         string   `json:"command,omitempty"` // the test command for both sides
@@ -58,8 +59,9 @@ func check(ctx context.Context, dir, goVersion string, one func(context.Context,
 	}
 	var sums, reader map[string]string
 	var fair map[string][]string
+	var pilot []string
 	var old, now checkedFile
-	for name, v := range map[string]any{"sums.json": &sums, "left-out.json": &reader, "fair.json": &fair, "tasks.json": &old} {
+	for name, v := range map[string]any{"sums.json": &sums, "left-out.json": &reader, "fair.json": &fair, "pilot.json": &pilot, "tasks.json": &old} {
 		if _, err := readJSON(dir, name, v); err != nil && (name == "sums.json" || !errors.Is(err, fs.ErrNotExist)) {
 			return fmt.Errorf("%s: %w", name, err)
 		}
@@ -75,6 +77,11 @@ func check(ctx context.Context, dir, goVersion string, one func(context.Context,
 			return errors.New("left-out.json: an entry has no reason, or its issue is not in list.json")
 		}
 	}
+	for _, id := range pilot {
+		if !known(id) {
+			return errors.New("pilot.json: an issue is not in list.json")
+		}
+	}
 	for _, t := range tasks {
 		c := Checked{Issue: t.ID, Sum: sums[t.ID], Go: goVersion, Fair: fair[t.ID]}
 		if i := slices.IndexFunc(old.Issues, func(o Checked) bool {
@@ -82,7 +89,10 @@ func check(ctx context.Context, dir, goVersion string, one func(context.Context,
 		}); i >= 0 {
 			c = old.Issues[i]
 		}
-		c.LeftOutByReader = reader[t.ID]
+		// The pilot is not measured, so what a reader has against an issue does not matter.
+		if c.Pilot, c.LeftOutByReader = slices.Contains(pilot, t.ID), ""; !c.Pilot {
+			c.LeftOutByReader = reader[t.ID]
+		}
 		now.Issues = append(now.Issues, c)
 	}
 	if err := os.MkdirAll(filepath.Join(dir, "check"), 0o700); err != nil {
@@ -115,7 +125,7 @@ func check(ctx context.Context, dir, goVersion string, one func(context.Context,
 			fmt.Fprintf(out, "%s: not checked: %v\n", t.ID, err)
 			continue
 		}
-		got.Issue, got.Sum, got.Go, got.Fair = c.Issue, c.Sum, c.Go, c.Fair
+		got.Issue, got.Sum, got.Go, got.Fair, got.Pilot = c.Issue, c.Sum, c.Go, c.Fair, c.Pilot
 		*c = got
 		if err := save(dir, now); err != nil {
 			return err
@@ -127,12 +137,15 @@ func check(ctx context.Context, dir, goVersion string, one func(context.Context,
 	}
 
 	var usable []Task
+	inPilot := 0
 	leftOut := map[string]int{}
 	for i, c := range now.Issues {
 		if n := len(c.NotForFix); n > 0 && c.LeftOutByReader == "" {
 			fmt.Fprintf(out, "%s: %d in fair.json not a stable test for the fix, see not_for_fix in tasks.json\n", c.Issue, n)
 		}
 		switch {
+		case c.Pilot:
+			inPilot++
 		case c.LeftOutByReader != "":
 			leftOut[reasonReader]++
 		case c.LeftOut != "":
@@ -152,6 +165,9 @@ func check(ctx context.Context, dir, goVersion string, one func(context.Context,
 		if n := leftOut[reason]; n > 0 {
 			fmt.Fprintf(out, "%d left out: %s\n", n, reason)
 		}
+	}
+	if inPilot > 0 {
+		fmt.Fprintf(out, "%d for the pilot, not drawn\n", inPilot)
 	}
 	fmt.Fprintf(out, "%d can be used, %d drawn\n", len(usable), len(now.Drawn))
 	return nil
