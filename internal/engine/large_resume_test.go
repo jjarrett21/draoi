@@ -150,7 +150,7 @@ func TestLarge_KilledWithThreeRunning(t *testing.T) {
 	var pids []int
 	for _, task := range []string{"b", "c", "d"} {
 		waitFor(t, filepath.Join(dir, task))
-		st := taskState(t, root, task)
+		st := withPID(t, root, task) // it can be on record a little later than it runs
 		t.Cleanup(func() { proc.KillGroup(st.PID, st.PIDStart) })
 		pids = append(pids, st.PID)
 	}
