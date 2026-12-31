@@ -600,7 +600,7 @@ Built-in support for Cursor.
 **Several tasks**
 
 - A task's check runs on the work of the tasks that joined before, so their work can make it fail.
-- A test that you committed as approved comes off the goal branch until its task is done. Other tests that need it fail until then. If no task lists it any more, approve again before you merge, which puts it back, unless a git filter such as git-lfs changes a file of the goal.
+- A test that you committed as approved comes off the goal branch until its task is done. Other tests that need it fail until then. If no task lists it any more, approve again before you merge, which puts it back, unless a git filter such as git-lfs changes a file of the goal. If it then fails because the work it tests is gone, delete it on your branch and approve once more.
 - With `budget_usd`, each agent may spend an equal share of what is left: a third, if three tasks are open and `parallel` is 3, even if two of them only wait for the first. One that uses up its share has failed an attempt, and the next goes on from its work with a new share. So a task can run out of attempts while the goal has money.
 - A name in `uses` is held for one agent start or one check, not for the whole task, and not during setup. Another task can come in between, so a check has to bring the shared thing into a known state itself. There is no queue: whoever tries first when the name is free gets it. After a `kill -9` it is free at once, though the old agent may still run.
 - An agent can write into the worktree of another task or of a running check, and so make a check pass that should fail. It can also take or delete the lock of a name.
