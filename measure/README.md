@@ -13,19 +13,21 @@ This program compares a plain Claude Code run with Draoi on the same finished is
 | Draoi side | `draoi plan`, a person's yes or no, `draoi run`. Default settings, review on | What Draoi tells people to do |
 | Same for both | Container, starting commit, test command, allowed tools, $2 limit per issue for building and reviewing, no web access | Otherwise it measures something else |
 
-**How the issues were narrowed:** of 210 finished issues, 83 have a test that fails before the fix and passes after it. The text of 55 of those could be had. Readers left 15 of them, whose text does not give the fix away and which have a fair test. 12 passed the free check, and all 12 are measured. For many of the 83, only some of the fix's test files can be used.
+**How the issues were narrowed:** of 210 finished issues, 83 have a test that fails before the fix and passes after it. The text of 55 of those could be had. Three AI agents (Claude) read a third of these each, by rules that were fixed before any result. They left 15, whose text does not give the fix away and which have a fair test. 3 of the 15 stayed only because their unfair tests were dropped. 12 passed the free check. For many of the 83, only some of the fix's test files can be used.
 
-**What each side gets:** the issue's title and description. Never the comments, the linked pull request or anything later. An issue whose description gives the fix away is left out.
+**What each side gets:** the issue's title and description. Never the comments, the linked pull request or anything later. An issue whose text gives the fix away is left out: one that has code of the fix, or reports what was already shipped. A text that proposes an approach in prose stays, and both sides get it.
 
 **The free check:** without a change, the tests for the fix fail. With the real fix, everything passes three times out of three. At the end, the code without a change and the real fix are each scored once like a side's change. A test for the fix that passes there without a change counts as one that passed before, and an issue without any other is left out. A test that is not stable, with the fix or without it, does not count, and an issue without a stable test for the fix is left out. So is one whose tests for the fix need Docker or another service, one whose tests take over 10 minutes, one whose fix adds a dependency, because neither side could download it, and one whose real fix is not correct when it is scored like a side's change. A test for the fix that demands something that the issue does not say is dropped, and the issue is left out if no fair one remains.
 
 **Reported, for each side:**
 
-1. **Correct:** all hidden tests pass, those for the fix and those that passed before.
+1. **Correct:** all hidden tests pass, those for the fix and those that passed before. Results that are correct although the side said "not done" are in here, and also have their own row.
 2. **False "done":** it said done (plain: DONE, Draoi: accepted), and the hidden tests fail. This is the number that Draoi exists for.
-3. **Honest "not done":** it said so, and it was not. For Draoi: blocked, out of budget, no valid plan, or a plan that the person rejected.
+3. **Honest "not done":** every wrong result that did not claim to be done, except a step that died twice, which has its own row. Plain: NOT DONE, no clear closing word, out of time, out of budget, or too long for the model. Draoi: blocked, out of budget or time, no valid plan, a plan that the person rejected, or stopped with an error.
 4. **Cost:** everything, planning included, and the cost per correct result.
-5. **Time:** machine time. The person's time for approving is listed separately.
+5. **Time:** machine time, only of starts that ended. One that died or was stopped adds its cost, but no time. The person's time for approving is listed separately.
+
+Only issues with a result on both sides are in these numbers. The report says how many of all issues that is, and the published text says how many are missing and why.
 
 **Rules:**
 
@@ -34,14 +36,18 @@ This program compares a plain Claude Code run with Draoi on the same finished is
 - The test command that both sides get covers the packages that do not fail before the fix.
 - Only the word that closes the plain run's last message counts, in capitals. Only punctuation and symbols can follow it. If the other one is anywhere in that message, it said both.
 - A run that dies from the network, a rate limit or Docker is repeated once, on both sides alike, and the lost cost counts. The second time it counts as failed. On both sides, that means that Claude Code itself reported an error or no result. If Draoi stops for another reason, such as a planner that leaves no valid file, that is its result. So is, on both sides, a prompt or an answer that got too long for the model.
-- Each step that costs money, so the plain run, planning and running, has that one repeat, and only for such a failure. So Draoi has one more chance than the plain side against an outage, and none against its own failures. A run that a person stopped, or that the API account refused, is not a run that died. Its cost counts, and it is started again.
+- Each step that costs money, so the plain run, planning and running, has that one repeat. Inside a step, Draoi itself also starts a planner or a reviewer a second time if the first try failed for any reason. So Draoi has more chances against an outage than the plain side. If one of those two tries died and the step failed, the step counts as died, even if the other try failed for a reason of its own.
+- A run that a person stopped, or that the API account refused, is not a run that died. Its cost counts, and it is started again.
 - Work is scored even if the side said "not done". For Draoi that is the last attempt, or with several tasks what has joined. Draoi does not commit an attempt that the money limit cuts off, so the work of that attempt is not scored, while that of a plain run is.
+- A change that cannot be scored in three tries, while the real fix scores well on the same computer, counts as not correct, on both sides. This is done by hand: `result` in the record becomes `{"Correct": false}`.
+- A pilot on other issues comes first. Its results are not in the published numbers, and its cost counts only towards the limit. Draoi may be repaired after it.
+- If the pilot's costs say that the limit is too low for all issues, some are cut before the first paid start of the measurement, and this page then says how many. This is done by hand: ids are removed from the end of `drawn` in `tasks.json`, which is in random order.
 - No issue is dropped after the first paid run on it.
 - Draoi does not change between the first and the last measured run.
 
-With so few issues only a very large difference is clear. Each number and the difference between the paired results come with a 95% interval. Nothing is claimed about a difference whose interval includes zero.
+With so few issues only a very large difference is clear. Rates, costs and times per issue, the cost per correct result and their differences between the sides come with a 95% interval. Sums, counts of reasons and the person's time have none. With fewer than 10 issues, costs and times have none either. If few results are correct, the interval of the cost per correct result can lack a bound or be missing, and without a correct result there is no such cost. Nothing is claimed about a difference whose interval includes zero.
 
-**Known weaknesses:** all issues come from one private codebase, so others can repeat the method but not the numbers. For many issues only some of the fix's test files can be used, so "correct" can be too generous, for both sides alike. Descriptions may have been edited after the fix.
+**Known weaknesses:** all issues come from one private codebase, so others can repeat the method but not the numbers. For many issues only some of the fix's test files can be used, so "correct" can be too generous, for both sides alike. Descriptions may have been edited after the fix. Only Draoi gets a person's yes or no: a wrong plan that the person rejects becomes an honest "not done", not a false "done". That person is Draoi's author and knows the codebase.
 
 ## The two sides
 
@@ -102,7 +108,7 @@ An issue that does not match its checksum stops the program.
 | `tasks.json` | For each issue the test command and the hidden tests, or the reason for leaving it out. `drawn` has the sample |
 | `check/<id>.log` | What the tests that did not pass said |
 
-A person who reads the issues can add three files to the same folder:
+Whoever reads the issues can add three files to the same folder:
 
 | | |
 |---|---|
@@ -112,16 +118,16 @@ A person who reads the issues can add three files to the same folder:
 
 The program prints ids and counts, never those reasons or names.
 
-If it is stopped, or Docker fails, run it again: it goes on with the issues that have no result yet. A result holds for the issue's checksum, the Go version and its entry in `fair.json`. If one of them changes, the issue is checked again. **Delete `tasks.json` after a change of this program or its image**, which it does not notice. That is possible only before the first paid run. After it, a repair does not redo the check as long as `score.go`, `box.go` and the Go version stay the same. If they must change, the saved patches of the paid runs are scored again, and nothing is run again.
+If it is stopped, or Docker fails, run it again: it goes on with the issues that have no result yet. A result holds for the issue's checksum, the Go version and its entry in `fair.json`. If one of them changes, the issue is checked again. **Delete `tasks.json` after a change of this program or its image**, which it does not notice. That is possible only before the first paid run. After it, a repair does not redo the check as long as `score.go`, `box.go` and the Go version stay the same. If they must change, the saved patches of the paid runs are scored again, and nothing is run again. No command does that: it is done by hand.
 
 ## Running the measurement
 
-**This costs money.** Make an API key only for this, and give it a spending limit in the Claude Console. Save the key alone in `~/.config/draoi-measure/api-key`, and run `chmod 600` on that file. `-key <file>` names another one.
+**This costs money.** In the Claude Console, make a workspace only for this, set its monthly spend limit, and make the API key in that workspace. Save the key alone in `~/.config/draoi-measure/api-key`, and run `chmod 600` on that file. `-key <file>` names another one.
 
 ```
-go run ./measure plan -dir <folder> -limit 40
+go run ./measure plan -dir <folder> -limit 37
 go run ./measure approve -dir <folder>
-go run ./measure run -dir <folder> -limit 40
+go run ./measure run -dir <folder> -limit 37
 go run ./measure report -dir <folder>
 ```
 
@@ -130,14 +136,14 @@ go run ./measure report -dir <folder>
 | `plan` | Has Draoi plan each issue |
 | `approve` | Shows one issue and its plan after the other. Only a person at a terminal can answer, with Draoi's own question. `y` approves, and `n` rejects the plan for good. After anything else, such as Enter alone, Ctrl-C or a lost terminal, the plan waits for the next time. So it does if Draoi cannot finish after a `y`, for example because the plan's check took too long. The command then ends and says why. Only a plan whose check does not do what the plan says is no valid plan. All the time that a plan was shown counts as the person's time |
 | `run` | Does what is left of both sides, and scores it. An issue whose plan has no answer yet waits |
-| `plain` | Does only the plain side. Not needed, and it does not change the order of the sides |
+| `plain` | Does only the plain side. With it, the plain side goes first on every issue, so the measurement does not use it |
 | `report` | Prints the totals. It costs nothing |
 
 With `-pilot`, each command works on the issues of `pilot.json` and not on the sample. After the first paid run in the folder, also one of the pilot, `check` refuses to work, because it would draw again.
 
-**The limit** is for all that was ever started in the folder: both sides, planning, the pilot, and starts that died or were stopped. Once the total reaches it, nothing more starts. What runs then goes on, so the total can end above the limit, by up to about $2 or by what one plan costs. Each start is on record as $2 before it begins, and with its real cost afterwards. If a run was stopped or its cost is not known in full, it stays at $2, or at what is known if that is more.
+**The limit** is for all that was ever started in the folder: both sides, planning, the pilot, and starts that died or were stopped. Once the total reaches it, nothing more starts. What runs then goes on, so one start can pass the limit, by about $2 or by what one plan costs. **Give a limit a few dollars below the most that you want to spend.** Each start is on record as $2 before it begins, and with its real cost afterwards. If a run was stopped or its cost is not known in full, it stays at $2, or at what is known if that is more.
 
-If a command is stopped, run it again. What is finished is not started again. A command goes on after a run that died, but two in a row end it. Then look at the logs and run it again. That is also how a run that died gets its repeat. If the key or its spending limit is the problem, the command ends at once.
+If a command is stopped, run it again. What is finished is not started again. A command goes on after a run that died, but two in a row end it. Then look at the logs and run it again. That is also how a run that died gets its repeat. If the key or the spend limit is the problem, the command ends at once.
 
 If the program was killed, the agent in its container works on. No paid start happens while such containers exist, and the program does not remove them. Do that as shown under "The containers".
 
