@@ -1,6 +1,8 @@
 # Measuring Draoi
 
-This program compares a plain Claude Code run with Draoi on the same finished issues. This page is the method. It is published before the first paid run, and the results are published even if Draoi loses.
+This program compares a plain Claude Code run with Draoi on the same finished issues. This page is the method.
+
+**Status: the paid comparison has not been run, and none is planned. There are no results, so nothing here shows that Draoi does better or worse than a plain agent.** The program was tested with a scripted agent only. If someone runs it, the method below is fixed before the first paid run, and the results are to be published even if Draoi loses.
 
 ## The method
 
