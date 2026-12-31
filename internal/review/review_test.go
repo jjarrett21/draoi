@@ -214,12 +214,12 @@ func must(t *testing.T, err error) {
 	}
 }
 
-func TestReadme_FindingsExample(t *testing.T) {
-	readme, err := os.ReadFile("../../README.md")
+func TestDocs_FindingsExample(t *testing.T) {
+	page, err := os.ReadFile("../../docs/how-it-works.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, example, _ := strings.Cut(string(readme), "\n```\n{\n  \"findings\"")
+	_, example, _ := strings.Cut(string(page), "\n```\n{\n  \"findings\"")
 	example, _, _ = strings.Cut(example, "\n```\n")
 	if list, err := Read(written(t, "{\"findings\""+example), 1, 0); err != nil || len(list) != 1 || !list[0].Blocking() || list[0].Script == "" {
 		t.Errorf("%+v, %v", list, err)

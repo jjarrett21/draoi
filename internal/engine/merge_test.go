@@ -151,8 +151,8 @@ func TestMerge_WithDogma(t *testing.T) {
 }
 
 // The demo project, from a new repo to a merged result, with the commands that
-// the README gives for it.
-func TestMerge_AsTheReadmeSays(t *testing.T) {
+// the docs give for it.
+func TestMerge_AsTheDocsSay(t *testing.T) {
 	t.Parallel()
 	if _, err := os.Stat("../../demo"); os.IsNotExist(err) {
 		t.Skip("only the Go code is here")
@@ -178,8 +178,8 @@ func TestMerge_AsTheReadmeSays(t *testing.T) {
 		t.Fatal(err)
 	}
 	commands := strings.ReplaceAll(mergeCommands(t, string(b)), "\n  ", "\n")[2:]
-	if !strings.Contains(read(t, "../../README.md"), "\n```\n"+commands+"\n```\n") {
-		t.Errorf("the README does not give\n%s", commands)
+	if !strings.Contains(read(t, "../../docs/how-it-works.md"), "\n```\n"+commands+"\n```\n") {
+		t.Errorf("docs/how-it-works.md does not give\n%s", commands)
 	}
 	follow(t, root, "draoi/add", commands)
 	if got, err := exec.Command("sh", filepath.Join(root, "add.sh"), "10", "7").Output(); err != nil || string(got) != "17\n" {

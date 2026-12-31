@@ -1140,14 +1140,13 @@ func TestPlan_CtrlCWhileReading(t *testing.T) {
 	}
 }
 
-// demo/run.sh as a person runs it, and what the README shows of it.
+// demo/run.sh as a person runs it, and what the docs show of it.
 func TestDemo(t *testing.T) {
 	t.Parallel()
 	cmd := exec.Command("sh", "../../demo/run.sh")
 	cmd.Env = append(os.Environ(), "TMPDIR="+t.TempDir())
 	out, err := yes(t, cmd)
-	commits := regexp.MustCompile("[0-9a-f]{40}")
-	out = commits.ReplaceAllString(out, "COMMIT")
+	out = regexp.MustCompile("[0-9a-f]{40}").ReplaceAllString(out, "COMMIT")
 	defer func() {
 		if t.Failed() {
 			t.Log(out)
@@ -1168,15 +1167,24 @@ func TestDemo(t *testing.T) {
 		}
 	}
 	const question = "Approve and run these commands? [y/N] "
-	_, shown, _ := strings.Cut(string(readFile(t, "../../README.md")), "\n```\n"+question+"y\n")
-	shown, _, ok := strings.Cut(shown, "\n```\n")
-	if !ok || !strings.Contains(out, question) {
-		t.Fatal("the README shows no output of the demo")
+	if !strings.Contains(out, question) {
+		t.Errorf("no %q", question)
 	}
-	rest := out
-	for _, line := range strings.Split(commits.ReplaceAllString(shown, "COMMIT"), "\n") {
-		if _, rest, ok = strings.Cut(rest, line+"\n"); !ok {
-			t.Fatalf("the README shows %q, which is not there in that place", line)
+	showsRun(t, "../../docs/how-it-works.md", question+"y\n", out)
+}
+
+// showsRun checks that the block of the page that begins with start has only lines of out,
+// in that order. In out, each commit is COMMIT. The start itself is not looked for.
+func showsRun(t *testing.T, page, start, out string) {
+	t.Helper()
+	_, shown, _ := strings.Cut(string(readFile(t, page)), "\n```\n"+start)
+	shown, _, ok := strings.Cut(shown, "\n```\n")
+	if !ok {
+		t.Fatalf("%s shows no output of the demo", page)
+	}
+	for _, line := range strings.Split(regexp.MustCompile("[0-9a-f]{40}").ReplaceAllString(shown, "COMMIT"), "\n") {
+		if _, out, ok = strings.Cut(out, line+"\n"); !ok {
+			t.Fatalf("%s shows %q, which is not there in that place", page, line)
 		}
 	}
 }
@@ -1233,6 +1241,7 @@ func TestDemo_Large(t *testing.T) {
 			t.Errorf("no %q", want)
 		}
 	}
+	showsRun(t, "../../README.md", "[discount] Starting\n", out)
 	projects, err := filepath.Glob(filepath.Join(tmp, "draoi-demo.*", "project"))
 	if err != nil || len(projects) != 1 {
 		t.Fatalf("projects: %v, %v", projects, err)
@@ -1261,14 +1270,10 @@ func TestDemo_UnknownWord(t *testing.T) {
 	}
 }
 
-func TestReadme_ConfigExamplesLoad(t *testing.T) {
+func TestDocs_ConfigExamplesLoad(t *testing.T) {
 	t.Parallel()
-	readme, err := os.ReadFile("../../README.md")
-	if err != nil {
-		t.Fatal(err)
-	}
 	examples := 0
-	for i, block := range strings.Split("\n"+string(readme), "\n```") {
+	for i, block := range strings.Split("\n"+string(readFile(t, "../../docs/agents.md")), "\n```") {
 		_, text, _ := strings.Cut(block, "\n") // after the language, if any
 		var keys map[string]json.RawMessage
 		if i%2 == 0 || json.Unmarshal([]byte(text), &keys) != nil || keys["agent"] == nil && keys["agents"] == nil {
