@@ -26,7 +26,9 @@ func (r *run) lane(ctx context.Context) (outcome Outcome, err error) {
 		return "", err
 	}
 	if outcome, err := r.goOn(ctx); outcome != "" || err != nil {
-		return r.ended(outcome, err)
+		outcome, err = r.ended(outcome, err)
+		r.giveUp(ctx, err)
+		return outcome, err
 	}
 	return r.work(ctx)
 }
@@ -115,40 +117,49 @@ func (r *run) fitting(commits ...string) (string, error) {
 }
 
 // regain has the task build on its saved base, if that is what Draoi makes of a commit that
-// the goal branch was at and the task's approved proof.
+// the goal branch was at and the task's approved proof. Without any proof that is the commit
+// itself.
 func (r *run) regain() (bool, error) {
 	if r.st.Base == "" {
-		return false, nil
-	}
-	tip, err := r.repo.Resolve(r.st.Base + "^")
-	if err != nil {
-		if gitx.Interrupted(err) {
-			return false, err
-		}
 		return false, nil
 	}
 	r.team.mu.Lock()
 	list := slices.Clone(r.team.joined.List)
 	r.team.mu.Unlock()
-	// Those that an approval kept come first.
-	last := -1
-	for i, j := range list {
-		if j.Commit == tip {
-			last = i
+	for _, rev := range []string{r.st.Base + "^", r.st.Base} {
+		tip, err := r.repo.Resolve(rev)
+		if gitx.Interrupted(err) {
+			return false, err
+		}
+		if err != nil {
+			continue
+		}
+		// Those that an approval kept come first.
+		last := -1
+		for i, j := range list {
+			if j.Commit == tip {
+				last = i
+			}
+		}
+		if last < 0 && tip != r.approval.BaseCommit {
+			continue
+		}
+		if err := r.found(tip, r.team.ids(list[:last+1])); err != nil {
+			return false, err
+		}
+		if ours, err := r.rebase(); ours || err != nil {
+			return ours, err
 		}
 	}
-	if last < 0 && tip != r.approval.BaseCommit {
-		return false, nil
-	}
-	if err := r.found(tip, r.team.ids(list[:last+1])); err != nil {
-		return false, err
-	}
-	return r.rebase()
+	return false, nil
 }
 
 // rebase has r build on its saved base in place of the one that found has just made, if the
 // two are the same but for when they were made.
 func (r *run) rebase() (bool, error) {
+	if r.base == r.st.Base {
+		return true, nil
+	}
 	for _, parent := range []struct{ of, want string }{{"^", r.tip}, {"^2", ""}} {
 		at, err := r.repo.Resolve(r.st.Base + parent.of)
 		if gitx.Interrupted(err) {

@@ -38,6 +38,21 @@ type part struct {
 
 	ev     store.Evidence
 	output []byte // of its check; nil if none ran
+
+	// Of an open task: how it was before anything ran, and what finished says of that. An
+	// approval that keeps the work has it as attempt number, and work is then that commit.
+	last      *run
+	work, why string
+	number    int
+	base      string // of one of several: the commit that its check ran on
+}
+
+// history is where the work comes from that finished found.
+func (p *part) history() string {
+	if p.state.Kept != "" {
+		return "holds work kept from an earlier approval"
+	}
+	return "passed its check before a limit ended the run"
 }
 
 func (p *part) load(s *store.Store, reviewOff bool) (err error) {
@@ -91,10 +106,22 @@ func (p *part) keep(s *store.Store, commit, hash string, reviewOff bool) error {
 	return errors.Join(err, s.SaveReviews(p.task.ID, p.reviews))
 }
 
-// reset has the task start over. A process that could not be stopped stays recorded.
+// reset has the task start over, but for work that the approval keeps. A process that could
+// not be stopped stays recorded.
 func (p *part) reset() {
 	p.state = store.TaskState{Status: store.Pending, Attempt: p.state.LastNumber(), LeftPID: p.state.LeftPID, LeftPIDStart: p.state.LeftPIDStart}
 	p.reviews = store.Reviews{}
+	if p.number == 0 {
+		return
+	}
+	p.state.Status, p.state.Attempt, p.state.OverLimit = store.Verifying, p.number, true
+	p.state.Kept, p.state.KeptAs, p.state.KeptBy, p.state.Base = p.work, p.number, p.last.st.MadeBy, p.base
+	if p.last.st.KeptAs == p.last.st.Attempt {
+		p.state.KeptBy = p.last.st.KeptBy
+	}
+	if p.state.KeptBy == "" { // the state is from an older version
+		p.state.KeptBy = "not on record"
+	}
 }
 
 func (p *part) saveOpen(s *store.Store) error {
@@ -406,16 +433,9 @@ func (e *earlier) putBack(r gitx.Repo, s *store.Store, g contract.Goal, old, app
 	if len(changes) == 0 {
 		return nil
 	}
-	last := contract.Goal{ID: g.ID}
-	tasks, err := tasksAt(r, approved, g.ID)
+	last, err := goalAt(r, approved, g.ID)
 	if err != nil {
 		return err
-	}
-	if last.Proof, err = proofAt(r, approved, g.ID, tasks); err != nil {
-		return err
-	}
-	for _, id := range tasks {
-		last.Tasks = append(last.Tasks, contract.Task{ID: id})
 	}
 	var files []file
 	for _, p := range last.ProofFiles() {
@@ -455,19 +475,41 @@ func (e *earlier) putBack(r gitx.Repo, s *store.Store, g contract.Goal, old, app
 
 // holdsApproved reports whether the files of g at commit have this hash. It checks out nothing.
 func holdsApproved(r gitx.Repo, g contract.Goal, commit, hash string) (bool, error) {
-	var files []file
+	files, err := filesAt(r, g, commit)
+	if err != nil {
+		return false, err
+	}
+	got, err := sum(files, g)
+	return err == nil && got == hash, nil
+}
+
+// filesAt is what commit has of the files of g. It checks out nothing.
+func filesAt(r gitx.Repo, g contract.Goal, commit string) (files []file, err error) {
 	for _, p := range append(goalFiles(g), ownFiles...) {
 		data, exec, err := r.File(commit, p)
 		if noFile(err) {
 			continue // the hash says if it is needed
 		}
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		files = append(files, file{p, data, exec})
 	}
-	got, err := sum(files, g)
-	return err == nil && got == hash, nil
+	return files, nil
+}
+
+// goalAt is the goal at commit, with no more than what names its files.
+func goalAt(r gitx.Repo, commit, goal string) (g contract.Goal, err error) {
+	g.ID = goal
+	tasks, err := tasksAt(r, commit, goal)
+	if err != nil {
+		return g, err
+	}
+	for _, id := range tasks {
+		g.Tasks = append(g.Tasks, contract.Task{ID: id})
+	}
+	g.Proof, err = proofAt(r, commit, goal, tasks)
+	return g, err
 }
 
 func noFile(err error) bool { return errors.Is(err, gitx.ErrNoRef) || errors.Is(err, gitx.ErrNotFile) }
@@ -604,6 +646,7 @@ func tryAll(ctx context.Context, r gitx.Repo, g, view contract.Goal, cfg contrac
 			if t.commit, t.hash, err = partial(r, files, t.view, nil, nil, commit, approves(g.ID), modes); err != nil {
 				return err
 			}
+			p.base = t.commit
 		}
 		trials = append(trials, t)
 	}
@@ -724,6 +767,7 @@ func showParts(out io.Writer, parts []*part, list []store.Join, kept []string, e
 			}
 		case slices.ContainsFunc(list, func(j store.Join) bool { return j.Task == id }):
 			changed = append(changed, id)
+		case p.work != "":
 		case p.state.LastNumber() > 0:
 			again = append(again, fmt.Sprintf("%s (%d attempts so far)", id, p.state.LastNumber()))
 		}
@@ -732,6 +776,13 @@ func showParts(out io.Writer, parts []*part, list []store.Join, kept []string, e
 	line("warning: a yes keeps work that was accepted without a review on record", unreviewed)
 	line("Accepted before, but open again, as TASK.md or its tests changed or its evidence is gone", changed)
 	line("A yes starts these tasks over from the goal branch", again)
+	for _, p := range parts {
+		if p.work != "" {
+			fmt.Fprintf(out, "\nTask %s: attempt %d %s. A yes keeps its work, commit %s. The next run judges it again, before any builder starts.\n", p.task.ID, p.state.Attempt, p.history(), p.work)
+		} else if p.why != "" {
+			fmt.Fprintf(out, "\nTask %s: attempt %d %s. A yes does not use its work, because %s.\n", p.task.ID, p.state.Attempt, p.history(), p.why)
+		}
+	}
 	early.show(out, g)
 }
 

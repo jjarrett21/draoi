@@ -618,8 +618,8 @@ func TestLarge_BaseWithoutWork(t *testing.T) {
 	lacks(t, out, "[b] The commit")
 }
 
-// A run is stopped while a, which is finished, joins, and the time is up. Approving now would
-// drop its work, and a run needs no agent to join it.
+// A run is stopped while a, which is finished, joins, and the time is up. Approving now
+// would have its work reviewed again, and a run needs no agent to join it.
 func TestLarge_FinishedAtTheLimit(t *testing.T) {
 	t.Parallel()
 	for _, review := range []string{"off", "on"} {
@@ -653,7 +653,7 @@ func TestLarge_FinishedAtTheLimit(t *testing.T) {
 			outcome, _, err := runLarge(t, ctx, root, dir, c)
 			endsAs(t, outcome, "", err)
 			sound(t, root, "b")
-			next := "Next: run \"draoi run g\" again first: the work of these tasks is finished, but not on branch draoi/g yet, and approving now would drop it: a. "
+			next := "Next: run \"draoi run g\" again first: the work of these tasks is finished, but not on branch draoi/g yet, and approving now would have it judged again: a. "
 			wantAll(t, status(t, root), "out of budget: goal_minutes is reached\n", next)
 			if review == "on" {
 				// It uses the limits of GOAL.md.
@@ -667,7 +667,10 @@ func TestLarge_FinishedAtTheLimit(t *testing.T) {
 					t.Fatal(err)
 				}
 				changes(t, killed, "a", func(st *store.TaskState) { st.Settings = settings })
-				lacks(t, status(t, killed), "again first")
+				says := status(t, killed)
+				lacks(t, says, "again first")
+				wantAll(t, says, "What passed its check is kept, to be judged again: a. What starts again from nothing: c")
+				wantAll(t, mustApprove(t, killed), "a (attempt 1 as attempt 2)\n")
 			}
 			write(t, filepath.Join(dir, "free"), "")
 			again(t, root, OutOfBudget)

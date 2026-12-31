@@ -747,20 +747,18 @@ func TestLarge_LimitLeavesChecks(t *testing.T) {
 					t.Errorf("a: %+v", a)
 				}
 				for _, r := range rs {
-					wantAll(t, r, "Next: raise "+limit+" in GOAL.md", "What starts again from nothing: a, b, c, d")
+					wantAll(t, r, "Next: raise "+limit+" in GOAL.md", "\". What passed its check is kept, to be judged again: a. What starts again from nothing: b, c, d")
 				}
-				const drops = "The next approval drops its work, and refs/draoi/g/a/1 stays only for you to look at"
-				wantAll(t, out, "[a] the ", ". Attempt 1 passed its check but its review is not finished. "+drops)
-				wantAll(t, rs[0], "\n| a | waits for its review |", "Attempt 1 passed its check but did not join. "+drops)
+				const keeps = "The next approval keeps it if the task and its tests stay as they are"
+				wantAll(t, out, "[a] the ", ". Attempt 1 passed its check but its review is not finished. "+keeps)
+				wantAll(t, rs[0], "\n| a | waits for its review |", "Attempt 1 passed its check but did not join. "+keeps)
 				wantAll(t, rs[1], "\n  a: attempt 1 passed its check, waits for its review\n")
 				again(t, root, OutOfBudget) // the check runs again, and ends at once
 				if a := taskState(t, root, "a"); a.Status != store.Verifying || a.Counted != 0 {
 					t.Errorf("a: %+v", a)
 				}
-				wantAll(t, mustApprove(t, root), "A yes starts these tasks over from the goal branch: a (1 attempts so far), ")
-				if a := taskState(t, root, "a"); a.Status != store.Pending {
-					t.Errorf("a after the approval: %+v", a)
-				}
+				wantAll(t, mustApprove(t, root), "A yes starts these tasks over from the goal branch: b (1 attempts so far), c (1 attempts so far)\n", keptWork, "a (attempt 1 as attempt 2)\n")
+				holdsKept(t, root, 2)
 			})
 		}
 	}

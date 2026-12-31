@@ -38,7 +38,7 @@ type limits struct {
 	attempt, check, goal func(contract.Goal) time.Duration
 	plan                 time.Duration // of one start of the planner
 	skipped              int           // how many attempt numbers in a row may have a ref already
-	step                 func()        // called after each thing that a join, the last checks or the end of a run save
+	step                 func()        // called after each thing that an approval, a join, the last checks or the end of a run save
 }
 
 func standard() limits {
@@ -177,10 +177,15 @@ func (r *run) again() string { return fmt.Sprintf("\"draoi run %s\" continues it
 // do has the goal's one task worked on, and then looks at what that did to the rest.
 func (r *run) do(ctx context.Context) (Outcome, error) {
 	outcome, err := r.late(r.proceed(ctx))
-	if err != nil && r.judging && ctx.Err() == nil && !gitx.Interrupted(err) {
-		r.st.OverLimit = false // so that an approval drops work that no run gets through
-	}
+	r.giveUp(ctx, err)
 	return r.close(ctx, []*run{r}, func() error { return nil }, outcome, err)
+}
+
+// giveUp has an approval drop work that no run gets through: err kept this one from judging it.
+func (r *run) giveUp(ctx context.Context, err error) {
+	if err != nil && r.judging && ctx.Err() == nil && !gitx.Interrupted(err) {
+		r.st.OverLimit = false
+	}
 }
 
 // close is how a run that would end with outcome and err ends: it looks at what the work on
@@ -622,7 +627,7 @@ func (r *run) work(ctx context.Context) (Outcome, error) {
 }
 
 func (r *run) ended(outcome Outcome, err error) (Outcome, error) {
-	if err != nil && !r.moved && !r.proven {
+	if err != nil && !r.moved && !r.proven && r.st.Kept == "" { // kept work is still to be judged
 		// Nothing is counted against the task for a run that stopped. A PID is
 		// still recorded only if its processes may be alive.
 		r.st.Status, r.st.Baseline = store.Pending, false
@@ -763,13 +768,13 @@ func (r *run) attemptRefs() string {
 
 func (r *run) attemptRef(n int) string { return r.attemptRefs() + "/" + strconv.Itoa(n) }
 
-// outlook says what becomes of the work of attempt n, which passed its check. Only a goal with
-// one task has an approval keep it.
+// outlook says what becomes of the work of attempt n, which passed its check before a limit
+// ended the run.
 func (r *run) outlook(n int) string {
 	if r.team == nil {
 		return "Its work is kept as " + r.attemptRef(n)
 	}
-	return fmt.Sprintf("The next approval drops its work, and %s stays only for you to look at", r.attemptRef(n))
+	return "The next approval keeps it if the task and its tests stay as they are"
 }
 
 // free is the number of the next attempt. Only one without a ref is free: whatever is

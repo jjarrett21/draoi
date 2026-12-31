@@ -1026,6 +1026,27 @@ func TestApproveLarge_FailsAfterTheChecks(t *testing.T) {
 	}
 }
 
+// withFilters has git run programs wherever its settings allow one, and returns the file which
+// those make.
+func withFilters(t *testing.T, root string) (ran string) {
+	t.Helper()
+	ran = filepath.Join(t.TempDir(), "ran")
+	for key, value := range map[string]string{
+		"filter.x=y.smudge": "tee -a '" + ran + "'", "filter.x=y.clean": "tee -a '" + ran + "'", "filter.x=y.required": "true",
+		"filter.z.process": "echo >> '" + ran + "'", "core.fsmonitor": "echo >> '" + ran + "'",
+		"diff.external": "echo >> '" + ran + "'", "diff.d.textconv": "echo >> '" + ran + "'; cat",
+	} {
+		git(t, root, "config", key, value)
+	}
+	hook := filepath.Join(root, ".git/hooks/post-index-change")
+	write(t, hook, "#!/bin/sh\necho >> '"+ran+"'\n")
+	if err := os.Chmod(hook, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(root, ".git/info/attributes"), "* filter=x=y diff=d\n*_test.sh filter=z\n")
+	return ran
+}
+
 // Nothing that git is set to run may run before the yes: an agent can have set it.
 func TestApprove_RunsNothingBeforeTheYes(t *testing.T) {
 	t.Parallel()
@@ -1048,20 +1069,7 @@ func TestApprove_RunsNothingBeforeTheYes(t *testing.T) {
 				addTask(t, root, "c", "")
 			}
 			write(t, filepath.Join(root, "text.txt"), "changed\n")
-			ran := filepath.Join(t.TempDir(), "ran")
-			for key, value := range map[string]string{
-				"filter.x=y.smudge": "tee -a '" + ran + "'", "filter.x=y.clean": "tee -a '" + ran + "'", "filter.x=y.required": "true",
-				"filter.z.process": "echo >> '" + ran + "'", "core.fsmonitor": "echo >> '" + ran + "'",
-				"diff.external": "echo >> '" + ran + "'", "diff.d.textconv": "echo >> '" + ran + "'; cat",
-			} {
-				git(t, root, "config", key, value)
-			}
-			hook := filepath.Join(root, ".git/hooks/post-index-change")
-			write(t, hook, "#!/bin/sh\necho >> '"+ran+"'\n")
-			if err := os.Chmod(hook, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			write(t, filepath.Join(root, ".git/info/attributes"), "* filter=x=y diff=d\n*_test.sh filter=z\n")
+			ran := withFilters(t, root)
 			out, err := approve(root, "n\n")
 			if !errors.Is(err, ErrDeclined) {
 				t.Fatalf("err = %v\n%s", err, out)

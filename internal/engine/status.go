@@ -258,11 +258,15 @@ func (r *run) waitsFor() string {
 		return "waits for " + names(missing)
 	case r.proven && !r.joinable():
 		return fmt.Sprintf("attempt %d passed its check, waits for its review%s", r.st.Attempt, failed)
+	case r.unjudged():
+		return fmt.Sprintf("attempt %d %s", r.st.Attempt, heldOver)
 	case r.st.Status == store.Running || r.st.Status == store.Verifying:
 		return fmt.Sprintf("attempt %d was interrupted%s", r.st.Attempt, failed)
 	}
 	return "ready to start" + failed
 }
+
+const heldOver = "holds work kept from before the approval, and is to be judged again"
 
 // since is where the count of failed attempts starts.
 func since(st store.TaskState) string {
@@ -307,7 +311,7 @@ func (r *run) standing() (status, next string, err error) {
 			if at, err := r.repo.Resolve(r.attemptRef(r.st.Attempt)); err != nil || at != r.st.Kept {
 				return fmt.Sprintf("attempt %d does not hold the work that the approval kept", r.st.Attempt), run, nil
 			}
-			return fmt.Sprintf("attempt %d holds work kept from before the approval, and is to be judged again", r.st.Attempt), run, nil
+			return fmt.Sprintf("attempt %d %s", r.st.Attempt, heldOver), run, nil
 		}
 		if r.st.PID == 0 && !r.st.Baseline && cleared(r.reviews, r.st.Attempt) != "" {
 			return fmt.Sprintf("attempt %d has no open finding any more, and is to be judged again", r.st.Attempt), run, nil

@@ -38,6 +38,7 @@ type team struct {
 	mu     sync.Mutex
 	joined store.Joined // List: the tasks whose work the tip has
 
+	doubt      bool     // of mark: the last run was killed, so the next believes no review: see disbelieve
 	why, limit string   // the limit that ended the run
 	busy       string   // as in run, of any lane
 	passed     string   // where the checks of all joined tasks passed before any lane started
@@ -78,9 +79,7 @@ func (t *team) mark() {
 			}
 		}
 	}
-	if t.killed() && !t.g.ReviewOff {
-		return // the next run believes no review: see disbelieve
-	}
+	t.doubt = t.killed()
 	for _, r := range t.lanes {
 		if r.landedAt == "" && r.remember() == nil { // what cannot be read is for a run to say
 			r.believe()
@@ -364,7 +363,20 @@ func (r *run) joinable() bool {
 		return false
 	}
 	i := settled(r.reviews, r.commits[r.st.Attempt])
-	return r.g.ReviewOff || i >= 0 && r.reviews.List[i].ContractHash == r.taskEv.ContractHash
+	return r.g.ReviewOff || !r.team.doubt && i >= 0 && r.reviews.List[i].ContractHash == r.taskEv.ContractHash
+}
+
+// unjudged reports whether the last attempt is work that an approval kept, and that has not
+// passed its check since.
+func (r *run) unjudged() bool {
+	return r.st.Kept != "" && r.landedAt == "" && !r.proven && r.commits[r.st.Attempt] == r.st.Kept
+}
+
+// keepable reports whether the next approval keeps the work of the last attempt if only limits
+// change: see finishedPart.
+func (r *run) keepable() bool {
+	return (r.proven || r.unjudged()) && r.landedAt == "" && !r.isFinal() && r.st.Status == store.Verifying && r.st.Base != "" &&
+		(r.st.OverLimit || r.reached(r.team.final.st) != "") && len(against(r.reviews, r.st.Attempt)) == 0
 }
 
 // holds requires the goal branch to have only the work of the tasks that have joined, with
@@ -457,14 +469,19 @@ func (t *team) work(ctx context.Context) (Outcome, error) {
 	// Finished work first: it can still join when a limit is reached, one task after the other,
 	// as none has time left to wait for a name that another has. What cannot join then does not
 	// keep the rest from it. The run ends once a task needs an agent.
+	// Work that an approval kept comes next: it may need no builder.
+	rank := func(r *run) int {
+		switch {
+		case r.proven:
+			return 0
+		case r.unjudged():
+			return 1
+		}
+		return 2
+	}
 	turn := slices.Clone(t.lanes)
 	slices.SortStableFunc(turn, func(a, b *run) int {
-		if a.proven == b.proven {
-			return 0
-		} else if a.proven {
-			return -1
-		}
-		return 1
+		return rank(a) - rank(b)
 	})
 	limit, why := t.purse.spent()
 	for _, r := range t.lanes {

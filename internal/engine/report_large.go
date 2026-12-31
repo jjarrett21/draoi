@@ -30,7 +30,7 @@ func (t *team) report(outcome Outcome, failed error) error {
 	case outcome == Blocked:
 		next = t.retry()
 	case outcome == OutOfBudget:
-		if next = t.raise(t.limit); t.busy != "" { // first, as an approval would drop finished work
+		if next = t.raise(t.limit); t.busy != "" { // first, as an approval has finished work judged again
 			next = t.onceFree(t.busy)
 		}
 	}
@@ -125,12 +125,14 @@ func (t *team) reportRequirements(b *strings.Builder, accepted bool) {
 	}
 }
 
-// anew is how to have the tasks that are not done start over.
+// anew is how to go on with the tasks that are not done after an approval.
 func (t *team) anew() string {
-	var done, open []string
+	var done, kept, open []string
 	for _, r := range t.lanes {
 		if r.landedAt != "" {
 			done = append(done, r.task.ID)
+		} else if r.keepable() {
+			kept = append(kept, r.task.ID)
 		} else {
 			open = append(open, r.task.ID)
 		}
@@ -138,6 +140,9 @@ func (t *team) anew() string {
 	s := fmt.Sprintf("run \"draoi approve %[1]s\" and then \"draoi run %[1]s\"", t.g.ID)
 	if len(done) > 0 {
 		s += ". What is done stays done: " + names(done)
+	}
+	if len(kept) > 0 {
+		s += ". What passed its check is kept, to be judged again: " + names(kept)
 	}
 	if len(open) > 0 {
 		s += ". What starts again from nothing: " + names(open)
@@ -160,7 +165,7 @@ func (t *team) raise(limit string) string {
 		}
 	}
 	if len(finished) > 0 {
-		return fmt.Sprintf("run \"draoi run %[1]s\" again first: the work of these tasks is finished, but not on branch draoi/%[1]s yet, and approving now would drop it: %[2]s. After that, raise %[3]s in GOAL.md if the goal needs more", t.g.ID, names(finished), limit)
+		return fmt.Sprintf("run \"draoi run %[1]s\" again first: the work of these tasks is finished, but not on branch draoi/%[1]s yet, and approving now would have it judged again: %[2]s. After that, raise %[3]s in GOAL.md if the goal needs more", t.g.ID, names(finished), limit)
 	}
 	return fmt.Sprintf("raise %s in GOAL.md, then %s", limit, t.anew())
 }
@@ -246,7 +251,14 @@ func (r *run) standsAt() string {
 	}
 	s := fmt.Sprintf("not done; failed attempts since %s: %d", since(r.st), r.st.Counted)
 	if r.proven {
-		s += fmt.Sprintf(". Attempt %d passed its check but did not join. %s", r.st.Attempt, r.outlook(r.st.Attempt))
+		s += fmt.Sprintf(". Attempt %d passed its check but did not join", r.st.Attempt)
+	} else if r.unjudged() {
+		s += fmt.Sprintf(". Attempt %d %s", r.st.Attempt, heldOver)
+	}
+	if r.keepable() {
+		s += ". " + r.outlook(r.st.Attempt)
+	} else if r.proven || r.unjudged() {
+		s += fmt.Sprintf(". The next approval drops its work, and %s stays only for you to look at", r.attemptRef(r.st.Attempt))
 	}
 	if r.st.Attempt > 0 {
 		s += ". Its files are in " + name(filepath.Dir(r.s.AttemptDir(r.task.ID, r.st.Attempt)))
