@@ -480,3 +480,52 @@ func TestRun_Check(t *testing.T) {
 		})
 	}
 }
+
+// Without the fix, TestUnfair panics and takes the pass of TestFair with it. Scoring
+// does not run TestUnfair, and then TestFair passes without any change.
+func TestRun_Check_NoChange(t *testing.T) {
+	t.Parallel()
+	image := testImage(t)
+	tests := "package hush\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n" +
+		"func TestFair(t *testing.T) {\n\tif Add(0, 0) != 0 {\n\t\tt.Fatal()\n\t}\n}\n\n" +
+		"func TestUnfair(t *testing.T) {\n\tb, _ := os.ReadFile(\"fix.txt\")\n\t_ = b[0]\n}\n"
+	add := "\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 2) != 3 {\n\t\tt.Fatal()\n\t}\n}\n"
+	for name, c := range map[string]struct {
+		tests   string
+		fair    []string
+		leftOut string
+		must    []string
+	}{
+		"nothing else is fair": {tests, []string{"example.com/hush.TestFair"}, reasonNoChange, nil},
+		"one fails without the fix": {tests + add, []string{"example.com/hush.TestAdd", "example.com/hush.TestFair"}, "",
+			[]string{"example.com/hush TestAdd"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFolder(t, bug)
+			f.row["tagged"] = 0
+			refix(t, f, map[string]string{"add.go": goodAdd, "fix.txt": "x", "add_test.go": c.tests})
+			list, _ := json.Marshal(map[string][]string{"HUSH-7": c.fair})
+			write(t, filepath.Join(f.dir, "fair.json"), string(list))
+			var out bytes.Buffer
+			if code := run(context.Background(), []string{"check", "-dir", f.dir, "-go", "1.26.12"}, &out, &out); code != 0 {
+				t.Fatalf("exit code %d: %s", code, &out)
+			}
+			got := saved(t, f).Issues[0]
+			if got.LeftOut != c.leftOut || !slices.Equal(got.MustPass, c.must) || !slices.Contains(got.MustStillPass, "example.com/hush TestFair") ||
+				!slices.Equal(got.NotForFix, []string{"example.com/hush.TestFair"}) {
+				t.Fatalf("saved %+v", got)
+			}
+			if c.leftOut != "" {
+				if !strings.Contains(out.String(), "1 left out: "+c.leftOut+"\n") {
+					t.Errorf("printed %q", &out)
+				}
+				return
+			}
+			task := loaded(t, f, image)
+			task.MustPass, task.MustStillPass, task.Dropped = got.MustPass, got.MustStillPass, got.Dropped
+			if r, err := Score(context.Background(), task, nil, io.Discard); err != nil || r.Correct || !slices.Equal(r.Missing, c.must) {
+				t.Errorf("no change: got %+v, %v", r, err)
+			}
+		})
+	}
+}

@@ -23,6 +23,7 @@ const (
 	reasonService    = "its tests need Docker or another service"
 	reasonUnstable   = "no stable test for the fix"
 	reasonUnfair     = "no fair test for the fix"
+	reasonNoChange   = "code without a change would be correct"
 	reasonNewBox     = "its real fix is not correct in a new container"
 )
 
@@ -147,7 +148,7 @@ func check(ctx context.Context, dir, goVersion string, one func(context.Context,
 		return err
 	}
 	for _, reason := range []string{reasonReader, reasonDependency, reasonIncomplete, reasonNoPackage, reasonSlow,
-		reasonService, reasonUnstable, reasonUnfair, reasonNewBox} {
+		reasonService, reasonUnstable, reasonUnfair, reasonNoChange, reasonNewBox} {
 		if n := leftOut[reason]; n > 0 {
 			fmt.Fprintf(out, "%d left out: %s\n", n, reason)
 		}
@@ -168,7 +169,8 @@ func save(dir string, c checkedFile) error {
 	return os.Rename(name+".new", name)
 }
 
-// checkTask finds out which tests of an issue can be used, and scores the real fix with them.
+// checkTask finds out which tests of an issue can be used, and scores no change
+// and the real fix with them.
 func checkTask(ctx context.Context, t Task, log io.Writer) (Checked, error) {
 	adds, err := addsDependency(ctx, t)
 	if err != nil {
@@ -185,9 +187,32 @@ func checkTask(ctx context.Context, t Task, log io.Writer) (Checked, error) {
 	if err != nil || c.LeftOut != "" {
 		return c, err
 	}
-	fmt.Fprintln(log, "=== the real fix in a new container")
+	fmt.Fprintln(log, "=== no change, in a new container")
 	t.MustPass, t.MustStillPass, t.Dropped = c.MustPass, c.MustStillPass, c.Dropped
-	r, err := Score(ctx, t, fix, log)
+	r, err := Score(ctx, t, nil, log)
+	if err != nil {
+		return Checked{}, err
+	}
+	// A panic can have hidden that a test passes without the fix, and scoring may
+	// not run the test that panics.
+	for _, id := range c.MustPass {
+		if slices.Contains(r.Missing, id) {
+			continue
+		}
+		c.MustStillPass = append(c.MustStillPass, id)
+		if slices.Contains(t.Fair, fairName(id)) {
+			c.NotForFix = append(c.NotForFix, fairName(id))
+		}
+	}
+	slices.Sort(c.MustStillPass)
+	if c.MustPass = r.Missing; len(c.MustPass) == 0 {
+		c.LeftOut = reasonNoChange
+		return c, nil
+	}
+
+	fmt.Fprintln(log, "=== the real fix, in a new container")
+	t.MustPass, t.MustStillPass = c.MustPass, c.MustStillPass
+	r, err = Score(ctx, t, fix, log)
 	if err == nil && !r.Correct {
 		c.LeftOut = reasonNewBox
 	}
