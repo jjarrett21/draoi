@@ -47,7 +47,7 @@ Only issues with a result on both sides are in these numbers. The report says ho
 
 With so few issues only a very large difference is clear. Rates, costs and times per issue, the cost per correct result and their differences between the sides come with a 95% interval. Sums, counts of reasons and the person's time have none. With fewer than 10 issues, costs and times have none either. If few results are correct, the interval of the cost per correct result can lack a bound or be missing, and without a correct result there is no such cost. Nothing is claimed about a difference whose interval includes zero.
 
-**Known weaknesses:** all issues come from one private codebase, so others can repeat the method but not the numbers. For many issues only some of the fix's test files can be used, so "correct" can be too generous, for both sides alike. Descriptions may have been edited after the fix. Only Draoi gets a person's yes or no: a wrong plan that the person rejects becomes an honest "not done", not a false "done". That person is Draoi's author and knows the codebase.
+**Known weaknesses:** all issues come from one private codebase, so others can repeat the method but not the numbers. For many issues only some of the fix's test files can be used, so "correct" can be too generous, for both sides alike. Descriptions may have been edited after the fix. The readers kept 5 of the 12 issues with a doubt, mostly because the issue also allows a fix that the hidden tests would reject. That can be too strict, for both sides alike. Only Draoi gets a person's yes or no: a wrong plan that the person rejects becomes an honest "not done", not a false "done". That person is Draoi's author and knows the codebase.
 
 ## The two sides
 
