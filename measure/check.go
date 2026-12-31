@@ -18,9 +18,12 @@ const (
 	reasonReader     = "a reader's decision" // the reason itself can be private
 	reasonDependency = "its fix adds a dependency"
 	reasonNoPackage  = "no package passes before the fix"
+	reasonIncomplete = "all packages together take over an hour"
 	reasonSlow       = "its tests take over 10 minutes"
 	reasonService    = "its tests need Docker or another service"
 	reasonUnstable   = "no stable test for the fix"
+	reasonUnfair     = "no fair test for the fix"
+	reasonNewBox     = "its real fix is not correct in a new container"
 )
 
 // Checked is what tasks.json has about an issue. Without Command and LeftOut, the
@@ -29,12 +32,14 @@ type Checked struct {
 	Issue           string   `json:"issue"`
 	Sum             string   `json:"sum"` // as in sums.json
 	Go              string   `json:"go"`
+	Fair            []string `json:"fair"` // as in fair.json, null if the issue is not there
 	LeftOut         string   `json:"left_out,omitempty"`
 	LeftOutByReader string   `json:"left_out_by_reader,omitempty"`
 	Command         string   `json:"command,omitempty"` // the test command for both sides
 	MustPass        []string `json:"must_pass,omitempty"`
 	MustStillPass   []string `json:"must_still_pass,omitempty"`
 	Unstable        []string `json:"unstable,omitempty"`
+	NotForFix       []string `json:"not_for_fix,omitempty"` // those of Fair that are no stable test for the fix
 }
 
 type checkedFile struct {
@@ -50,26 +55,40 @@ func check(ctx context.Context, dir, goVersion string, one func(context.Context,
 		return err
 	}
 	var sums, reader map[string]string
+	var fair map[string][]string
 	var old, now checkedFile
-	for name, v := range map[string]any{"sums.json": &sums, "left-out.json": &reader, "tasks.json": &old} {
+	for name, v := range map[string]any{"sums.json": &sums, "left-out.json": &reader, "fair.json": &fair, "tasks.json": &old} {
 		if _, err := readJSON(dir, name, v); err != nil && (name == "sums.json" || !errors.Is(err, fs.ErrNotExist)) {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 	}
+	known := func(id string) bool { return slices.ContainsFunc(tasks, func(t Task) bool { return t.ID == id }) }
+	for id, tests := range fair {
+		if tests == nil || !known(id) {
+			return errors.New("fair.json: an entry has no list, or its issue is not in list.json")
+		}
+	}
 	for id, reason := range reader {
-		if reason == "" || !slices.ContainsFunc(tasks, func(t Task) bool { return t.ID == id }) {
+		if reason == "" || !known(id) {
 			return errors.New("left-out.json: an entry has no reason, or its issue is not in list.json")
 		}
 	}
 	for _, t := range tasks {
-		c := Checked{Issue: t.ID, Sum: sums[t.ID], Go: goVersion}
-		if i := slices.IndexFunc(old.Issues, func(o Checked) bool { return o.Issue == c.Issue && o.Sum == c.Sum && o.Go == c.Go }); i >= 0 {
+		c := Checked{Issue: t.ID, Sum: sums[t.ID], Go: goVersion, Fair: fair[t.ID]}
+		if i := slices.IndexFunc(old.Issues, func(o Checked) bool {
+			return o.Issue == c.Issue && o.Sum == c.Sum && o.Go == c.Go && slices.Equal(o.Fair, c.Fair) && (o.Fair == nil) == (c.Fair == nil)
+		}); i >= 0 {
 			c = old.Issues[i]
 		}
 		c.LeftOutByReader = reader[t.ID]
 		now.Issues = append(now.Issues, c)
 	}
 	if err := os.MkdirAll(filepath.Join(dir, "check"), 0o700); err != nil {
+		return err
+	}
+
+	// If this run stops, results and a draw that no longer hold must be gone.
+	if err := save(dir, now); err != nil {
 		return err
 	}
 
@@ -83,6 +102,7 @@ func check(ctx context.Context, dir, goVersion string, one func(context.Context,
 		if err != nil {
 			return err
 		}
+		t.Fair = c.Fair
 		got, err := one(ctx, t, log)
 		err = errors.Join(err, log.Close())
 		if ctx.Err() != nil {
@@ -93,7 +113,7 @@ func check(ctx context.Context, dir, goVersion string, one func(context.Context,
 			fmt.Fprintf(out, "%s: not checked: %v\n", t.ID, err)
 			continue
 		}
-		got.Issue, got.Sum, got.Go = c.Issue, c.Sum, c.Go
+		got.Issue, got.Sum, got.Go, got.Fair = c.Issue, c.Sum, c.Go, c.Fair
 		*c = got
 		if err := save(dir, now); err != nil {
 			return err
@@ -107,6 +127,9 @@ func check(ctx context.Context, dir, goVersion string, one func(context.Context,
 	var usable []Task
 	leftOut := map[string]int{}
 	for i, c := range now.Issues {
+		if n := len(c.NotForFix); n > 0 {
+			fmt.Fprintf(out, "%s: %d in fair.json not a stable test for the fix, see not_for_fix in tasks.json\n", c.Issue, n)
+		}
 		switch {
 		case c.LeftOutByReader != "":
 			leftOut[reasonReader]++
@@ -122,7 +145,8 @@ func check(ctx context.Context, dir, goVersion string, one func(context.Context,
 	if err := save(dir, now); err != nil {
 		return err
 	}
-	for _, reason := range []string{reasonReader, reasonDependency, reasonNoPackage, reasonSlow, reasonService, reasonUnstable} {
+	for _, reason := range []string{reasonReader, reasonDependency, reasonIncomplete, reasonNoPackage, reasonSlow,
+		reasonService, reasonUnstable, reasonUnfair, reasonNewBox} {
 		if n := leftOut[reason]; n > 0 {
 			fmt.Fprintf(out, "%d left out: %s\n", n, reason)
 		}
@@ -143,8 +167,8 @@ func save(dir string, c checkedFile) error {
 	return os.Rename(name+".new", name)
 }
 
-// checkTask finds out in a box which tests of an issue can be used.
-func checkTask(ctx context.Context, t Task, log io.Writer) (_ Checked, err error) {
+// checkTask finds out which tests of an issue can be used, and scores the real fix with them.
+func checkTask(ctx context.Context, t Task, log io.Writer) (Checked, error) {
 	adds, err := addsDependency(ctx, t)
 	if err != nil {
 		return Checked{}, err
@@ -152,11 +176,26 @@ func checkTask(ctx context.Context, t Task, log io.Writer) (_ Checked, err error
 	if adds {
 		return Checked{LeftOut: reasonDependency}, nil
 	}
-	mods, err := modules(ctx, t)
+	fix, err := git(ctx, t.Repo, nil, "diff", "--binary", t.Base, t.Fix)
 	if err != nil {
 		return Checked{}, err
 	}
-	fix, err := git(ctx, t.Repo, nil, "diff", "--binary", t.Base, t.Fix)
+	c, err := findTests(ctx, t, fix, log)
+	if err != nil || c.LeftOut != "" {
+		return c, err
+	}
+	fmt.Fprintln(log, "=== the real fix in a new container")
+	t.MustPass, t.MustStillPass = c.MustPass, c.MustStillPass
+	r, err := Score(ctx, t, fix, log)
+	if err == nil && !r.Correct {
+		c.LeftOut = reasonNewBox
+	}
+	return c, err
+}
+
+// findTests compares the code before the fix with the fixed code in one box.
+func findTests(ctx context.Context, t Task, fix []byte, log io.Writer) (_ Checked, err error) {
+	mods, err := modules(ctx, t)
 	if err != nil {
 		return Checked{}, err
 	}
@@ -173,6 +212,9 @@ func checkTask(ctx context.Context, t Task, log io.Writer) (_ Checked, err error
 	start, err := runTests(ctx, b, t, mods, nil, coldLimit, log)
 	if err != nil {
 		return Checked{}, err
+	}
+	if start.stopped {
+		return Checked{LeftOut: reasonIncomplete}, nil
 	}
 	command := testCommand(t, mods, start.states)
 	if command == "" {
@@ -217,11 +259,14 @@ func checkTask(ctx context.Context, t Task, log io.Writer) (_ Checked, err error
 	}
 
 	c := Checked{Command: command}
-	c.MustPass, c.MustStillPass, c.Unstable = sortTests(before, fixed)
+	c.MustPass, c.MustStillPass, c.Unstable = sortTests(start.states, before, fixed)
 	if len(c.MustPass) > 0 {
+		if c.MustPass, c.NotForFix = onlyFair(c.MustPass, t.Fair); len(c.MustPass) == 0 {
+			c.LeftOut = reasonUnfair
+		}
 		return c, nil
 	}
-	c = Checked{LeftOut: reasonUnstable, Unstable: c.Unstable}
+	c.LeftOut, c.NotForFix = reasonUnstable, t.Fair
 	if slices.ContainsFunc(hidden, func(pkg string) bool { return last.service[pkg] }) {
 		c.LeftOut = reasonService
 	}
@@ -294,10 +339,31 @@ func testCommand(t Task, mods []module, states map[string]string) string {
 	return strings.Join(commands, " && ")
 }
 
+// onlyFair keeps those of must that are in fair, or all if there is no such list.
+// unknown gets what is only in fair.
+func onlyFair(must, fair []string) (kept, unknown []string) {
+	if fair == nil {
+		return must, nil
+	}
+	name := func(id string) string { return strings.Replace(id, " ", ".", 1) }
+	for _, id := range must {
+		if slices.Contains(fair, name(id)) {
+			kept = append(kept, id)
+		}
+	}
+	for _, f := range fair {
+		if !slices.ContainsFunc(must, func(id string) bool { return name(id) == f }) {
+			unknown = append(unknown, f)
+		}
+	}
+	return kept, unknown
+}
+
 // sortTests compares the runs without the fix and those with it. must gets the
 // tests that always fail before and always pass after, still those that always
-// pass, and unstable those that change from run to run.
-func sortTests(before, after []map[string]string) (must, still, unstable []string) {
+// pass, and unstable those that change from run to run. A test that passed on
+// Base, and only did not run beside the hidden tests, is an old one.
+func sortTests(base map[string]string, before, after []map[string]string) (must, still, unstable []string) {
 	ids := map[string]bool{}
 	for _, run := range slices.Concat(before, after) {
 		for id := range run {
@@ -308,6 +374,8 @@ func sortTests(before, after []map[string]string) (must, still, unstable []strin
 		b, a := always(before, id), always(after, id)
 		switch {
 		case !isTest:
+		case a == "pass" && base[id] == "pass" && !slices.ContainsFunc(before, func(run map[string]string) bool { return run[id] == "fail" }):
+			still = append(still, id)
 		case b == "" || a == "":
 			unstable = append(unstable, id)
 		case b == "fail" && a == "pass":

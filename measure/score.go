@@ -30,8 +30,9 @@ type Result struct {
 }
 
 // Score runs the hidden tests on patch, a change to t.Base. An error means that
-// there is no result, for example because Docker failed.
-func Score(ctx context.Context, t Task, patch []byte) (_ Result, err error) {
+// there is no result, for example because Docker failed. log gets what tests that
+// did not pass said, which can hold private names.
+func Score(ctx context.Context, t Task, patch []byte, log io.Writer) (_ Result, err error) {
 	if len(t.MustPass) == 0 {
 		return Result{}, errors.New("the free check has found no tests for this issue")
 	}
@@ -39,15 +40,15 @@ func Score(ctx context.Context, t Task, patch []byte) (_ Result, err error) {
 	if err != nil {
 		return Result{}, err
 	}
-	b, err := Open(ctx, t.Image, t, io.Discard)
+	b, err := Open(ctx, t.Image, t, log)
 	if err != nil {
 		return Result{}, err
 	}
 	defer func() { err = errors.Join(err, b.Close()) }()
-	if err := prepare(ctx, b, t, patch, true, io.Discard); err != nil {
+	if err := prepare(ctx, b, t, patch, true, log); err != nil {
 		return Result{}, err
 	}
-	r, err := runTests(ctx, b, t, mods, packages(slices.Concat(t.MustPass, t.MustStillPass)), coldLimit, io.Discard)
+	r, err := runTests(ctx, b, t, mods, packages(slices.Concat(t.MustPass, t.MustStillPass)), coldLimit, log)
 	if err != nil {
 		return Result{}, err
 	}
@@ -194,32 +195,40 @@ func runTests(ctx context.Context, b Box, t Task, mods []module, pkgs []string, 
 		if err != nil {
 			return testRun{}, fmt.Errorf("run the tests: %w", err)
 		}
-		if out.docker || code == 137 {
-			return testRun{}, errors.New("run the tests: Docker has too little memory or disk")
+		if code == 137 {
+			out.docker = true
 		}
 	}
-	return testRun{out.results(), out.service, stopped}, nil
+	states, err := out.results()
+	if err != nil {
+		return testRun{}, err
+	}
+	if out.docker {
+		return testRun{}, errors.New("run the tests: Docker has too little memory or disk")
+	}
+	return testRun{states, out.service, stopped}, nil
 }
 
 var (
-	// What go says when the kernel ended a process, or the disk is full. A test's
-	// own message about a killed process looks different.
+	// What go says when the kernel ended a process, or the disk is full.
+	killed       = regexp.MustCompile(`(?m)^signal: killed$`)
 	dockerFailed = regexp.MustCompile(`(?m)^signal: killed$|/(compile|link|asm|vet): signal: killed|no space left on device`)
 	needsService = regexp.MustCompile(`(?i)docker|testcontainers|connection refused|no such host|dial (tcp|udp|unix)|[A-Z]_(URL|URI|DSN|HOST|ADDR)\b.*\b(not set|unset|empty|missing|required)`)
 )
 
 // events reads what `go test -json` writes. What tests that did not pass said goes to log.
 type events struct {
-	log     io.Writer
-	rest    []byte            // the start of a line
-	states  map[string]string // pass, fail or skip for each "package" and "package test"
-	said    map[string]string
-	service map[string]bool
-	docker  bool // Docker failed, not a test
+	log      io.Writer
+	rest     []byte            // the start of a line
+	states   map[string]string // pass, fail or skip for each "package" and "package test"
+	finished map[string]bool   // packages whose tests all ran, with no panic since
+	said     map[string]string
+	service  map[string]bool
+	docker   bool // Docker failed, not a test
 }
 
 func newEvents(log io.Writer) *events {
-	return &events{log: log, states: map[string]string{}, said: map[string]string{}, service: map[string]bool{}}
+	return &events{log: log, states: map[string]string{}, finished: map[string]bool{}, said: map[string]string{}, service: map[string]bool{}}
 }
 
 func (e *events) Write(b []byte) (int, error) {
@@ -256,37 +265,83 @@ func (e *events) line(line []byte) error {
 		if len(e.said[id]) < 100_000 {
 			e.said[id] += ev.Output
 		}
+		if ev.Test != "" {
+			break
+		}
+		// The testing package ends with one of these lines, unless the tests did not all run.
+		if ev.Output == "PASS\n" || ev.Output == "FAIL\n" {
+			e.finished[id] = true
+		} else if strings.HasPrefix(ev.Output, "panic: ") || strings.HasPrefix(ev.Output, "fatal error: ") {
+			e.finished[id] = false
+		}
 	case "pass", "fail", "skip":
 		e.states[id] = ev.Action
-		said := e.said[id]
+		if ev.Test == "" {
+			return e.end(id)
+		}
+		if ev.Action != "pass" {
+			return e.tell(id)
+		}
 		delete(e.said, id)
-		if ev.Action == "pass" {
-			return nil
-		}
-		e.docker = e.docker || dockerFailed.MatchString(said)
-		if needsService.MatchString(said) {
-			e.service[ev.Package] = true
-		}
-		_, err := io.WriteString(e.log, said)
-		return err
 	}
 	return nil
 }
 
-// results has the state of each package and test that ended. In a package that
-// did not end, or that failed though no test did (a panic, an exit), no test passed.
-func (e *events) results() map[string]string {
+// tell logs what a test or a package said.
+func (e *events) tell(id string) error {
+	said := e.said[id]
+	delete(e.said, id)
+	if needsService.MatchString(said) {
+		pkg, _, _ := strings.Cut(id, " ")
+		e.service[pkg] = true
+	}
+	_, err := io.WriteString(e.log, said)
+	return err
+}
+
+// end looks at what is left of a package: its own words, and those of tests that
+// did not end. If the process was killed, go says so in the name of such a test.
+func (e *events) end(pkg string) error {
+	if e.states[pkg] == "pass" {
+		delete(e.said, pkg)
+	}
+	var ids []string
+	for id := range e.said {
+		if id == pkg || strings.HasPrefix(id, pkg+" ") {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		e.docker = e.docker || killed.MatchString(e.said[id]) || id == pkg && dockerFailed.MatchString(e.said[id])
+		if err := e.tell(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// results has the state of each package and test that ended. A pass does not count,
+// and is not there, if its package did not finish or failed though no test did.
+func (e *events) results() (map[string]string, error) {
+	for id := range e.said {
+		pkg, _, _ := strings.Cut(id, " ")
+		if err := e.end(pkg); err != nil {
+			return nil, err
+		}
+	}
 	failed := map[string]bool{}
 	for id, state := range e.states {
 		if pkg, _, isTest := strings.Cut(id, " "); isTest && state == "fail" {
 			failed[pkg] = true
 		}
 	}
-	for id := range e.states {
+	for id, state := range e.states {
 		pkg, _, isTest := strings.Cut(id, " ")
-		if end := e.states[pkg]; isTest && (end == "" || end == "fail" && !failed[pkg]) {
-			e.states[id] = "fail"
+		end := e.states[pkg]
+		if isTest && state == "pass" && (!e.finished[pkg] || end == "" || end == "fail" && !failed[pkg]) {
+			delete(e.states, id)
 		}
 	}
-	return e.states
+	return e.states, nil
 }

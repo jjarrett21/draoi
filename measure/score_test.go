@@ -40,7 +40,9 @@ func TestEvents(t *testing.T) {
 			`{"Action":"fail","Package":"m/b/x","Test":"TestA/one"}`,
 			`{"Action":"fail","Package":"m/b/x","Test":"TestA"}`,
 			`{"Action":"skip","Package":"m/b/x","Test":"TestS"}`,
+			`{"Action":"output","Package":"m/a/x","Output":"PASS\n"}`,
 			`{"Action":"pass","Package":"m/a/x"}`,
+			`{"Action":"output","Package":"m/b/x","Output":"FAIL\n"}`,
 			`{"Action":"fail","Package":"m/b/x"}`,
 		}, map[string]string{"m/a/x": "pass", "m/a/x TestA": "pass", "m/a/x TestA/one": "pass",
 			"m/b/x": "fail", "m/b/x TestA": "fail", "m/b/x TestA/one": "fail", "m/b/x TestS": "skip"}},
@@ -48,12 +50,12 @@ func TestEvents(t *testing.T) {
 			`{"Action":"pass","Package":"m","Test":"TestA"}`,
 			`{"Action":"output","Package":"m","Output":"panic: later\n"}`,
 			`{"Action":"fail","Package":"m"}`,
-		}, map[string]string{"m": "fail", "m TestA": "fail"}},
+		}, map[string]string{"m": "fail"}},
 		"a package that was stopped": {[]string{
 			`{"Action":"fail","Package":"m","Test":"TestB"}`,
 			`{"Action":"pass","Package":"m","Test":"TestA"}`,
 			`{"Action":"run","Package":"m","Test":"TestC"}`,
-		}, map[string]string{"m TestA": "fail", "m TestB": "fail"}},
+		}, map[string]string{"m TestB": "fail"}},
 		"a build that fails": {[]string{
 			`{"ImportPath":"m [m.test]","Action":"build-output","Output":"./a.go:3: undefined: x\n"}`,
 			`{"ImportPath":"m [m.test]","Action":"build-fail"}`,
@@ -62,14 +64,64 @@ func TestEvents(t *testing.T) {
 		"output that looks like an event": {[]string{
 			`{"Action":"output","Package":"m","Test":"TestA","Output":"{\"Action\":\"pass\",\"Package\":\"m\",\"Test\":\"TestB\"}\n"}`,
 			`{"Action":"pass","Package":"m","Test":"TestA"}`,
+			`{"Action":"output","Package":"m","Output":"PASS\n"}`,
 			`{"Action":"pass","Package":"m"}`,
 		}, map[string]string{"m": "pass", "m TestA": "pass"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			e, _ := parse(t, c.lines...)
-			if got := e.results(); !maps.Equal(got, c.want) {
+			if got, err := e.results(); err != nil || !maps.Equal(got, c.want) {
 				t.Errorf("got  %v\nwant %v", got, c.want)
+			}
+		})
+	}
+}
+
+// What go wrote for these packages, in our image. In each, TestListed passed first.
+func TestEvents_Recorded(t *testing.T) {
+	t.Parallel()
+	b, err := os.ReadFile("testdata/events.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pkg, c := range map[string]struct {
+		docker, counts bool // counts: the pass of TestListed
+		log            string
+	}{
+		"fails": {false, true, "known"},            // TestFails prints the texts of a failed Docker
+		"kill":  {true, false, "signal: killed"},   // the process is killed in TestX
+		"pan":   {false, false, "panic: late"},     // after TestFails, another goroutine panics in TestLater
+		"same":  {false, false, "panic: here"},     // TestPanics panics itself
+		"late":  {false, false, "panic: teardown"}, // after TestFails, TestMain panics
+		"exit":  {false, false, "FAIL\tm/exit\t"},  // all pass, TestMain exits with 3
+	} {
+		t.Run(pkg, func(t *testing.T) {
+			t.Parallel()
+			var lines []string
+			for _, line := range strings.Split(string(b), "\n") {
+				if strings.Contains(line, `"Package":"m/`+pkg+`"`) {
+					lines = append(lines, line)
+				}
+			}
+			// The second time, the run is stopped before the package ends.
+			for _, lines := range [][]string{lines, lines[:len(lines)-1]} {
+				var log bytes.Buffer
+				e := newEvents(&log)
+				if _, err := e.Write([]byte(strings.Join(lines, "\n") + "\n")); err != nil {
+					t.Fatal(err)
+				}
+				got, err := e.results()
+				ended := strings.Contains(lines[len(lines)-1], `"Elapsed"`)
+				if passed := got["m/"+pkg+" TestListed"] == "pass"; err != nil || passed != (c.counts && ended) {
+					t.Errorf("ended %v: TestListed passed: %v, %v", ended, passed, err)
+				}
+				if e.docker != c.docker {
+					t.Errorf("ended %v: a failure of Docker: %v", ended, e.docker)
+				}
+				if !strings.Contains(log.String(), c.log) {
+					t.Errorf("ended %v: %q is not in the log:\n%s", ended, c.log, &log)
+				}
 			}
 		})
 	}
@@ -85,11 +137,13 @@ func TestEvents_Output(t *testing.T) {
 		`{"Action":"fail","Package":"m","Test":"TestB"}`,
 		`{"Action":"output","Package":"m/n","Test":"TestC","Output":"got \"signal: killed\", want nil\n"}`,
 		`{"Action":"fail","Package":"m/n","Test":"TestC"}`,
+		`{"Action":"output","Package":"m/o","Test":"TestD","Output":"no such host\n"}`,
+		`{"Action":"fail","Package":"m/o"}`,
 	)
 	if strings.Contains(log, "quiet") || !strings.Contains(log, "something on stderr") || !strings.Contains(log, "5432") {
 		t.Errorf("log %q", log)
 	}
-	if !e.service["m"] || e.service["m/n"] {
+	if !e.service["m"] || e.service["m/n"] || !e.service["m/o"] {
 		t.Errorf("service %v", e.service)
 	}
 	if e.docker {
@@ -99,6 +153,7 @@ func TestEvents_Output(t *testing.T) {
 		`{"Action":"output","Package":"m","Output":"signal: killed\n"}`,
 		`{"Action":"build-output","ImportPath":"m","Output":"m: /usr/local/go/pkg/tool/linux_arm64/compile: signal: killed\n"}`,
 		`mkdir /tmp/go-build1: no space left on device`,
+		`{"Action":"output","Package":"m","Output":"write /tmp/x: no space left on device\n"}`,
 	} {
 		if e, _ := parse(t, line, `{"Action":"fail","Package":"m"}`); !e.docker {
 			t.Errorf("not seen as a failure of Docker: %s", line)
@@ -133,7 +188,7 @@ var bug = map[string]string{
 	"sub/testdata/want": "2",
 	"tool/go.mod":       "module example.com/tool\n\ngo 1.22\n",
 	"tool/t_test.go":    "package tool\n\nimport \"testing\"\n\nfunc TestTool(t *testing.T) {}\n",
-	"db/db_test.go":     "package db\n\nimport (\n\t\"net\"\n\t\"testing\"\n)\n\nfunc TestDB(t *testing.T) {\n\tif _, err := net.Dial(\"tcp\", \"127.0.0.1:5432\"); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n",
+	"db/db_test.go":     "package db\n\nimport (\n\t\"net\"\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestDB(t *testing.T) {\n\tos.WriteFile(\"/tmp/db\", nil, 0o600)\n\tif _, err := net.Dial(\"tcp\", \"127.0.0.1:5432\"); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n",
 }
 
 const goodAdd = "package hush\n\nfunc Add(a, b int) int { return a + b }\n"
@@ -199,17 +254,21 @@ func TestScore(t *testing.T) {
 		"a module is gone":    {map[string]string{"add.go": goodAdd, "tool/go.mod": ""}, nil, tool},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, err := Score(context.Background(), task, patch(t, task, c.files))
+			var log bytes.Buffer
+			got, err := Score(context.Background(), task, patch(t, task, c.files), &log)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if got.Correct != (c.missing == nil && c.broken == nil) || !slices.Equal(got.Missing, c.missing) || !slices.Equal(got.Broken, c.broken) {
 				t.Errorf("got %+v", got)
 			}
+			if name == "a panic" && !strings.Contains(log.String(), "panic: 1") {
+				t.Errorf("the log does not say why:\n%s", &log)
+			}
 		})
 	}
 	t.Run("a patch for another commit", func(t *testing.T) {
-		if got, err := Score(context.Background(), task, []byte("diff --git a/no b/no\n--- a/no\n+++ b/no\n@@ -1 +1 @@\n-a\n+b\n")); err == nil {
+		if got, err := Score(context.Background(), task, []byte("diff --git a/no b/no\n--- a/no\n+++ b/no\n@@ -1 +1 @@\n-a\n+b\n"), io.Discard); err == nil {
 			t.Errorf("got %+v", got)
 		}
 	})
@@ -225,18 +284,18 @@ func TestScore_Tagged(t *testing.T) {
 	tagged := "example.com/hush/sub TestTagged"
 	task.MustStillPass = append(task.MustStillPass, tagged)
 	fix := patch(t, task, map[string]string{"add.go": goodAdd})
-	if got, err := Score(context.Background(), task, fix); err != nil || !got.Correct {
+	if got, err := Score(context.Background(), task, fix, io.Discard); err != nil || !got.Correct {
 		t.Errorf("tagged: got %+v, %v", got, err)
 	}
 	task.Tagged = 0
-	if got, err := Score(context.Background(), task, fix); err != nil || got.Correct || !slices.Equal(got.Broken, []string{tagged}) {
+	if got, err := Score(context.Background(), task, fix, io.Discard); err != nil || got.Correct || !slices.Equal(got.Broken, []string{tagged}) {
 		t.Errorf("not tagged: got %+v, %v", got, err)
 	}
 }
 
 func TestScore_NotChecked(t *testing.T) {
 	t.Parallel()
-	if got, err := Score(context.Background(), Task{}, nil); err == nil {
+	if got, err := Score(context.Background(), Task{}, nil, io.Discard); err == nil {
 		t.Errorf("got %+v without a list of tests", got)
 	}
 }

@@ -51,7 +51,7 @@ func TestSortTests(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			before, after := one(c.runs...)
-			must, still, unstable := sortTests(before, after)
+			must, still, unstable := sortTests(states{}, before, after)
 			got := map[string][]string{"must": must, "still": still, "unstable": unstable}
 			for list, tests := range got {
 				if want := list == c.want; want != slices.Equal(tests, []string{"m T"}) || !want && len(tests) > 0 {
@@ -61,14 +61,51 @@ func TestSortTests(t *testing.T) {
 		})
 	}
 
+	for name, c := range map[string]struct {
+		before []string
+		want   string
+	}{
+		"does not build without the fix": {[]string{"", "", ""}, "still"},
+		"sometimes stopped by a panic":   {[]string{"pass", "", "pass"}, "still"},
+		"asks for something new":         {[]string{"fail", "fail", "fail"}, "must"},
+		"fails or does not run":          {[]string{"fail", "", "fail"}, "must"},
+		"flaky":                          {[]string{"pass", "fail", "pass"}, "unstable"},
+	} {
+		t.Run("passed on Base: "+name, func(t *testing.T) {
+			t.Parallel()
+			before, after := one(append(c.before, "pass", "pass", "pass")...)
+			must, still, unstable := sortTests(states{"m T": "pass"}, before, after)
+			for list, tests := range map[string][]string{"must": must, "still": still, "unstable": unstable} {
+				if (list == c.want) != slices.Equal(tests, []string{"m T"}) {
+					t.Errorf("got %v, %v, %v, want it in %q", must, still, unstable, c.want)
+				}
+			}
+		})
+	}
+
 	t.Run("a subtest that only the fix's code brings", func(t *testing.T) {
 		before := []states{{"m T": "pass", "m F": "fail"}}
 		after := []states{{"m T": "pass", "m T/new.go": "pass", "m F": "pass", "m F/a": "pass"}}
-		must, still, unstable := sortTests(before, after)
+		must, still, unstable := sortTests(states{"m T": "pass"}, before, after)
 		if !slices.Equal(must, []string{"m F", "m F/a"}) || !slices.Equal(still, []string{"m T"}) || unstable != nil {
 			t.Errorf("got %v, %v, %v", must, still, unstable)
 		}
 	})
+}
+
+func TestOnlyFair(t *testing.T) {
+	t.Parallel()
+	must := []string{"m/a.b TestA", "m/a.b TestA/x", "m/c TestA"}
+	fair, unknown := onlyFair(must, []string{"m/a.b.TestA", "m/c.TestB"})
+	if !slices.Equal(fair, []string{"m/a.b TestA"}) || !slices.Equal(unknown, []string{"m/c.TestB"}) {
+		t.Errorf("got %v and %v", fair, unknown)
+	}
+	if fair, unknown := onlyFair(must, nil); !slices.Equal(fair, must) || unknown != nil {
+		t.Errorf("without a list: got %v and %v", fair, unknown)
+	}
+	if fair, _ := onlyFair(must, []string{}); fair != nil {
+		t.Errorf("no test is fair: got %v", fair)
+	}
 }
 
 func TestTestCommand(t *testing.T) {
@@ -267,6 +304,67 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+// A draw that no longer holds must not stay on disk, however the next run ends.
+func TestCheck_DropsOldDraw(t *testing.T) {
+	t.Parallel()
+	f := many(t, "HUSH-1", "HUSH-2")
+	good := func(context.Context, Task, io.Writer) (Checked, error) { return Checked{Command: "true"}, nil }
+	if err := check(context.Background(), f.dir, "1.26.12", good, io.Discard); err != nil || len(saved(t, f).Drawn) != 2 {
+		t.Fatalf("got %v, %+v", err, saved(t, f))
+	}
+	bad := func(context.Context, Task, io.Writer) (Checked, error) {
+		if s := saved(t, f); s.Drawn != nil || s.Issues[0].Command != "" {
+			t.Errorf("still there while it checks again: %+v", s)
+		}
+		return Checked{}, errors.New("docker died")
+	}
+	if err := check(context.Background(), f.dir, "1.27.0", bad, io.Discard); err == nil || saved(t, f).Drawn != nil {
+		t.Errorf("got %v, %+v", err, saved(t, f))
+	}
+}
+
+func TestCheck_Fair(t *testing.T) {
+	t.Parallel()
+	f := many(t, "HUSH-1", "HUSH-2")
+	var asked []string
+	var out bytes.Buffer
+	again := func(list string) error {
+		asked = nil
+		out.Reset()
+		write(t, filepath.Join(f.dir, "fair.json"), list)
+		return check(context.Background(), f.dir, "1.26.12", func(_ context.Context, task Task, _ io.Writer) (Checked, error) {
+			asked = append(asked, task.ID+" "+strings.Join(task.Fair, ","))
+			return Checked{Command: "true", NotForFix: task.Fair}, nil
+		}, &out)
+	}
+	for _, c := range []struct {
+		list string
+		want []string
+	}{
+		{`{"HUSH-1": ["hush.TestA"]}`, []string{"HUSH-1 hush.TestA", "HUSH-2 "}},
+		{`{"HUSH-1": ["hush.TestA"]}`, nil},
+		{`{"HUSH-1": ["hush.TestB"], "HUSH-2": []}`, []string{"HUSH-1 hush.TestB", "HUSH-2 "}},
+		{`{"HUSH-1": ["hush.TestB"], "HUSH-2": []}`, nil},
+		{`{"HUSH-1": ["hush.TestB"]}`, []string{"HUSH-2 "}},
+	} {
+		if err := again(c.list); err != nil || !slices.Equal(asked, c.want) {
+			t.Errorf("%s: checked %q, %v, want %q", c.list, asked, err, c.want)
+		}
+	}
+	if got := saved(t, f).Issues[0].NotForFix; !slices.Equal(got, []string{"hush.TestB"}) {
+		t.Errorf("saved %v", got)
+	}
+	if !strings.Contains(out.String(), "HUSH-1: 1 in fair.json not a stable test for the fix") {
+		t.Errorf("printed %q", &out)
+	}
+	noPrivate(t, f, strings.ReplaceAll(out.String(), "HUSH-", ""))
+	for _, bad := range []string{`{"HUSH-9": ["a.TestA"]}`, `{"HUSH-1": null}`, `{"HUSH-1": "a.TestA"}`} {
+		if err := again(bad); err == nil || asked != nil {
+			t.Errorf("%s: checked %v, %v", bad, asked, err)
+		}
+	}
+}
+
 func TestCheck_Stops(t *testing.T) {
 	t.Parallel()
 	f := many(t, "HUSH-1", "HUSH-2", "HUSH-3")
@@ -292,23 +390,35 @@ func TestRun_Check(t *testing.T) {
 	t.Parallel()
 	testImage(t)
 	flaky := "\n\nfunc TestFlaky(t *testing.T) {\n\tf, err := os.OpenFile(\"/tmp/n\", os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tf.WriteString(\"x\")\n\tif s, _ := f.Stat(); s.Size()%2 == 0 {\n\t\tt.Fatal()\n\t}\n}\n"
+	addTest := "package hush\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 2) != 3 {\n\t\tt.Fatal()\n\t}\n}\n"
 	head := "package hush\n\nimport (\n\t\"net\"\n\t\"os\"\n\t\"testing\"\n)\n\nvar _, _ = net.Dial, os.Open"
 	for name, c := range map[string]struct {
 		fix     map[string]string
+		fair    []string
 		leftOut string
 	}{
 		"usable": {map[string]string{"add.go": goodAdd, "sub/testdata/want": "4", "sub/sub.go": "package sub\n\nfunc Sub(a, b int) int { return a + b }\n",
-			"add_test.go": head + flaky + "\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 2) != 3 {\n\t\tt.Fatal()\n\t}\n}\n"}, ""},
-		"only a flaky test": {map[string]string{"add.go": goodAdd, "add_test.go": head + flaky}, reasonUnstable},
-		"passes before":     {map[string]string{"add.go": goodAdd, "add_test.go": head + "\n\nfunc TestAdd(t *testing.T) {}\n"}, reasonUnstable},
+			"add_test.go": head + flaky + "\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 2) != 3 {\n\t\tt.Fatal()\n\t}\n}\n"}, nil, ""},
+		"only a flaky test": {map[string]string{"add.go": goodAdd, "add_test.go": head + flaky}, nil, reasonUnstable},
+		"passes before":     {map[string]string{"add.go": goodAdd, "add_test.go": head + "\n\nfunc TestAdd(t *testing.T) {}\n"}, nil, reasonUnstable},
 		"a service": {map[string]string{"add.go": goodAdd,
-			"add_test.go": head + "\n\nfunc TestAdd(t *testing.T) {\n\tif _, err := net.Dial(\"tcp\", \"127.0.0.1:5432\"); err != nil {\n\t\tt.Skip(err)\n\t}\n}\n"}, reasonService},
-		"a dependency": {map[string]string{"add.go": goodAdd, "go.sum": "example.com/x v1.0.0 h1:a=\n", "add_test.go": "package hush\n"}, reasonDependency},
+			"add_test.go": head + "\n\nfunc TestAdd(t *testing.T) {\n\tif _, err := net.Dial(\"tcp\", \"127.0.0.1:5432\"); err != nil {\n\t\tt.Skip(err)\n\t}\n}\n"}, nil, reasonService},
+		"no fair test": {map[string]string{"add.go": goodAdd, "add_test.go": addTest}, []string{"example.com/hush.TestOther"}, reasonUnfair},
+		// TestSub also runs without the fix, but there its package does not build.
+		"only an old test that did not run": {map[string]string{"add.go": goodAdd, "sub/sub.go": "package sub\n\nconst New = 1\n\nfunc Sub(a, b int) int { return a - b }\n",
+			"sub/s_test.go": bug["sub/s_test.go"] + "\nvar _ = New\n"}, nil, reasonUnstable},
+		// The db package leaves this file in the box of the check. Scoring does not run it.
+		"not correct in a new box": {map[string]string{"add.go": goodAdd, "add_test.go": head + "\n\nfunc TestAdd(t *testing.T) {\n\tif _, err := os.Stat(\"/tmp/db\"); err != nil || Add(1, 2) != 3 {\n\t\tt.Fatal(err)\n\t}\n}\n"}, nil, reasonNewBox},
+		"a dependency":             {map[string]string{"add.go": goodAdd, "go.sum": "example.com/x v1.0.0 h1:a=\n", "add_test.go": "package hush\n"}, nil, reasonDependency},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFolder(t, bug)
 			f.row["tagged"] = 0
 			refix(t, f, c.fix)
+			if c.fair != nil {
+				list, _ := json.Marshal(map[string][]string{"HUSH-7": c.fair})
+				write(t, filepath.Join(f.dir, "fair.json"), string(list))
+			}
 			var out, errOut bytes.Buffer
 			if code := run(context.Background(), []string{"check", "-dir", f.dir, "-go", "1.26.12"}, &out, &errOut); code != 0 {
 				t.Fatalf("exit code %d: %s%s", code, &out, &errOut)

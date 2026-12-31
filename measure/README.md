@@ -19,7 +19,7 @@ So far the program reads the issues, makes the containers, checks the issues for
 
 **What each side gets:** the issue's title and description. Never the comments, the linked pull request or anything later. An issue whose description gives the fix away is left out.
 
-**The free check:** without a change, the tests for the fix fail. With the real fix, everything passes three times out of three. A test that is not stable, with the fix or without it, does not count, and an issue without a stable test for the fix is left out. So is one whose tests for the fix need Docker or another service, one whose tests take over 10 minutes, one whose fix adds a dependency, because neither side could download it, and one whose tests demand something that the issue does not say.
+**The free check:** without a change, the tests for the fix fail. With the real fix, everything passes three times out of three. A test that is not stable, with the fix or without it, does not count, and an issue without a stable test for the fix is left out. So is one whose tests for the fix need Docker or another service, one whose tests take over 10 minutes, one whose fix adds a dependency, because neither side could download it, and one whose real fix is not correct when it is scored like a side's change. A test for the fix that demands something that the issue does not say is dropped, and the issue is left out if no fair one remains.
 
 **Reported, for each side:**
 
@@ -75,6 +75,13 @@ An issue that does not match its checksum stops the program.
 | `tasks.json` | For each issue the test command and the hidden tests, or the reason for leaving it out. `drawn` has the sample |
 | `check/<id>.log` | What the tests that did not pass said |
 
-A person who reads the issues can leave some out with `left-out.json` in the same folder, an object from ids to reasons. The program prints ids and counts, never those reasons.
+A person who reads the issues can add two files to the same folder:
 
-If it is stopped, or Docker fails, run it again: it goes on with the issues that have no result yet. To check an issue again, delete its entry in `tasks.json`.
+| | |
+|---|---|
+| `left-out.json` | From the id of an issue to the reason for leaving it out |
+| `fair.json` | From the id of an issue to a list of its fair tests for the fix, each as `<full package path>.<TestName>`. Its other tests for the fix are ignored, but not those that passed before. `not_for_fix` in `tasks.json` has the names in the list that are no stable test for the fix. Without an entry, all tests count |
+
+The program prints ids and counts, never those reasons or names.
+
+If it is stopped, or Docker fails, run it again: it goes on with the issues that have no result yet. A result holds for the issue's checksum, the Go version and its entry in `fair.json`. If one of them changes, the issue is checked again. **Delete `tasks.json` after a change of this program or its image**, which it does not notice.

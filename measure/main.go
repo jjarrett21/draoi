@@ -45,13 +45,12 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 		return 2
 	}
 	if checks {
-		image, err := Build(ctx, goVersion)
-		if err == nil {
-			err = check(ctx, *dir, goVersion, func(ctx context.Context, t Task, log io.Writer) (Checked, error) {
-				t.Image = image
-				return checkTask(ctx, t, log)
-			}, out)
-		}
+		err := check(ctx, *dir, goVersion, func(ctx context.Context, t Task, log io.Writer) (_ Checked, err error) {
+			if t.Image, err = Build(ctx, goVersion); err != nil {
+				return Checked{}, err
+			}
+			return checkTask(ctx, t, log)
+		}, out)
 		if err != nil {
 			fmt.Fprintln(errOut, "measure:", err)
 			return 1

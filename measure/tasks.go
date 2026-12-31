@@ -31,10 +31,12 @@ type Task struct {
 	Tagged      int      // how many of those files have a build tag
 	Kept        []string // the paths of those files
 
-	// The rest is not from the private list, and Load leaves it empty.
+	// The rest is not from list.json, and Load leaves it empty.
 
 	// The image for its containers.
 	Image string
+	// Fair tests for the fix, from fair.json as "package.test". nil: all are fair.
+	Fair []string
 	// "package test", as the free check found them. A subtest is "package TestA/sub".
 	MustPass, MustStillPass []string
 }
