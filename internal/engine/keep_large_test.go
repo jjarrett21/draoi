@@ -83,7 +83,7 @@ func TestKeepLarge_LimitBeforeReview(t *testing.T) {
 	unchanged(t, root, before)
 	addTask(t, root, "0", "") // comes before a, but a is judged first
 	out := mustApprove(t, root)
-	wantAll(t, out, keptWork+work+". The next run judges it again, before any builder starts.\n",
+	wantAll(t, out, keptWork+work+". The next run judges it again, before it starts a builder for the task.\n",
 		"\nThe work of these tasks is kept, to be judged again by the next run: a (attempt 1 as attempt 2)\n")
 	lacks(t, out, "A yes starts these tasks over from the goal branch: a")
 	holdsKept(t, root, 2)
@@ -180,7 +180,7 @@ func TestKeepLarge_Twice(t *testing.T) {
 		if _, err := opened(root).LoadEvidence("b", 2); err == nil {
 			t.Fatal("b was judged")
 		}
-		wantAll(t, report(t, root), "Attempt 2 holds work kept from before the approval, and is to be judged again. The next approval keeps it if the task and its tests stay as they are", "What passed its check is kept, to be judged again: a, b\n")
+		wantAll(t, report(t, root), "Attempt 2 holds work kept from before the approval, and is to be judged again. The next approval keeps it if you change only limits, agents and \"review\"", "What passed its check is kept, to be judged again: a, b\n")
 		wantAll(t, mustApprove(t, root), "the next run: a (attempt 2 as attempt 3), b (attempt 2 as attempt 3)\n")
 		setLimits(root, func(l *limits) { l.goal = always(time.Hour) })
 		finishes(t, root, c, "a", "b")

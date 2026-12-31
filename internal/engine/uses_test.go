@@ -462,7 +462,7 @@ func TestUses_FinishedWorkAtTheLimit(t *testing.T) {
 			again(t, root, OutOfBudget)
 			sound(t, root, "c")
 		}
-		wantAll(t, report(t, root), "Next: run \"draoi run g\" again once fin-shared is free\n", "waited for fin-shared. Attempt 1 passed its check. The next approval keeps it if the task and its tests stay as they are")
+		wantAll(t, report(t, root), "Next: run \"draoi run g\" again once fin-shared is free\n", "waited for fin-shared. Attempt 1 passed its check. The next approval keeps it if you change only limits, agents and \"review\"")
 		free()
 		again(t, root, Accepted)
 		sound(t, root, "a", "b", "c")

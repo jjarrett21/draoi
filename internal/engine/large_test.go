@@ -749,7 +749,7 @@ func TestLarge_LimitLeavesChecks(t *testing.T) {
 				for _, r := range rs {
 					wantAll(t, r, "Next: raise "+limit+" in GOAL.md", "\". What passed its check is kept, to be judged again: a. What starts again from nothing: b, c, d")
 				}
-				const keeps = "The next approval keeps it if the task and its tests stay as they are"
+				const keeps = "The next approval keeps it if you change only limits, agents and \"review\""
 				wantAll(t, out, "[a] the ", ". Attempt 1 passed its check but its review is not finished. "+keeps)
 				wantAll(t, rs[0], "\n| a | waits for its review |", "Attempt 1 passed its check but did not join. "+keeps)
 				wantAll(t, rs[1], "\n  a: attempt 1 passed its check, waits for its review\n")

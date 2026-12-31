@@ -778,7 +778,7 @@ func showParts(out io.Writer, parts []*part, list []store.Join, kept []string, e
 	line("A yes starts these tasks over from the goal branch", again)
 	for _, p := range parts {
 		if p.work != "" {
-			fmt.Fprintf(out, "\nTask %s: attempt %d %s. A yes keeps its work, commit %s. The next run judges it again, before any builder starts.\n", p.task.ID, p.state.Attempt, p.history(), p.work)
+			fmt.Fprintf(out, "\nTask %s: attempt %d %s. A yes keeps its work, commit %s. The next run judges it again, before it starts a builder for the task.\n", p.task.ID, p.state.Attempt, p.history(), p.work)
 		} else if p.why != "" {
 			fmt.Fprintf(out, "\nTask %s: attempt %d %s. A yes does not use its work, because %s.\n", p.task.ID, p.state.Attempt, p.history(), p.why)
 		}

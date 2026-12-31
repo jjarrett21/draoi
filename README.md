@@ -282,6 +282,7 @@ The work of an open task is kept if it had passed its check when a limit ended t
 - a finding speaks against the work
 - a task in its `depends_on` is open again
 - the approval is not in force any more, or the saved evidence does not show that the work passed
+- an approval had kept the work before, and the last run could not finish judging it although no limit stopped it
 - the work conflicts with what the goal branch has now. `approve` can only tell after your yes, and warns
 
 `plan --goal` adds one task, or 2 to 8 with `--large`. It plans on top of the goal branch, and changes no task that is there. In `GOAL.md` it can only add to `requirements`. The goal's files in your checkout have to be as you last approved them.

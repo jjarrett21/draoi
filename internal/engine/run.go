@@ -774,7 +774,7 @@ func (r *run) outlook(n int) string {
 	if r.team == nil {
 		return "Its work is kept as " + r.attemptRef(n)
 	}
-	return "The next approval keeps it if the task and its tests stay as they are"
+	return "The next approval keeps it if you change only limits, agents and \"review\""
 }
 
 // free is the number of the next attempt. Only one without a ref is free: whatever is
