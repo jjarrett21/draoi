@@ -213,7 +213,7 @@ func plainEnd(out []byte, code int) (e ended) {
 		if e.died == "" {
 			e.died = "error: " + last.Subtype
 		}
-		if tooLong.MatchString(e.died) {
+		if tooLong(e.died) {
 			e.died, e.claim, e.reason = "", claimNotDone, reasonTooLong
 		}
 		e.refused = account.MatchString(e.died)
@@ -228,9 +228,16 @@ func plainEnd(out []byte, code int) (e ended) {
 // account matches what Claude Code says if the key or its spending limit is the cause.
 var account = regexp.MustCompile(`(?i)credit balance|api key|authentication|unauthorized|forbidden|permission_error|billing|(usage|spend|spending) limit|\b40[13]\b`)
 
-// tooLong matches the errors that come from what the agent did, so that a repeat would be a
+var (
+	lengthError = regexp.MustCompile(`(?i)prompt is too long|exceed context limit|exceeded the [0-9,]+ output token maximum`)
+	rateLimit   = regexp.MustCompile(`(?i)rate limit|per minute|\b429\b`)
+)
+
+// tooLong finds the errors that come from what the agent did, so that a repeat would be a
 // second chance.
-var tooLong = regexp.MustCompile(`(?i)prompt is too long|exceed(s|ed)? .{0,40}(output token|context (limit|window))|max_output_tokens`)
+func tooLong(text string) bool {
+	return lengthError.MatchString(text) && !rateLimit.MatchString(text)
+}
 
 var (
 	words   = regexp.MustCompile(`\b(?:NOT\s+)?DONE\b`)

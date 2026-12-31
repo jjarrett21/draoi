@@ -112,7 +112,7 @@ A person who reads the issues can add three files to the same folder:
 
 The program prints ids and counts, never those reasons or names.
 
-If it is stopped, or Docker fails, run it again: it goes on with the issues that have no result yet. A result holds for the issue's checksum, the Go version and its entry in `fair.json`. If one of them changes, the issue is checked again. **Delete `tasks.json` after a change of this program or its image**, which it does not notice.
+If it is stopped, or Docker fails, run it again: it goes on with the issues that have no result yet. A result holds for the issue's checksum, the Go version and its entry in `fair.json`. If one of them changes, the issue is checked again. **Delete `tasks.json` after a change of this program or its image**, which it does not notice. That is possible only before the first paid run. After it, a repair does not redo the check as long as `score.go`, `box.go` and the Go version stay the same. If they must change, the saved patches of the paid runs are scored again, and nothing is run again.
 
 ## Running the measurement
 
@@ -147,7 +147,7 @@ Everything is in `runs/` in the private folder. **Do not delete records there: t
 |---|---|
 | `runs/<id>/plain.json`, `draoi.json` | The record: each start with its cost and time, what the side said, the result, the versions |
 | `runs/<id>/*.log` | What each start and each scoring printed, and what `approve` showed and got |
-| `runs/<id>/*.tar.gz` | What the agents did, step by step, and Draoi's own logs. They are saved after the result. If that fails, or if an agent put the key into git, the record has a note and there is no such file. `draoi-state.tar.gz` has the plan |
+| `runs/<id>/*.tar.gz` | What the agents did, step by step, and Draoi's own logs. They are saved after the result. If that fails, or if an agent put the key into git, the record has a note and there is no such file. That costs the plain side only its logs. If Draoi's planner staged or committed the key, it costs the plan, which then counts as no valid plan, because a saved plan has git's objects in it. `draoi-state.tar.gz` has the plan |
 | `runs/<id>/*.patch` | The change that was scored |
 | `runs/by-hand.json` | From `report`: results that a person should read, false "done" first. Also each with a note or another model, and each change that touches `vendor`, touches a `replace` line, or could print test events |
 

@@ -212,10 +212,14 @@ func typedNo(typed string) bool {
 
 var badBaseline = regexp.MustCompile(`(?m)^(draoi: )?(task \S+: )?baseline: expected .*, but it (already passes before any work|fails for a different reason|failed with exit code)`)
 
+// noRoom is what a check says or ends with if the disk or the memory is full.
+var noRoom = regexp.MustCompile(`no space left on device|signal: killed|\(exit code 137\)`)
+
 // isInvalidPlan reports whether Draoi refused a plan for what its check did. All else, such
 // as a check that took too long, can go better the next time.
 func isInvalidPlan(shown string) bool {
-	return !diskFull.MatchString(shown) && badBaseline.MatchString(complaint(shown))
+	after := shown[max(0, strings.LastIndex(shown, "Approve and run these commands?")):] // the plan itself can have such words
+	return !noRoom.MatchString(after) && badBaseline.MatchString(complaint(shown))
 }
 
 // complaint is what Draoi ended with.
@@ -345,18 +349,23 @@ func runEnd(out string, code int) (e ended) {
 	return e
 }
 
-// logPath has the goal's name in it, which can look like an error of the account.
-var logPath = regexp.MustCompile(`; its output is in [^;\n]*`)
+// claudeSaid is only what Claude Code said. What Draoi writes around it can have the goal's
+// name, which can look like an error of the account.
+var claudeSaid = regexp.MustCompile(`the agent could not run: agent claude: (.*?)(?:; its output is in |; the output of the last try is in |; then: |\n|$)`)
 
 // draoiDied is why Draoi stopped with exit code 3, if that is an end that counts as
 // died on the plain side too: Claude Code could not do its work, or Docker's disk is
 // full. All else, such as an agent that left no valid file, is Draoi's own end.
 func draoiDied(out string) (why string, refused bool) {
-	why = logPath.ReplaceAllString(complaint(out), "")
-	if (!strings.Contains(why, "the agent could not run") || tooLong.MatchString(why)) && !diskFull.MatchString(why) {
+	why = complaint(out)
+	said := ""
+	for _, m := range claudeSaid.FindAllStringSubmatch(why, -1) {
+		said += m[1] + "\n"
+	}
+	if (!strings.Contains(why, "the agent could not run") || tooLong(said)) && !diskFull.MatchString(why) {
 		return "", false
 	}
-	return why, account.MatchString(why)
+	return why, account.MatchString(said)
 }
 
 // stateCost reads the states of the tasks, and that of a goal with several, which has

@@ -135,14 +135,18 @@ func TestRunEnd(t *testing.T) {
 		code        int
 		want        ended
 	}{
-		"accepted":        {"Outcome: accepted\n", small, 0, ended{cost: 0.4, costKnown: true, claim: claimDone}},
-		"blocked":         {"", small, 1, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonBlocked}},
-		"budget":          {"", small, 4, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonBudget}},
-		"approval gone":   {"", small, 2, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonStopped}},
-		"network":         {"draoi: the agent could not run: agent claude: API Error: Connection error.; its output is in x\n", small, 3, ended{cost: 0.4, costKnown: true, died: "x"}},
-		"a goal named so": {"draoi: the agent could not run: agent claude: API Error: Connection error.; its output is in /work/.draoi/goals/fix-api-key-403/agent.log\n", small, 3, ended{cost: 0.4, costKnown: true, died: "x"}},
-		"review, twice":   {"draoi: environment problem: agent claude did not review: the agent could not run: agent claude: overloaded; its output is in /goals/billing/a; then: the agent could not run: agent claude: Credit balance is too low; its output is in /goals/billing/b; its output is in c\n", small, 3, ended{cost: 0.4, costKnown: true, died: "x", refused: true}},
-		"too long":        {"draoi: the agent could not run: agent claude: Prompt is too long; its output is in x\n", small, 3, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonStopped}},
+		"accepted":                 {"Outcome: accepted\n", small, 0, ended{cost: 0.4, costKnown: true, claim: claimDone}},
+		"blocked":                  {"", small, 1, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonBlocked}},
+		"budget":                   {"", small, 4, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonBudget}},
+		"approval gone":            {"", small, 2, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonStopped}},
+		"network":                  {"draoi: the agent could not run: agent claude: API Error: Connection error.; its output is in x\n", small, 3, ended{cost: 0.4, costKnown: true, died: "x"}},
+		"a goal named so":          {"draoi: the agent could not run: agent claude: API Error: Connection error.; its output is in /work/.draoi/goals/fix-api-key-403/agent.log\n", small, 3, ended{cost: 0.4, costKnown: true, died: "x"}},
+		"review, twice":            {"draoi: environment problem: agent claude did not review attempt 1, and a second try went no better: the agent could not run: agent claude: API Error: 529 Overloaded; its output is in /work/.draoi/goals/fix-billing-403/tasks/fix/attempts/1/review.log; the output of the last try is in /work/.draoi/goals/fix-billing-403/tasks/fix/attempts/1/review.log\n", small, 3, ended{cost: 0.4, costKnown: true, died: "x"}},
+		"review, then the account": {"draoi: environment problem: agent claude did not review attempt 1, and a second try went no better: the agent could not run: agent claude: API Error: 529 Overloaded; its output is in /work/.draoi/goals/fix-billing-403/tasks/fix/attempts/1/review.log; then: the agent could not run: agent claude: Credit balance is too low; its output is in /work/.draoi/goals/fix-billing-403/tasks/fix/attempts/1/review.log; the output of the last try is in /work/.draoi/goals/fix-billing-403/tasks/fix/attempts/1/review.log\n", small, 3, ended{cost: 0.4, costKnown: true, died: "x", refused: true}},
+		"review, a rate limit":     {"draoi: environment problem: agent claude did not review attempt 1, and a second try went no better: the agent could not run: agent claude: API Error: 429 This request would exceed your organization's rate limit of 8,000 output tokens per minute; its output is in /work/.draoi/goals/fix-billing-403/tasks/fix/attempts/1/review.log; the output of the last try is in /work/.draoi/goals/fix-billing-403/tasks/fix/attempts/1/review.log\n", small, 3, ended{cost: 0.4, costKnown: true, died: "x"}},
+		"review, no file":          {"draoi: environment problem: agent claude did not review attempt 1, and a second try went no better: it left no .draoi-review/findings.json; the output of the last try is in /work/.draoi/goals/fix-billing-403/tasks/fix/attempts/1/review.log\n", small, 3, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonStopped}},
+		"no log":                   {"draoi: the agent could not run: agent log: open /work/.draoi/goals/fix-billing-403/tasks/fix/attempts/1/review.log: too many open files\n", small, 3, ended{cost: 0.4, costKnown: true, died: "x"}},
+		"too long":                 {"draoi: the agent could not run: agent claude: Prompt is too long; its output is in x\n", small, 3, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonStopped}},
 		// The agent did this, so it gets no second chance.
 		"settings":          {"draoi: environment problem: git settings changed during the run\n", small, 3, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonStopped}},
 		"an attempt cut":    {"", `{"cost_usd":0.4,"cost_known":true,"uncosted":true}`, 1, ended{cost: 0.4, claim: claimNotDone, reason: reasonBlocked}},
@@ -624,6 +628,23 @@ func TestTypedNo(t *testing.T) {
 	}
 }
 
+func TestTooLong(t *testing.T) {
+	t.Parallel()
+	for text, want := range map[string]bool{
+		"Prompt is too long": true,
+		"API Error: 400 input length and `max_tokens` exceed context limit: 190000 + 32000 > 200000":                               true,
+		"API Error: Claude's response exceeded the 32000 output token maximum. Set the CLAUDE_CODE_MAX_OUTPUT_TOKENS variable.":    true,
+		"API Error: 429 This request would exceed your organization's rate limit of 8,000 output tokens per minute":                false,
+		"This request would exceed the rate limit for your organization of 50,000 input tokens per minute. The prompt is too long": false,
+		"API Error: 429 prompt is too long": false,
+		"API Error: 529 Overloaded":         false,
+	} {
+		if got := tooLong(text); got != want {
+			t.Errorf("%q: got %v", text, got)
+		}
+	}
+}
+
 func TestInvalidPlan(t *testing.T) {
 	t.Parallel()
 	for out, want := range map[string]bool{
@@ -633,6 +654,10 @@ func TestInvalidPlan(t *testing.T) {
 		"draoi: baseline: expected \"go test\" to fail with \"x\" in its output, but it timed out\r\n":                                                                                                false,
 		"  | baseline: expected x, but it already passes before any work\r\ndraoi: a.go changed while the question was open: run approve again\r\n":                                                   false,
 		"compile: no space left on device\r\ndraoi: baseline: expected x, but it fails for a different reason (exit code 1)\r\n":                                                                      false,
+		"  | signal: killed\r\n  | FAIL\tm\t2.1s\r\ndraoi: baseline: expected \"x\" to fail with \"x\" in its output, but it fails for a different reason (exit code 1)\r\n":                          false,
+		"  | /usr/local/go/pkg/tool/compile: signal: killed\r\ndraoi: baseline: expected \"x\" to fail with \"x\" in its output, but it fails for a different reason (exit code 1)\r\n":               false,
+		"draoi: baseline: expected \"x\" to fail with \"x\" in its output, but it fails for a different reason (exit code 137)\r\n":                                                                   false,
+		"  | a plan about signal: killed\r\nApprove and run these commands? [y/N] y\r\ndraoi: baseline: expected \"x\" to fail with \"x\" in its output, but it already passes before any work\r\n":   true,
 		"draoi: the config cannot be read\r\n": false,
 		"":                                     false,
 	} {
