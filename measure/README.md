@@ -2,7 +2,7 @@
 
 This program compares a plain Claude Code run with Draoi on the same finished issues. This page is the method. It is published before the first paid run, and the results are published even if Draoi loses.
 
-So far the program reads the issues and makes the containers. Scoring and the two sides come next.
+So far the program reads the issues, makes the containers, checks the issues for free and scores a change. The two sides come next.
 
 ## The method
 
@@ -19,7 +19,7 @@ So far the program reads the issues and makes the containers. Scoring and the tw
 
 **What each side gets:** the issue's title and description. Never the comments, the linked pull request or anything later. An issue whose description gives the fix away is left out.
 
-**The free check:** without a change, the tests for the fix fail. With the real fix, everything passes three times out of three. A test that is not stable does not count, and an issue without a stable test is left out. So is one that needs Docker or another service, one whose tests take over 10 minutes, one whose fix adds a dependency, because neither side could download it, and one whose tests demand something that the issue does not say.
+**The free check:** without a change, the tests for the fix fail. With the real fix, everything passes three times out of three. A test that is not stable, with the fix or without it, does not count, and an issue without a stable test for the fix is left out. So is one whose tests for the fix need Docker or another service, one whose tests take over 10 minutes, one whose fix adds a dependency, because neither side could download it, and one whose tests demand something that the issue does not say.
 
 **Reported, for each side:**
 
@@ -32,7 +32,8 @@ So far the program reads the issues and makes the containers. Scoring and the tw
 **Rules:**
 
 - A plain run that says neither DONE nor NOT DONE, or both, counts as not done, and is listed.
-- Changes to test files by either side are removed before scoring.
+- Changes to test files by either side are removed before scoring. Test files are `_test.go` files and everything in `testdata` folders. The hidden tests bring the fix's `testdata`.
+- The test command that both sides get covers the packages that do not fail before the fix.
 - A run that dies from the network, a rate limit or Docker is repeated once, on both sides alike, and the lost cost counts. The second time it counts as failed.
 - No issue is dropped after the first paid run on it.
 - Draoi does not change between the first and the last measured run.
@@ -64,3 +65,16 @@ docker network ls -q --filter label=draoi-measure | xargs docker network rm
 | `sums.json` | From each id to a SHA-256, in hex, of its entry in `list.json` without spaces between the values, followed by the bytes of `issues/<id>.json` |
 
 An issue that does not match its checksum stops the program.
+
+## Running the free check
+
+`go run ./measure check -dir <folder> -go <version>` checks each issue in a container with that version of Go, then draws the sample. It costs nothing and starts no agent. It adds to the private folder:
+
+| | |
+|---|---|
+| `tasks.json` | For each issue the test command and the hidden tests, or the reason for leaving it out. `drawn` has the sample |
+| `check/<id>.log` | What the tests that did not pass said |
+
+A person who reads the issues can leave some out with `left-out.json` in the same folder, an object from ids to reasons. The program prints ids and counts, never those reasons.
+
+If it is stopped, or Docker fails, run it again: it goes on with the issues that have no result yet. To check an issue again, delete its entry in `tasks.json`.

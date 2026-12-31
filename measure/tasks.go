@@ -23,13 +23,19 @@ import (
 // Task is one finished issue.
 type Task struct {
 	ID          string
-	Repo        string // a bare mirror on this computer
-	Base        string // the commit before the fix
-	Issue       string // title and description, all that a side gets to read
-	Fix         string // the commit that closed the issue
-	HiddenTests string // a patch on Base with the fix's usable test files
-	Tagged      int    // how many of those files have a build tag
-	// Names of tests, which only the free check can find out. Load leaves them empty.
+	Repo        string   // a bare mirror on this computer
+	Base        string   // the commit before the fix
+	Issue       string   // title and description, all that a side gets to read
+	Fix         string   // the commit that closed the issue
+	HiddenTests string   // a patch on Base with the fix's usable test files and its testdata
+	Tagged      int      // how many of those files have a build tag
+	Kept        []string // the paths of those files
+
+	// The rest is not from the private list, and Load leaves it empty.
+
+	// The image for its containers.
+	Image string
+	// "package test", as the free check found them. A subtest is "package TestA/sub".
 	MustPass, MustStillPass []string
 }
 
@@ -99,6 +105,8 @@ func load(ctx context.Context, dir, id string, raw json.RawMessage, sum string) 
 		return Task{}, errors.New("its commit is not a full hash")
 	case len(row.Kept) == 0:
 		return Task{}, errors.New("it has no test files")
+	case slices.ContainsFunc(row.Kept, func(f string) bool { return !strings.HasSuffix(f, "_test.go") }):
+		return Task{}, errors.New("one of its test files is not named _test.go")
 	}
 	repo := filepath.Join(dir, "repos", row.Repo+".git")
 	base, err := git(ctx, repo, nil, "rev-parse", "--verify", "--quiet", row.Commit+"^1^{commit}")
@@ -106,15 +114,28 @@ func load(ctx context.Context, dir, id string, raw json.RawMessage, sum string) 
 		return Task{}, fmt.Errorf("the commit before its fix: %w", err)
 	}
 	t := Task{
-		ID: id, Repo: repo, Base: strings.TrimSpace(string(base)), Fix: row.Commit, Tagged: row.Tagged,
+		ID: id, Repo: repo, Base: strings.TrimSpace(string(base)), Fix: row.Commit, Tagged: row.Tagged, Kept: row.Kept,
 		Issue: strings.TrimSpace(text.Title + "\n\n" + text.Description),
 	}
-	tests, err := git(ctx, repo, nil, slices.Concat([]string{"--literal-pathspecs", "diff", "--binary", t.Base, t.Fix, "--"}, row.Kept)...)
+	diff := func(files []string) ([]byte, error) {
+		return git(ctx, repo, nil, slices.Concat([]string{"--literal-pathspecs", "diff", "--binary", t.Base, t.Fix, "--"}, files)...)
+	}
+	tests, err := diff(row.Kept)
 	if err != nil {
 		return Task{}, fmt.Errorf("its test files: %w", err)
 	}
 	if len(tests) == 0 {
 		return Task{}, errors.New("its fix does not change its test files")
+	}
+	// Scoring takes out a side's testdata too, so the tests bring the fix's.
+	names, err := git(ctx, repo, nil, "diff", "--no-renames", "--name-only", "-z", t.Base, t.Fix, "--", ":(glob)**/testdata/**")
+	if err != nil {
+		return Task{}, fmt.Errorf("its testdata: %w", err)
+	}
+	if files := strings.FieldsFunc(string(names), func(r rune) bool { return r == 0 }); len(files) > 0 {
+		if tests, err = diff(slices.Concat(row.Kept, files)); err != nil {
+			return Task{}, fmt.Errorf("its testdata: %w", err)
+		}
 	}
 	t.HiddenTests = string(tests)
 	return t, nil

@@ -117,6 +117,22 @@ func TestLoad(t *testing.T) {
 	}
 }
 
+// The data that the fix gives its tests belongs to the hidden tests.
+func TestLoad_Testdata(t *testing.T) {
+	t.Parallel()
+	f := newFolder(t, tiny)
+	refix(t, f, map[string]string{"add.go": goodAdd, "add_test.go": "package hush\n", "testdata/a": "1", "x/testdata/b/c": "2", "testdata.txt": "3"})
+	tasks, err := Load(context.Background(), f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"add_test.go": true, "testdata/a": true, "x/testdata/b/c": true, "add.go": false, "testdata.txt": false} {
+		if got := strings.Contains(tasks[0].HiddenTests, "+++ b/"+name+"\n"); got != want {
+			t.Errorf("%s: got %v", name, got)
+		}
+	}
+}
+
 func TestLoad_Refuses(t *testing.T) {
 	t.Parallel()
 	for name, change := range map[string]func(*testing.T, *folder){
@@ -137,7 +153,8 @@ func TestLoad_Refuses(t *testing.T) {
 		"no title":            func(t *testing.T, f *folder) { f.text["title"] = ""; f.save(t) },
 		"no kept tests":       func(t *testing.T, f *folder) { f.row["kept"] = []string{}; f.save(t) },
 		"tagged is no number": func(t *testing.T, f *folder) { f.row["tagged"] = []string{"add_test.go"}; f.save(t) },
-		"unchanged test":      func(t *testing.T, f *folder) { f.row["kept"] = []string{"old.txt"}; f.save(t) },
+		"kept is no test":     func(t *testing.T, f *folder) { f.row["kept"] = []string{"add_test.go", "add.go"}; f.save(t) },
+		"unchanged test":      func(t *testing.T, f *folder) { f.row["kept"] = []string{"no_test.go"}; f.save(t) },
 		"no such commit":      func(t *testing.T, f *folder) { f.row["commit"] = strings.Repeat("a", 40); f.save(t) },
 		"first commit":        func(t *testing.T, f *folder) { f.row["commit"] = f.first; f.save(t) },
 		"option as commit":    func(t *testing.T, f *folder) { f.row["commit"] = "--all"; f.save(t) },

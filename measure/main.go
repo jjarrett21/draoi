@@ -26,15 +26,37 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, out, errOut io.Writer) int {
-	flags := flag.NewFlagSet("measure", flag.ContinueOnError)
+	name, goVersion := "measure", ""
+	checks := len(args) > 0 && args[0] == "check"
+	if checks {
+		name, args = "measure check", args[1:]
+	}
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(errOut)
 	dir := flags.String("dir", "", "the private `folder` with the issues")
+	if checks {
+		flags.StringVar(&goVersion, "go", "", "the full Go `version` for the issues' code, such as 1.26.12")
+	}
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
-	if *dir == "" || flags.NArg() > 0 {
+	if *dir == "" || flags.NArg() > 0 || checks && goVersion == "" {
 		flags.Usage()
 		return 2
+	}
+	if checks {
+		image, err := Build(ctx, goVersion)
+		if err == nil {
+			err = check(ctx, *dir, goVersion, func(ctx context.Context, t Task, log io.Writer) (Checked, error) {
+				t.Image = image
+				return checkTask(ctx, t, log)
+			}, out)
+		}
+		if err != nil {
+			fmt.Fprintln(errOut, "measure:", err)
+			return 1
+		}
+		return 0
 	}
 	tasks, err := Load(ctx, *dir)
 	if err != nil {
