@@ -11,8 +11,8 @@ flowchart TD
     issue["An issue"] --> plan["An agent drafts<br/>tasks and failing tests"]
     plan --> approve(["You read them<br/>and approve"])
     approve --> build["Agents build the tasks,<br/>side by side"]
-    build --> check["Your checks run on<br/>a fresh checkout"]
-    check -->|pass| review["A fresh agent<br/>reviews the work"]
+    build --> check["Your checks run<br/>on a fresh<br/>checkout"]
+    check -->|pass| review["A fresh agent<br/>reviews it"]
     review -->|nothing blocks| goal["The work joins<br/>the goal branch"]
     goal --> merge(["You look it over<br/>and merge"])
     check -->|fail| build
