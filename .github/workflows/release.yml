@@ -1,0 +1,106 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: check the tag
+        run: |
+          if ! [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+            echo "a release tag looks like v1.2.3 or v1.2.3-rc.1" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false # there is no go.sum to key it on
+      - name: build
+        run: |
+          mkdir dist
+          for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
+            os=${target%/*} arch=${target#*/}
+            dir=$(mktemp -d)
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$GITHUB_REF_NAME" -o "$dir/draoi" ./cmd/draoi
+            cp LICENSE README.md "$dir"
+            tar -czf "dist/draoi_${GITHUB_REF_NAME}_${os}_${arch}.tar.gz" -C "$dir" draoi LICENSE README.md
+          done
+          cd dist
+          shasum -a 256 draoi_*.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          overwrite: true # so that the whole run can be run again
+
+  try:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: try the archive for this computer
+        run: |
+          (cd dist && shasum -a 256 -c SHA256SUMS)
+          os=$(uname -s | tr '[:upper:]' '[:lower:]')
+          case $(uname -m) in
+            x86_64) arch=amd64 ;;
+            arm64 | aarch64) arch=arm64 ;;
+            *) echo "no build for $(uname -m)" >&2; exit 1 ;;
+          esac
+          dir=$(mktemp -d)
+          tar -xzf "dist/draoi_${GITHUB_REF_NAME}_${os}_${arch}.tar.gz" -C "$dir"
+          test -f "$dir/LICENSE"
+          test -f "$dir/README.md"
+          got=$("$dir/draoi" version)
+          echo "$got"
+          test "$got" = "draoi $GITHUB_REF_NAME $os/$arch"
+          git init -q "$dir/repo"
+          cd "$dir/repo"
+          code=0
+          out=$("$dir/draoi" status nothing 2>&1) || code=$?
+          echo "$out"
+          # A Go panic exits with 2 as well, so look at what it says too.
+          test "$code" -eq 2
+          [[ $out == "draoi: "* ]]
+
+  publish:
+    needs: try
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      # gh refuses a tag that has a release already, and drops its draft if an upload fails.
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          pre=
+          if [[ $GITHUB_REF_NAME == *-* ]]; then pre=--prerelease; fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes $pre dist/*.tar.gz dist/SHA256SUMS

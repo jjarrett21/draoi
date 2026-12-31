@@ -25,7 +25,7 @@ import (
 )
 
 var (
-	bin                string
+	bin, stamped       string // stamped is built the way a release is
 	realHome, realPath string // as they were, for the live tests
 )
 
@@ -47,9 +47,12 @@ func TestMain(m *testing.M) {
 		}
 		defer os.RemoveAll(home)
 		bin = filepath.Join(home, "draoi")
-		build := exec.Command("go", "build", "-o", bin, ".")
-		if out, err := build.CombinedOutput(); err != nil {
-			panic(fmt.Sprintf("build: %v\n%s", err, out))
+		stamped = filepath.Join(home, "draoi-stamped")
+		for _, args := range [][]string{{"-o", bin}, {"-o", stamped, "-ldflags", "-X main.version=v9.9.9"}} {
+			build := exec.Command("go", append(append([]string{"build"}, args...), ".")...)
+			if out, err := build.CombinedOutput(); err != nil {
+				panic(fmt.Sprintf("build: %v\n%s", err, out))
+			}
 		}
 		for name, value := range map[string]string{
 			"HOME": home, "XDG_CACHE_HOME": filepath.Join(home, "cache"),

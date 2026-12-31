@@ -481,6 +481,7 @@ Run them inside your repo.
 |---|---|
 | `draoi init` | [Sets up the repo](#init). Needs a terminal. |
 | `draoi doctor` | [Checks the setup](#doctor). Needs a terminal only when it has to ask. |
+| `draoi version` | Prints the version and the system it was built for. Also `draoi --version`. |
 | `draoi plan [--small\|--large] [--goal <goal>] <text>\|<file>\|-` | [Drafts a goal](#plan) from an issue, or adds to one. Needs a terminal. |
 | `draoi approve <goal>` | Shows the goal and asks. Needs a terminal. |
 | `draoi run <goal>` | Works on the approved goal until it is accepted, blocked, out of budget or stopped. |
