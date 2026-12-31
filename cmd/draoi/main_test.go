@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -1176,6 +1177,86 @@ func TestDemo(t *testing.T) {
 	for _, line := range strings.Split(commits.ReplaceAllString(shown, "COMMIT"), "\n") {
 		if _, rest, ok = strings.Cut(rest, line+"\n"); !ok {
 			t.Fatalf("the README shows %q, which is not there in that place", line)
+		}
+	}
+}
+
+// demo/run.sh large: two tasks pass alone and break together, in the same order every time.
+// Only the lines about what starts at once can come in any order.
+func TestDemo_Large(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	cmd := exec.Command("sh", "../../demo/run.sh", "large")
+	cmd.Env = append(os.Environ(), "TMPDIR="+tmp)
+	out, err := yes(t, cmd)
+	out = regexp.MustCompile("[0-9a-f]{40}").ReplaceAllString(out, "COMMIT")
+	defer func() {
+		if t.Failed() {
+			t.Log(out)
+		}
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "[") {
+			lines = append(lines, line)
+		}
+	}
+	const atOnce = 5
+	slices.Sort(lines[:min(atOnce, len(lines))])
+	if got, want := strings.Join(lines, "\n"), `[discount] Attempt 1
+[discount] Starting
+[receipt] Waiting for discount, shipping
+[shipping] Attempt 1
+[shipping] Starting
+[discount] Review of attempt 1
+[discount] Done: its work is on branch draoi/checkout, commit COMMIT
+[shipping] Review of attempt 1
+[shipping] Joining attempt 1 on top of the work of discount
+[shipping] Attempt 1 cannot join: with it, the check of task discount does not pass
+[shipping] Attempt 1 failed
+[shipping] Attempt 2
+[shipping] Review of attempt 2
+[shipping] Done: its work is on branch draoi/checkout, commit COMMIT
+[receipt] Starting
+[receipt] Attempt 1
+[receipt] Review of attempt 1
+[receipt] Done: its work is on branch draoi/checkout, commit COMMIT
+[final] Checking all tasks together, on commit COMMIT
+[final] Review of the whole goal`; got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+	for _, want := range []string{"\nOutcome: accepted\n", "\n  | an order of 100 costs 95, want 90\n", "\nThe report:\n\nOutcome: accepted\n", "| shipping | done | builder (fake) | 2 | COMMIT |"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q", want)
+		}
+	}
+	projects, err := filepath.Glob(filepath.Join(tmp, "draoi-demo.*", "project"))
+	if err != nil || len(projects) != 1 {
+		t.Fatalf("projects: %v, %v", projects, err)
+	}
+	git(t, projects[0], "checkout", "-q", "--force", "draoi/checkout")
+	for _, task := range []string{"discount", "shipping", "receipt"} {
+		check := exec.Command("sh", task+"_test.sh")
+		check.Dir = projects[0]
+		if out, err := check.CombinedOutput(); err != nil {
+			t.Errorf("the check of %s: %v\n%s", task, err, out)
+		}
+	}
+}
+
+func TestDemo_UnknownWord(t *testing.T) {
+	t.Parallel()
+	for _, words := range [][]string{{"larg"}, {"large", "x"}} {
+		tmp := t.TempDir()
+		cmd := exec.Command("sh", append([]string{"../../demo/run.sh"}, words...)...)
+		cmd.Env = append(os.Environ(), "TMPDIR="+tmp)
+		out, _ := cmd.CombinedOutput()
+		made, err := os.ReadDir(tmp)
+		if code := cmd.ProcessState.ExitCode(); code != 2 || string(out) != "usage: sh demo/run.sh [large]\n" || err != nil || len(made) != 0 {
+			t.Errorf("%q: exit %d, made %v, %v:\n%s", words, code, made, err, out)
 		}
 	}
 }

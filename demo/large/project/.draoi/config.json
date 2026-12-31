@@ -1,0 +1,17 @@
+{
+  "agents": {
+    "builder": {
+      "use": "fake",
+      "env": ["DEMO"],
+      "fake_script": [
+        "sh \"$DEMO/builder.sh\" 1",
+        "sh \"$DEMO/builder.sh\" 2"
+      ]
+    },
+    "reviewer": {
+      "use": "fake",
+      "fake_script": ["echo '{\"findings\": []}' > .draoi-review/findings.json"]
+    }
+  },
+  "roles": {"build": "builder", "review": "reviewer"}
+}
