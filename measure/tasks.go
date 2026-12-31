@@ -28,6 +28,7 @@ type Task struct {
 	Issue       string // title and description, all that a side gets to read
 	Fix         string // the commit that closed the issue
 	HiddenTests string // a patch on Base with the fix's usable test files
+	Tagged      int    // how many of those files have a build tag
 	// Names of tests, which only the free check can find out. Load leaves them empty.
 	MustPass, MustStillPass []string
 }
@@ -84,6 +85,7 @@ func load(ctx context.Context, dir, id string, raw json.RawMessage, sum string) 
 	var row struct {
 		Repo, Commit string
 		Kept         []string
+		Tagged       int
 	}
 	if err := json.Unmarshal(raw, &row); err != nil {
 		return Task{}, errors.New("its row has a value of the wrong type")
@@ -104,7 +106,7 @@ func load(ctx context.Context, dir, id string, raw json.RawMessage, sum string) 
 		return Task{}, fmt.Errorf("the commit before its fix: %w", err)
 	}
 	t := Task{
-		ID: id, Repo: repo, Base: strings.TrimSpace(string(base)), Fix: row.Commit,
+		ID: id, Repo: repo, Base: strings.TrimSpace(string(base)), Fix: row.Commit, Tagged: row.Tagged,
 		Issue: strings.TrimSpace(text.Title + "\n\n" + text.Description),
 	}
 	tests, err := git(ctx, repo, nil, slices.Concat([]string{"--literal-pathspecs", "diff", "--binary", t.Base, t.Fix, "--"}, row.Kept)...)

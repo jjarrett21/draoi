@@ -66,7 +66,8 @@ func Open(ctx context.Context, image string, t Task, log io.Writer) (b Box, err 
 			"--network", "bridge", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", image}, args...)
 	}
 	if err := all(ctx, [][]string{
-		{"network", "create", "--internal", "--label", label + "=" + b.name, b.name},
+		// Even an internal network's gateway is an address of Docker's host, so it gets none.
+		{"network", "create", "--internal", "-o", "com.docker.network.bridge.inhibit_ipv4=true", "--label", label + "=" + b.name, b.name},
 		start(proxy, "tinyproxy", "-d", "-c", "/etc/tinyproxy/measure.conf"),
 		{"network", "connect", "--alias", "proxy", b.name, proxy},
 		// Run ends every process but the first, which is bash because it reaps orphans.

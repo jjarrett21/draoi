@@ -81,7 +81,7 @@ func TestBox(t *testing.T) {
 		{"exit code", "exit 7", 7, ""},
 		{"stdout and stderr", "echo out; echo err >&2", 0, "out\nerr\n"},
 		{"not root", "test $(id -u) -ne 0 && ! touch /etc/x && ! su -c true", 0, ""},
-		{"no files of the Mac", "ls -d /Users /home/*/.claude* /var/run/docker.sock /run/docker.sock 2>/dev/null", 1, ""},
+		{"no files of the Mac", "for p in /Users /home/*/.claude* /var/run/docker.sock /run/docker.sock; do if test -e $p; then echo $p; exit 1; fi; done", 0, ""},
 		{"the API connects", "curl -sS -m 20 -o /dev/null https://api.anthropic.com/", 0, ""},
 		{"github through the proxy", "curl -sS -m 20 https://github.com/ 2>&1 | grep -c 403", 0, "1\n"},
 		{"github directly", "! curl -s -m 5 --noproxy '*' https://github.com/ && ! curl -sk -m 5 --noproxy '*' https://140.82.121.4/", 0, ""},
@@ -115,6 +115,28 @@ func TestBox(t *testing.T) {
 		out, err := docker("inspect", "-f", "{{len .Mounts}}{{len .HostConfig.Binds}} {{.HostConfig.Privileged}}", b.name, b.name+"-proxy")
 		if err != nil || out != "00 false\n00 false\n" {
 			t.Errorf("got %q, %v", out, err)
+		}
+	})
+
+	t.Run("nothing on Docker's own host", func(t *testing.T) {
+		host := b.name + "-host"
+		// With the box's label, so that Close removes it.
+		if _, err := docker("run", "-d", "--name", host, "--label", label+"="+b.name, "--network", "host", image, "nc", "-lk", "-p", "18765", "-e", "true"); err != nil {
+			t.Fatal(err)
+		}
+		listening := "for i in {1..100}; do nc -z 127.0.0.1 18765 && exit; sleep 0.1; done; exit 1"
+		if _, err := docker("exec", host, "bash", "-c", listening); err != nil {
+			t.Fatal(err)
+		}
+		for _, network := range []string{b.name, "bridge"} {
+			gateway, err := docker("network", "inspect", "-f", "{{(index .IPAM.Config 0).Gateway}}", network)
+			gateway = strings.TrimSpace(gateway)
+			if err != nil || gateway == "" {
+				t.Fatalf("gateway %q, %v", gateway, err)
+			}
+			if code, err := b.Run(context.Background(), "nc -z -w 3 "+gateway+" 18765", io.Discard); code != 1 || err != nil {
+				t.Errorf("the box and the gateway of %s: got %d, %v, want 1", network, code, err)
+			}
 		}
 	})
 

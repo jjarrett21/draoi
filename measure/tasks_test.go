@@ -68,7 +68,7 @@ func newFolder(t *testing.T, base map[string]string) *folder {
 	})
 	f.later = commit(map[string]string{"later.txt": "later\n"})
 	runGit(t, f.dir, "clone", "-q", "--bare", src, "repos/hushware.git")
-	f.row = map[string]any{"issue": "HUSH-7", "repo": "hushware", "commit": f.fix, "kept": []string{"add_test.go"}, "tagged": []string{}}
+	f.row = map[string]any{"issue": "HUSH-7", "repo": "hushware", "commit": f.fix, "kept": []string{"add_test.go"}, "tagged": 1}
 	f.text = map[string]any{"title": "Adding is wrong", "description": "1 + 2 gives -1 <now>."}
 	f.save(t)
 	return f
@@ -99,7 +99,7 @@ func TestLoad(t *testing.T) {
 		t.Fatalf("got %d tasks, %v", len(tasks), err)
 	}
 	got := tasks[0]
-	if got.ID != "HUSH-7" || got.Repo != filepath.Join(f.dir, "repos/hushware.git") || got.Base != f.base || got.Fix != f.fix {
+	if got.ID != "HUSH-7" || got.Repo != filepath.Join(f.dir, "repos/hushware.git") || got.Base != f.base || got.Fix != f.fix || got.Tagged != 1 {
 		t.Errorf("got %+v", got)
 	}
 	if got.Issue != "Adding is wrong\n\n1 + 2 gives -1 <now>." {
@@ -134,13 +134,14 @@ func TestLoad_Refuses(t *testing.T) {
 			list, _ := json.Marshal([]any{f.row, f.row})
 			write(t, filepath.Join(f.dir, "list.json"), string(list))
 		},
-		"no title":         func(t *testing.T, f *folder) { f.text["title"] = ""; f.save(t) },
-		"no kept tests":    func(t *testing.T, f *folder) { f.row["kept"] = []string{}; f.save(t) },
-		"unchanged test":   func(t *testing.T, f *folder) { f.row["kept"] = []string{"old.txt"}; f.save(t) },
-		"no such commit":   func(t *testing.T, f *folder) { f.row["commit"] = strings.Repeat("a", 40); f.save(t) },
-		"first commit":     func(t *testing.T, f *folder) { f.row["commit"] = f.first; f.save(t) },
-		"option as commit": func(t *testing.T, f *folder) { f.row["commit"] = "--all"; f.save(t) },
-		"repo elsewhere":   func(t *testing.T, f *folder) { f.row["repo"] = "../repos/hushware"; f.save(t) },
+		"no title":            func(t *testing.T, f *folder) { f.text["title"] = ""; f.save(t) },
+		"no kept tests":       func(t *testing.T, f *folder) { f.row["kept"] = []string{}; f.save(t) },
+		"tagged is no number": func(t *testing.T, f *folder) { f.row["tagged"] = []string{"add_test.go"}; f.save(t) },
+		"unchanged test":      func(t *testing.T, f *folder) { f.row["kept"] = []string{"old.txt"}; f.save(t) },
+		"no such commit":      func(t *testing.T, f *folder) { f.row["commit"] = strings.Repeat("a", 40); f.save(t) },
+		"first commit":        func(t *testing.T, f *folder) { f.row["commit"] = f.first; f.save(t) },
+		"option as commit":    func(t *testing.T, f *folder) { f.row["commit"] = "--all"; f.save(t) },
+		"repo elsewhere":      func(t *testing.T, f *folder) { f.row["repo"] = "../repos/hushware"; f.save(t) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

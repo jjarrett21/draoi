@@ -15,9 +15,11 @@ So far the program reads the issues and makes the containers. Scoring and the tw
 | Draoi side | `draoi plan`, a person's yes or no, `draoi run`. Default settings, review on | What Draoi tells people to do |
 | Same for both | Container, starting commit, test command, allowed tools, $2 limit per issue for building and reviewing, no web access | Otherwise it measures something else |
 
+**How the issues were narrowed:** of 210 finished issues with exactly one merged Go fix, 120 have test files that compile against the code before the fix, and 43 of those have a test that fails before the fix and passes after it. In 56 of the 120 no test ran, mostly because of the check's own setup, so more may be usable. The hidden tests are complete for 13 of the 43 and partial for 30.
+
 **What each side gets:** the issue's title and description. Never the comments, the linked pull request or anything later. An issue whose description gives the fix away is left out.
 
-**The free check:** without a change, the tests for the fix fail. With the real fix, everything passes three times out of three. A test that is not stable does not count, and an issue without a stable test is left out. So is one that needs Docker or another service, one whose tests take over 10 minutes, and one whose tests demand something that the issue does not say.
+**The free check:** without a change, the tests for the fix fail. With the real fix, everything passes three times out of three. A test that is not stable does not count, and an issue without a stable test is left out. So is one that needs Docker or another service, one whose tests take over 10 minutes, one whose fix adds a dependency, because neither side could download it, and one whose tests demand something that the issue does not say.
 
 **Reported, for each side:**
 
@@ -37,11 +39,11 @@ So far the program reads the issues and makes the containers. Scoring and the tw
 
 With 30 issues only a large difference is clear. Each number and the difference between the paired results come with a 95% interval. Nothing is claimed about a difference whose interval includes zero.
 
-**Known weaknesses:** all issues come from one private codebase, so others can repeat the method but not the numbers. For most issues only some of the fix's test files can be used, so "correct" can be too generous, for both sides alike. Descriptions may have been edited after the fix.
+**Known weaknesses:** all issues come from one private codebase, so others can repeat the method but not the numbers. For 30 of the 43 issues only some of the fix's test files can be used, so "correct" can be too generous, for both sides alike. Descriptions may have been edited after the fix.
 
 ## The containers
 
-Each run gets a new container. It has the repo at the commit before the fix, with no other commit and no remote, and the Go modules that this commit needs. It does not run as root, and has no folder of the computer, no Docker socket and no login. Its network has no way out except a proxy in a second container, which lets only `api.anthropic.com` through. Containers and networks are removed at the end. The image stays.
+Each run gets a new container. It has the repo at the commit before the fix, with no other commit and no remote, and the Go modules that this commit needs. It does not run as root, and has no folder of the computer, no Docker socket and no login. Its network has no way out except a proxy in a second container, which lets only `api.anthropic.com` through. The proxy checks the host name that is asked for, not the TLS name inside the connection. So reaching another site behind the same servers (domain fronting) is not ruled out. Containers and networks are removed at the end. The image stays.
 
 If the program itself was killed, this removes what it left:
 
@@ -56,7 +58,7 @@ docker network ls -q --filter label=draoi-measure | xargs docker network rm
 
 | | |
 |---|---|
-| `list.json` | An array with one entry per issue: `issue` (its id), `repo`, `commit` (the full hash of the fix) and `kept` (the fix's test files that can be used). Other fields are allowed |
+| `list.json` | An array with one entry per issue: `issue` (its id), `repo`, `commit` (the full hash of the fix), `kept` (the fix's test files that can be used) and `tagged` (how many of those have a build tag). Other fields are allowed |
 | `issues/<id>.json` | `title` and `description` |
 | `repos/<repo>.git` | A bare mirror |
 | `sums.json` | From each id to a SHA-256, in hex, of its entry in `list.json` without spaces between the values, followed by the bytes of `issues/<id>.json` |
