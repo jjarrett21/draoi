@@ -133,9 +133,9 @@ draoi run total-units
 
 - **Agents run as you, with no sandbox from Draoi.** They can reach your files, ports, databases and network.
 - **It runs the repo's own commands.** Do not use it on a repo you do not trust. `plan` also runs tests that the planner wrote before you have read them.
-- **An approval can be forged.** An agent runs as you, so it can change what Draoi saves. Draoi notices many such changes, not all. After a `kill -9`, approve again before you run.
+- **An approval can be forged.** An agent runs as you, so it can change what Draoi saves. Draoi notices many such changes, not all. After a run that was killed, such as with `kill -9`, approve again before you run.
 - **A pass is not proof that the code is right.** It is as good as your checks, code can force a check to pass, and a review can miss things. Read the change before you merge.
-- **There is no money limit unless you set `budget_usd`.** It counts only what the agent reports, and Codex reports nothing. `plan` has no money limit at all.
+- **There is no money limit unless you set `budget_usd`.** It counts only what the agent reports, Codex reports nothing, and one attempt or review can go past it. `plan` has no money limit at all.
 
 [Limits](docs/limits.md) has all of them.
 
