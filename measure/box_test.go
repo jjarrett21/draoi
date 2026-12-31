@@ -79,7 +79,8 @@ func TestBox(t *testing.T) {
 		want         string // the whole output, if not ""
 	}{
 		{"exit code", "exit 7", 7, ""},
-		{"stdout and stderr", "echo out; echo err >&2", 0, "out\nerr\n"},
+		{"stdout", "echo out", 0, "out\n"},
+		{"stderr", "echo err >&2", 0, "err\n"},
 		{"not root", "test $(id -u) -ne 0 && ! touch /etc/x && ! su -c true", 0, ""},
 		{"no files of the Mac", "for p in /Users /home/*/.claude* /var/run/docker.sock /run/docker.sock; do if test -e $p; then echo $p; exit 1; fi; done", 0, ""},
 		{"the API connects", "curl -sS -m 20 -o /dev/null https://api.anthropic.com/", 0, ""},
