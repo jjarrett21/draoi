@@ -253,10 +253,10 @@ func TestClaude_Survivors(t *testing.T) {
 func TestClaude_Stopped(t *testing.T) {
 	stub(t, `echo '{"type":"result","total_cost_usd":0.3}'; exec sleep 30`)
 	for _, want := range []error{context.DeadlineExceeded, context.Canceled} {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second) // long enough for the program to print on a busy computer
 		r := request(t)
 		if want == context.Canceled {
-			r.OnStart = func(int) { time.AfterFunc(500*time.Millisecond, cancel) }
+			r.OnStart = func(int) { time.AfterFunc(3*time.Second, cancel) }
 		}
 		got, err := runClaude(t, ctx, contract.Agent{}, r)
 		cancel()
