@@ -432,13 +432,9 @@ func interrupted(t *testing.T, signal syscall.Signal) {
 	wantExit(t, root, 0, run1)
 }
 
-// Whatever reads the output is gone, as with "| head".
-func TestRun_ReaderGone(t *testing.T) {
-	t.Parallel()
-	marker, release := filepath.Join(t.TempDir(), "started"), filepath.Join(t.TempDir(), "release")
-	// The first attempt ends once the reader is gone, so that draoi has something to say while
-	// the second is at work.
-	root := approvedRepo(t, "touch "+marker+"; while [ ! -e "+release+" ]; do sleep 0.05; done", good)
+// startPiped starts a run whose output goes to the reader.
+func startPiped(t *testing.T, root string) (*exec.Cmd, *os.File) {
+	t.Helper()
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -450,6 +446,53 @@ func TestRun_ReaderGone(t *testing.T) {
 	}
 	t.Cleanup(func() { cmd.Process.Kill() })
 	w.Close()
+	return cmd, r
+}
+
+// Ctrl-C while draoi stops an agent because the reader is gone does not end draoi first.
+func TestRun_CtrlCAfterReaderGone(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	// One of two agents ignores SIGTERM. The other ends once the reader is gone.
+	root := approvedRepo(t, "cd "+dir+`; i=0
+if mkdir first 2>/dev/null; then
+	trap 'touch asked' TERM
+	echo $$ > pid.new; mv pid.new pid
+	while [ $((i+=1)) -lt 1200 ]; do sleep 0.05; done
+fi
+touch other
+while [ ! -e release ] && [ $((i+=1)) -lt 1200 ]; do sleep 0.05; done`)
+	task := filepath.Join(root, ".draoi/goals/g/tasks")
+	write(t, filepath.Join(task, "u/TASK.md"), strings.Replace(string(readFile(t, filepath.Join(task, "t/TASK.md"))), "- src/", "- lib/", 1))
+	approveNow(t, root)
+	cmd, r := startPiped(t, root)
+	waitFor(t, filepath.Join(dir, "pid"))
+	waitFor(t, filepath.Join(dir, "other"))
+	pid, err := strconv.Atoi(strings.TrimSpace(string(readFile(t, filepath.Join(dir, "pid")))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
+	r.Close()
+	write(t, filepath.Join(dir, "release"), "")
+	waitFor(t, filepath.Join(dir, "asked"))
+	cmd.Process.Signal(syscall.SIGINT)
+	cmd.Wait()
+	if code := cmd.ProcessState.ExitCode(); code != 130 {
+		t.Errorf("exit %d: %s", code, cmd.ProcessState)
+	}
+	if alive(pid) {
+		t.Errorf("process %d is left", pid)
+	}
+}
+
+// Whatever reads the output is gone, as with "| head".
+func TestRun_ReaderGone(t *testing.T) {
+	t.Parallel()
+	marker, release := filepath.Join(t.TempDir(), "started"), filepath.Join(t.TempDir(), "release")
+	// The first attempt ends once the reader is gone, so that draoi has something to say.
+	root := approvedRepo(t, "touch "+marker+"; while [ ! -e "+release+" ]; do sleep 0.05; done", good)
+	cmd, r := startPiped(t, root)
 	waitFor(t, marker)
 	r.Close()
 	write(t, release, "")

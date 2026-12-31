@@ -44,6 +44,7 @@
 
 - A process that leaves its process group can outlive a run. One that does could forge the local approval or other saved files, change your personal config to match, or overwrite a later reviewer's findings file. If you find one, stop it and approve the goal again.
 - If `approve` or `verify` is killed, its check can keep running. If a killed run left processes whose group leader has since gone, Draoi cannot stop them safely. It only warns.
+- If whatever reads the output of `run` goes away, as with `| head`, Draoi stops its agents, but it notices only when it writes the next line. With one task that can be at the end of the attempt.
 
 ## Git
 

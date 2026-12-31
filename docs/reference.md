@@ -109,7 +109,7 @@ Run them inside your repo.
 | 2 | Wrong usage, no terminal, a mistake in the files or in a config, the goal needs approving again, or there is nothing to waive. Also `init` in a repo that has a config, and `plan` in one that has none. |
 | 3 | `doctor` found a problem. For the rest: a problem with the environment, git, the lock or the agent, such as one that is not installed or a review that failed twice, or anything else. |
 | 4 | Out of budget. |
-| 130 | Stopped by a signal. A run that also removed the approval exits with 2. |
+| 130 | Stopped by a signal, or because nothing reads the output any more, as after `\| head`. A run that also removed the approval exits with 2. |
 
 ### After an upgrade
 

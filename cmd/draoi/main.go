@@ -34,7 +34,8 @@ type exit struct {
 // code is 0 for success, and only for an accepted goal where "run" is the
 // command; 1 blocked, verify failed, declined or nothing planned; 2 wrong usage,
 // or the contract needs fixing or approving again; 3 environment, git, lock and
-// anything else; 4 out of budget; 130 stopped by a signal.
+// anything else; 4 out of budget; 130 stopped by a signal, or
+// because nobody reads the output.
 func code(ctx context.Context, err error) int {
 	var coded exit
 	switch {
@@ -105,7 +106,9 @@ func run(args []string) int {
 	defer stop()
 	// Unless it is caught, SIGPIPE ends draoi at once, and its agents work on.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
-	stdout = output{stop}
+	ctx, cancel := context.WithCancel(ctx) // not stop: a later Ctrl-C would end draoi at once
+	defer cancel()
+	stdout = output{cancel}
 	err := commands[args[0]](ctx, args[1])
 	if err != nil {
 		// An error can quote what an agent wrote.
