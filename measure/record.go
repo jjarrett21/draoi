@@ -34,6 +34,8 @@ const (
 	reasonSaid     = "NOT DONE"
 	reasonNoAnswer = "no answer"
 	reasonBoth     = "both words"
+	reasonUnclear  = "unclear" // such as NOT YET DONE
+	reasonTooLong  = "too long for the model"
 	reasonTime     = "out of time"
 	reasonBudget   = "out of budget" // for Draoi also goal_minutes, which has the same exit code
 	reasonBlocked  = "blocked"
@@ -52,24 +54,26 @@ type Record struct {
 	Starts         []Start `json:"starts"`
 	Goal           string  `json:"goal,omitempty"` // of a plan
 	Approved       bool    `json:"approved,omitempty"`
-	ApproveSeconds float64 `json:"approve_seconds,omitempty"`
-	ApproveDied    int     `json:"approve_died,omitempty"`
+	ApproveSeconds float64 `json:"approve_seconds,omitempty"` // of each time the plan was shown
+	ApproveShown   int     `json:"approve_shown,omitempty"`
 	Versions       string  `json:"versions,omitempty"`
 
-	Claim      string  `json:"claim,omitempty"` // "" while the side has not finished
-	Reason     string  `json:"reason,omitempty"`
-	Unreadable bool    `json:"unreadable,omitempty"` // git could not read what the side left
-	Result     *Result `json:"result,omitempty"`     // nil until the work is scored
+	Claim      string   `json:"claim,omitempty"` // "" while the side has not finished
+	Reason     string   `json:"reason,omitempty"`
+	Notes      []string `json:"notes,omitempty"`      // what is missing of the logs
+	Unreadable bool     `json:"unreadable,omitempty"` // git could not read what the side left
+	Result     *Result  `json:"result,omitempty"`     // nil until the work is scored
 }
 
 // Start is one command that costs money. It is on record before it begins.
 type Start struct {
-	Kind      string    `json:"kind"` // plain, plan or run
-	At        time.Time `json:"at"`
-	Cost      float64   `json:"cost"`       // issueLimit or more unless it is known
-	CostKnown bool      `json:"cost_known"` // else it was stopped, or did not say
-	Seconds   float64   `json:"seconds"`
-	End       string    `json:"end,omitempty"` // "ended", "died" or "refused", or "" if this program was stopped
+	Kind       string    `json:"kind"` // plain, plan or run
+	At         time.Time `json:"at"`
+	Cost       float64   `json:"cost"`       // issueLimit or more unless it is known
+	CostKnown  bool      `json:"cost_known"` // else it was stopped, or did not say
+	Seconds    float64   `json:"seconds"`
+	OtherModel int       `json:"other_model,omitempty"` // results that name another model than model
+	End        string    `json:"end,omitempty"`         // "ended", "died" or "refused", or "" if this program was stopped
 }
 
 func (r Record) died(kind string) (n int) {
@@ -124,8 +128,10 @@ type job struct {
 	log      io.Writer
 	screen   io.Writer // for approve
 	heading  string    // what the person sees before the question
-	begin    func() error
 	versions func(string)
+	begin    func() error       // right before the first agent starts
+	done     func(ended) error  // puts the end on record
+	note     func(string) error // adds to the record
 }
 
 // close removes the box. If that fails, the paid work still counts.
@@ -135,13 +141,13 @@ func (j job) close(b Box) {
 	}
 }
 
-// sides does the work. begin is to be called right before the first agent starts, and
-// an error before that costs nothing.
+// sides does the work. plain, plan and run call begin, and then done in any case. An error
+// before begin costs nothing.
 type sides interface {
-	plain(context.Context, job) (ended, error)
-	plan(context.Context, job) (ended, error)
-	approve(context.Context, job) (code int, seconds float64, err error)
-	run(context.Context, job) (ended, error)
+	plain(context.Context, job) error
+	plan(context.Context, job) error
+	approve(context.Context, job) (answer, float64, error)
+	run(context.Context, job) error
 	score(context.Context, Task, []byte, io.Writer) (Result, error)
 }
 
@@ -156,6 +162,8 @@ type measurer struct {
 	tasks    []Task
 	sides    sides
 	out      io.Writer
+	// leftovers is an error if an earlier run left containers.
+	leftovers func() error
 }
 
 var (
@@ -163,6 +171,7 @@ var (
 	errAccount = errors.New("the API key or its spending limit is the problem, so nothing more starts")
 	// errUnfinished is for an issue that a later call of the command goes on with.
 	errUnfinished = errors.New("not finished")
+	errNothing    = errors.New("nothing to do")
 )
 
 func (m *measurer) folder(t Task) string { return filepath.Join(m.dir, "runs", t.ID) }
@@ -213,21 +222,30 @@ func (m *measurer) write(path string, b []byte) error {
 	return os.Rename(path+".new", path)
 }
 
-// total is what all starts in the folder cost, those of the pilot and of issues that are
-// not in the sample any more included.
-func (m *measurer) total() (sum float64, err error) {
-	paths, err := filepath.Glob(filepath.Join(m.dir, "runs", "*", "*.json"))
+// records are all in the folder, those of the pilot and of issues that are not in the
+// sample any more included.
+func records(dir string) (all []Record, err error) {
+	paths, err := filepath.Glob(filepath.Join(dir, "runs", "*", "*.json"))
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	for _, path := range paths {
 		var r Record
 		if _, err := readJSON(filepath.Dir(path), filepath.Base(path), &r); err != nil {
-			return 0, fmt.Errorf("the record %s: %w", path, err)
+			return nil, fmt.Errorf("the record %s: %w", path, err)
 		}
+		all = append(all, r)
+	}
+	return all, nil
+}
+
+// total is what all starts in the folder cost.
+func (m *measurer) total() (sum float64, err error) {
+	all, err := records(m.dir)
+	for _, r := range all {
 		sum += r.cost()
 	}
-	return sum, nil
+	return sum, err
 }
 
 // openLog gives a log without the key.
@@ -244,7 +262,10 @@ func (m *measurer) openLog(t Task, name string) (*hide, func() error, error) {
 }
 
 // start does one start and puts it on record.
-func (m *measurer) start(ctx context.Context, t Task, r *Record, kind string, do func(context.Context, job) (ended, error)) error {
+func (m *measurer) start(ctx context.Context, t Task, r *Record, kind string, do func(context.Context, job) error) error {
+	if err := m.leftovers(); err != nil {
+		return err
+	}
 	total, err := m.total()
 	if err != nil {
 		return err
@@ -261,8 +282,9 @@ func (m *measurer) start(ctx context.Context, t Task, r *Record, kind string, do
 		return err
 	}
 	var s *Start
+	var e ended
 	var saveErr error
-	e, err := do(ctx, job{
+	err = do(ctx, job{
 		Task: t, dir: m.folder(t), name: name, goal: r.Goal, log: log,
 		versions: func(v string) { r.Versions = v },
 		begin: func() error {
@@ -271,13 +293,21 @@ func (m *measurer) start(ctx context.Context, t Task, r *Record, kind string, do
 			saveErr = m.save(r)
 			return saveErr
 		},
+		done: func(got ended) error {
+			e = got
+			if e.died != "" {
+				fmt.Fprintf(log, "\n=== died: %s\n", e.died)
+			}
+			saveErr = m.finish(t, r, s, e)
+			return saveErr
+		},
+		note: func(text string) error {
+			r.Notes = append(r.Notes, text)
+			return m.save(r)
+		},
 	})
-	why := e.died
 	if err != nil {
-		why = err.Error()
-	}
-	if why != "" {
-		fmt.Fprintf(log, "\n=== died: %s\n", why)
+		fmt.Fprintf(log, "\n=== %v\n", err)
 	}
 	if err := closeLog(); err != nil && s == nil {
 		return err
@@ -285,31 +315,42 @@ func (m *measurer) start(ctx context.Context, t Task, r *Record, kind string, do
 	switch {
 	case saveErr != nil:
 		return saveErr
-	case err != nil && ctx.Err() != nil:
+	case s == nil && ctx.Err() != nil, e.stopped:
 		return ctx.Err()
 	case s == nil:
 		fmt.Fprintf(m.out, "%s %s: no agent was started, see %s.log\n", t.ID, kind, name)
 		return errUnfinished
-	}
-	s.Seconds, s.CostKnown, s.Cost = e.seconds, e.costKnown, e.cost
-	if !e.costKnown {
-		s.Cost = max(e.cost, issueLimit)
-	}
-	if why != "" {
-		s.End = "died"
-		if e.refused {
-			s.End = "refused"
-		} else if r.died(kind) >= 2 {
-			r.Claim, r.Reason, r.Result = claimNotDone, reasonDied, &Result{}
-		}
-		if err := m.save(r); err != nil {
-			return err
-		}
+	case err != nil:
+		return err
+	case e.died != "":
 		fmt.Fprintf(m.out, "%s %s: died, see %s.log\n", t.ID, kind, name)
 		if e.refused {
 			return errAccount
 		}
 		return errUnfinished
+	}
+	fmt.Fprintf(m.out, "%s %s: ended\n", t.ID, kind)
+	return nil
+}
+
+// finish puts the end of the start s on record.
+func (m *measurer) finish(t Task, r *Record, s *Start, e ended) error {
+	s.Seconds, s.CostKnown, s.Cost, s.OtherModel = e.seconds, e.costKnown && !e.stopped, e.cost, e.otherModel
+	if !s.CostKnown {
+		s.Cost = max(e.cost, issueLimit)
+	}
+	switch {
+	case e.stopped:
+		return m.save(r)
+	case e.refused:
+		s.End = "refused"
+		return m.save(r)
+	case e.died != "":
+		s.End = "died"
+		if r.died(s.Kind) >= 2 {
+			r.Claim, r.Reason, r.Result = claimNotDone, reasonDied, &Result{}
+		}
+		return m.save(r)
 	}
 	s.End = "ended"
 	r.Goal, r.Claim, r.Reason, r.Unreadable = e.goal, e.claim, e.reason, e.unreadable
@@ -322,13 +363,12 @@ func (m *measurer) start(ctx context.Context, t Task, r *Record, kind string, do
 			return err
 		}
 	}
-	fmt.Fprintf(m.out, "%s %s: ended\n", t.ID, kind)
 	return m.save(r)
 }
 
 // score judges finished work. It costs nothing, so it is repeated until there is a result.
 func (m *measurer) score(ctx context.Context, t Task, r *Record) error {
-	if r.Claim == "" || r.Result != nil {
+	if r.Result != nil {
 		return nil
 	}
 	patch, err := os.ReadFile(filepath.Join(m.folder(t), r.Side+".patch"))
@@ -362,6 +402,9 @@ func (m *measurer) plainOne(ctx context.Context, t Task) error {
 	if err != nil {
 		return err
 	}
+	if r.Claim != "" && r.Result != nil {
+		return errNothing
+	}
 	if r.Claim == "" {
 		if err := m.start(ctx, t, r, "plain", m.sides.plain); err != nil {
 			return err
@@ -372,8 +415,11 @@ func (m *measurer) plainOne(ctx context.Context, t Task) error {
 
 func (m *measurer) planOne(ctx context.Context, t Task) error {
 	r, err := m.load(t, sideDraoi)
-	if err != nil || r.Claim != "" || r.Goal != "" {
+	if err != nil {
 		return err
+	}
+	if r.Claim != "" || r.Goal != "" {
+		return errNothing
 	}
 	return m.start(ctx, t, r, "plan", m.sides.plan)
 }
@@ -382,6 +428,9 @@ func (m *measurer) runOne(ctx context.Context, t Task) error {
 	r, err := m.load(t, sideDraoi)
 	if err != nil {
 		return err
+	}
+	if r.Claim != "" && r.Result != nil {
+		return errNothing
 	}
 	if r.Claim == "" {
 		if err := m.start(ctx, t, r, "run", m.sides.run); err != nil {
@@ -405,6 +454,9 @@ func (m *measurer) each(ctx context.Context, steps func(i int, t Task) ([]func(c
 			err := ctx.Err()
 			if err == nil {
 				err = step(ctx, t)
+			}
+			if err == errNothing {
+				continue
 			}
 			if err == errUnfinished {
 				unfinished = true
@@ -489,13 +541,15 @@ func (m *measurer) approveAll(ctx context.Context) error {
 			return err
 		}
 		fmt.Fprintf(m.out, "\nPlan %d of %d is being prepared\n", i+1, len(open))
-		log, closeLog, err := m.openLog(t, "draoi-approve")
+		r.ApproveShown++
+		name := fmt.Sprintf("draoi-approve-%d", r.ApproveShown)
+		log, closeLog, err := m.openLog(t, name)
 		if err != nil {
 			return err
 		}
-		code, seconds, err := m.sides.approve(ctx, job{
-			Task: t, dir: m.folder(t), goal: r.Goal, log: log, screen: m.out,
-			heading: fmt.Sprintf("=== Plan %d of %d. The issue, %s:\n\n%s\n\n=== The plan. y approves it, anything else rejects it for good. Ctrl-C stops without an answer", i+1, len(open), t.ID, engine.Visible(t.Issue)),
+		got, seconds, err := m.sides.approve(ctx, job{
+			Task: t, dir: m.folder(t), name: name, goal: r.Goal, log: log, screen: m.out, versions: func(string) {},
+			heading: fmt.Sprintf("=== Plan %d of %d. The issue, %s:\n\n%s\n\n=== The plan. y approves it, and n rejects it for good. With anything else, or Ctrl-C, it waits for the next time", i+1, len(open), t.ID, engine.Visible(t.Issue)),
 		})
 		if err != nil {
 			fmt.Fprintf(log, "\n=== %v\n", err)
@@ -503,32 +557,20 @@ func (m *measurer) approveAll(ctx context.Context) error {
 		if err := closeLog(); err != nil {
 			return err
 		}
-		switch {
-		case ctx.Err() != nil:
-			return ctx.Err()
-		case err == nil && code == 130:
-			return errors.New("stopped: the plans without an answer are shown again the next time")
-		case err != nil || code < 0 || code > 2:
-			r.ApproveDied++
-			if r.ApproveDied == 2 {
-				r.Claim, r.Reason, r.Result = claimNotDone, reasonDied, &Result{}
-			}
-			if err := m.save(r); err != nil {
-				return err
-			}
-			return fmt.Errorf("%s: approve did not work: see draoi-approve.log, then run it again", t.ID)
-		}
 		r.ApproveSeconds += seconds
-		switch code {
-		case 0:
+		switch got {
+		case yesTyped:
 			r.Approved = true
-		case 1:
+		case noTyped:
 			r.Claim, r.Reason, r.Result = claimNotDone, reasonRejected, &Result{}
-		case 2: // Draoi does not take the plan as it is, and nobody edits one
+		case invalidPlan: // nobody edits one
 			r.Claim, r.Reason, r.Result = claimNotDone, reasonNoPlan, &Result{}
 		}
 		if err := m.save(r); err != nil {
 			return err
+		}
+		if err != nil {
+			return fmt.Errorf("%s: its plan still waits for an answer: %w. See %s.log, then run approve again", t.ID, err, name)
 		}
 	}
 	fmt.Fprintf(m.out, "\nNo plan waits for an answer. %d have no plan yet\n", unplanned)

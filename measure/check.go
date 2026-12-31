@@ -57,6 +57,18 @@ func check(ctx context.Context, dir, goVersion string, one func(context.Context,
 	if err != nil {
 		return err
 	}
+	unlock, err := lock(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	all, err := records(dir)
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(all, func(r Record) bool { return len(r.Starts) > 0 }) {
+		return errors.New("a paid run is on record in this folder, so nothing is checked or drawn again")
+	}
 	var sums, reader map[string]string
 	var fair map[string][]string
 	var pilot []string

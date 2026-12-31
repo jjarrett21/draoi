@@ -46,7 +46,14 @@ EOT
 COPY <<'EOT' /etc/claude-code/managed-settings.json
 {
   "permissions": {"deny": ["WebSearch", "WebFetch"]},
-  "env": {"CLAUDE_CODE_SUBAGENT_MODEL": "claude-haiku-5-5"}
+  "env": {
+    "CLAUDE_CODE_SUBAGENT_MODEL": "claude-haiku-5-5",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-haiku-5-5",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-haiku-5-5",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-haiku-5-5"
+  }
 }
 EOT
 

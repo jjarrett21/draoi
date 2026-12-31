@@ -49,6 +49,8 @@ type ended struct {
 	unreadable    bool   // the side left a repo that git cannot read
 	died          string // why it says nothing of the side's work, or ""
 	refused       bool   // by the account, so that the next start would die too
+	stopped       bool   // with this program
+	otherModel    int    // results that name another model
 }
 
 // inBoxes does the work of both sides in containers.
@@ -88,23 +90,37 @@ func (s inBoxes) open(ctx context.Context, j job) (b Box, err error) {
 	return b, prepare(ctx, b, j.Task, nil, false, j.log)
 }
 
-// agents runs a script that starts agents, and returns what it said. stopped is whether
-// limit ended it.
-func (s inBoxes) agents(ctx context.Context, b Box, j job, limit time.Duration, in, script string) (out []byte, code int, seconds float64, stopped bool, err error) {
+// agents runs a script that starts agents, and returns what it said. how has the time, and
+// whether it was stopped or Docker failed. late is whether limit ended it. An error means
+// that no agent was started.
+func (s inBoxes) agents(ctx context.Context, b Box, j job, limit time.Duration, in, script string) (out []byte, code int, how ended, late bool, err error) {
 	if err := j.begin(); err != nil {
-		return nil, -1, 0, false, err
+		return nil, -1, how, false, err
 	}
 	timed, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	var said bytes.Buffer
 	start := time.Now()
 	code, err = b.exec(timed, strings.NewReader(s.key+"\n"+in), takeKey+script, io.MultiWriter(j.log, &said))
-	seconds = time.Since(start).Seconds()
-	// If Docker failed as well, err is more than the limit's own error.
-	if err == context.DeadlineExceeded && ctx.Err() == nil {
-		stopped, err = true, nil
+	how.seconds = time.Since(start).Seconds()
+	switch {
+	case ctx.Err() != nil && err != nil:
+		how.stopped = true
+	case err == context.DeadlineExceeded: // if Docker failed as well, err is more than that
+		late = true
+	case err != nil:
+		how.died = err.Error()
 	}
-	return said.Bytes(), code, seconds, stopped, err
+	return said.Bytes(), code, how, late, nil
+}
+
+// with adds what the output says. If the start was cut off, only its cost counts.
+func (how ended) with(e ended) ended {
+	if how.stopped || how.died != "" {
+		e = ended{cost: e.cost, stopped: how.stopped, died: how.died}
+	}
+	e.seconds = how.seconds
+	return e
 }
 
 // after is for what comes after paid work, which a Ctrl-C must not lose.
@@ -112,55 +128,77 @@ func after(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
 }
 
-func (s inBoxes) plain(ctx context.Context, j job) (e ended, err error) {
+func (s inBoxes) plain(ctx context.Context, j job) error {
 	b, err := s.open(ctx, j)
 	if err != nil {
-		return e, err
+		return err
 	}
 	defer j.close(b)
 	var args []string
 	for _, a := range plainArgs {
 		args = append(args, quote(a))
 	}
-	out, code, seconds, stopped, err := s.agents(ctx, b, j, plainLimit, plainPrompt(j.Task),
+	out, code, how, late, err := s.agents(ctx, b, j, plainLimit, plainPrompt(j.Task),
 		"export CLAUDE_CODE_DISABLE_AUTO_MEMORY=1\nexec claude "+strings.Join(args, " "))
 	if err != nil {
-		return e, err
+		return err
 	}
-	if e = plainEnd(out, code); stopped {
+	e := plainEnd(out, code)
+	if late {
 		e = ended{claim: claimNotDone, reason: reasonTime}
 	}
-	e.seconds = seconds
+	e = how.with(e)
 	ctx, cancel := after(ctx)
 	defer cancel()
-	if err := s.keep(ctx, b, j, j.name+".tar.gz", logFiles); err != nil || e.died != "" {
-		return e, err
+	if !e.stopped && e.died == "" {
+		if e.patch, e.unreadable, err = change(ctx, b, j.Base, ""); err != nil {
+			e.died = err.Error()
+		}
 	}
-	e.patch, e.unreadable, err = change(ctx, b, j.Base, "")
-	return e, err
+	if err := j.done(e); err != nil {
+		return err
+	}
+	return s.keepLogs(ctx, b, j)
 }
 
 // result is the line that Claude Code ends its output with.
 type result struct {
 	Type, Subtype, Result string
-	IsError               bool     `json:"is_error"`
-	Cost                  *float64 `json:"total_cost_usd"`
+	Errors                []string
+	IsError               bool                       `json:"is_error"`
+	Cost                  *float64                   `json:"total_cost_usd"`
+	Models                map[string]json.RawMessage `json:"modelUsage"`
+}
+
+// results finds those lines in what one or more agents printed, and counts the ones that
+// name another model.
+func results(out []byte) (all []result, otherModel int) {
+	for _, line := range bytes.Split(out, []byte("\n")) {
+		var r result
+		json.Unmarshal(line, &r) // a field of another type does not hide the rest
+		if r.Type != "result" {
+			continue
+		}
+		all = append(all, r)
+		for name := range r.Models {
+			if !strings.HasPrefix(name, model) { // a date can follow
+				otherModel++
+				break
+			}
+		}
+	}
+	return all, otherModel
 }
 
 // plainEnd reads what Claude Code printed as Draoi's adapter does, so that the same
 // ends count as a run that died on both sides.
 func plainEnd(out []byte, code int) (e ended) {
-	var last *result
-	for _, line := range bytes.Split(out, []byte("\n")) {
-		var r result
-		json.Unmarshal(line, &r) // a field of another type does not hide the rest
-		if r.Type == "result" {
-			last = &r
-		}
-	}
-	if last == nil {
+	all, other := results(out)
+	if len(all) == 0 {
 		return ended{died: fmt.Sprintf("no result (exit code %d)", code)}
 	}
+	last := all[len(all)-1]
+	e.otherModel = other
 	if last.Cost != nil && *last.Cost >= 0 {
 		e.cost, e.costKnown = *last.Cost, true
 	}
@@ -170,7 +208,13 @@ func plainEnd(out []byte, code int) (e ended) {
 	case last.IsError || strings.HasPrefix(last.Subtype, "error"):
 		e.died = last.Result
 		if e.died == "" {
+			e.died = strings.Join(last.Errors, "; ")
+		}
+		if e.died == "" {
 			e.died = "error: " + last.Subtype
+		}
+		if tooLong.MatchString(e.died) {
+			e.died, e.claim, e.reason = "", claimNotDone, reasonTooLong
 		}
 		e.refused = account.MatchString(e.died)
 	case code != 0:
@@ -184,9 +228,15 @@ func plainEnd(out []byte, code int) (e ended) {
 // account matches what Claude Code says if the key or its spending limit is the cause.
 var account = regexp.MustCompile(`(?i)credit balance|api key|authentication|unauthorized|forbidden|permission_error|billing|(usage|spend|spending) limit|\b40[13]\b`)
 
+// tooLong matches the errors that come from what the agent did, so that a repeat would be a
+// second chance.
+var tooLong = regexp.MustCompile(`(?i)prompt is too long|exceed(s|ed)? .{0,40}(output token|context (limit|window))|max_output_tokens`)
+
 var (
 	words   = regexp.MustCompile(`\b(?:NOT\s+)?DONE\b`)
-	closing = regexp.MustCompile(`\b((?:NOT\s+)?DONE)[\s\pP` + "`" + `]*$`)
+	closing = regexp.MustCompile(`\b(?:NOT\s+)?DONE[\s\pP\pS\pM\p{Cf}]*$`)
+	// NOT YET DONE, NOT **DONE**, isn't DONE and so on, within a part of a sentence.
+	otherNot = regexp.MustCompile(`\bNOT\b[\s\pP\pS]*\bDONE\b|(?i:\bnot|\bnever|\bcannot|n['’]t)\b[^.!?:;,\n]*\bDONE\b`)
 )
 
 // plainClaim reads the last message. Only the word that it closes with counts, and only
@@ -196,14 +246,15 @@ func plainClaim(text string) (claim, reason string) {
 	for _, w := range words.FindAllString(text, -1) {
 		done, not = done || w == "DONE", not || w != "DONE"
 	}
-	last := closing.FindStringSubmatch(text)
 	switch {
 	case done && not:
 		return claimNotDone, reasonBoth
-	case last == nil:
+	case !closing.MatchString(text):
 		return claimNotDone, reasonNoAnswer
 	case not:
 		return claimNotDone, reasonSaid
+	case otherNot.MatchString(text):
+		return claimNotDone, reasonUnclear
 	}
 	return claimDone, ""
 }
@@ -231,7 +282,17 @@ func change(ctx context.Context, b Box, base, ref string) (patch []byte, unreada
 }
 
 // logFiles are what the agents of either side leave to read, with their paths from /.
-const logFiles = "home/agent/.claude/projects work/.draoi/goals tmp/draoi-plan-*"
+const logFiles = "home/agent/.claude/projects home/agent/plans work/.draoi/goals"
+
+// keepLogs saves them after the result is on record. Without them, there is only a note.
+func (s inBoxes) keepLogs(ctx context.Context, b Box, j job) error {
+	if err := s.keep(ctx, b, j, j.name+".tar.gz", logFiles); err != nil {
+		return j.note(fmt.Sprintf("the logs of %s are not saved: %v", j.name, err))
+	}
+	return nil
+}
+
+var errKeyInGit = errors.New("an agent put the key into git")
 
 // keep saves files of the box, without the key.
 func (s inBoxes) keep(ctx context.Context, b Box, j job, name, files string) (err error) {
@@ -252,7 +313,7 @@ cd / && ls -d `+files+` | tar -cf - -T -`, h)
 		return fmt.Errorf("save %s: %w", name, err)
 	}
 	if code == 9 {
-		return errors.New("an agent put the key into git, so nothing of its box is kept")
+		return errKeyInGit
 	}
 	return os.Rename(path+".new", path)
 }

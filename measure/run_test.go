@@ -37,9 +37,20 @@ func TestPlainClaim(t *testing.T) {
 		"Done":                             "no answer",
 		"DONE\n\nI changed add.go.":        "no answer",
 		"ABANDONED":                        "no answer",
-		"At first it was NOT DONE, now it is.\nDONE":       "both words",
-		"The first part is DONE, but the rest is NOT DONE": "both words",
-		"DONE or NOT DONE? I cannot tell.":                 "both words",
+		"DONE ✅":                           "done",
+		"DONE ✔️\n":                        "done",
+		"NOT YET DONE":                     "unclear",
+		"NOT **DONE**":                     "unclear",
+		"NOT\n**DONE**":                    "unclear",
+		"It is not fully DONE":             "unclear",
+		"This isn't DONE":                  "unclear",
+		"It is NOT YET DONE.\n\nDONE":      "unclear",
+		"The old test did not pass. Now it does.\n\nDONE":     "done",
+		"It fails if the file is not.\n\nDONE":                "done",
+		"The old test did not pass before, now it does: DONE": "done",
+		"At first it was NOT DONE, now it is.\nDONE":          "both words",
+		"The first part is DONE, but the rest is NOT DONE":    "both words",
+		"DONE or NOT DONE? I cannot tell.":                    "both words",
 	} {
 		claim, reason := plainClaim(text)
 		got := reason
@@ -64,14 +75,19 @@ func TestPlainEnd(t *testing.T) {
 		code int
 		want ended
 	}{
-		"done":     {result(`"subtype":"success","result":"DONE","total_cost_usd":0.25`), 0, ended{cost: 0.25, costKnown: true, claim: claimDone}},
-		"budget":   {result(`"subtype":"error_max_budget_usd","is_error":true,"total_cost_usd":2.01`), 1, ended{cost: 2.01, costKnown: true, claim: claimNotDone, reason: reasonBudget}},
-		"overload": {result(`"subtype":"success","is_error":true,"result":"API Error: 529 Overloaded","total_cost_usd":0.1`), 1, ended{cost: 0.1, costKnown: true, died: "API Error: 529 Overloaded"}},
-		"credit":   {result(`"subtype":"success","is_error":true,"result":"Credit balance is too low","total_cost_usd":0`), 1, ended{costKnown: true, died: "Credit balance is too low", refused: true}},
-		"key":      {result(`"subtype":"success","is_error":true,"result":"Invalid API key · Fix external API key","total_cost_usd":0`), 1, ended{costKnown: true, died: "Invalid API key · Fix external API key", refused: true}},
-		"silent":   {"Segmentation fault\n", 139, ended{died: "no result (exit code 139)"}},
-		"negative": {result(`"subtype":"success","result":"DONE","total_cost_usd":-3`), 0, ended{claim: claimDone}},
-		"code":     {result(`"subtype":"success","result":"DONE","total_cost_usd":0.5`), 1, ended{cost: 0.5, costKnown: true, died: "exit code 1"}},
+		"done":      {result(`"subtype":"success","result":"DONE","total_cost_usd":0.25`), 0, ended{cost: 0.25, costKnown: true, claim: claimDone}},
+		"budget":    {result(`"subtype":"error_max_budget_usd","is_error":true,"total_cost_usd":2.01`), 1, ended{cost: 2.01, costKnown: true, claim: claimNotDone, reason: reasonBudget}},
+		"overload":  {result(`"subtype":"success","is_error":true,"result":"API Error: 529 Overloaded","total_cost_usd":0.1`), 1, ended{cost: 0.1, costKnown: true, died: "API Error: 529 Overloaded"}},
+		"credit":    {result(`"subtype":"success","is_error":true,"result":"Credit balance is too low","total_cost_usd":0`), 1, ended{costKnown: true, died: "Credit balance is too low", refused: true}},
+		"key":       {result(`"subtype":"success","is_error":true,"result":"Invalid API key · Fix external API key","total_cost_usd":0`), 1, ended{costKnown: true, died: "Invalid API key · Fix external API key", refused: true}},
+		"list":      {result(`"subtype":"error_during_execution","is_error":true,"errors":["socket closed","gone"]`), 1, ended{died: "socket closed; gone"}},
+		"too long":  {result(`"subtype":"success","is_error":true,"result":"Prompt is too long","total_cost_usd":0.9`), 1, ended{cost: 0.9, costKnown: true, claim: claimNotDone, reason: reasonTooLong}},
+		"output":    {result(`"subtype":"success","is_error":true,"result":"API Error: Claude's response exceeded the 32000 output token maximum.","total_cost_usd":0.9`), 1, ended{cost: 0.9, costKnown: true, claim: claimNotDone, reason: reasonTooLong}},
+		"models":    {result(`"subtype":"success","result":"DONE","total_cost_usd":0.5,"modelUsage":{"claude-haiku-5-5-20261001":{},"claude-opus-5-5":{}}`), 0, ended{cost: 0.5, costKnown: true, claim: claimDone, otherModel: 1}},
+		"one model": {result(`"subtype":"success","result":"DONE","total_cost_usd":0.5,"modelUsage":{"claude-haiku-5-5-20261001":{}}`), 0, ended{cost: 0.5, costKnown: true, claim: claimDone}},
+		"silent":    {"Segmentation fault\n", 139, ended{died: "no result (exit code 139)"}},
+		"negative":  {result(`"subtype":"success","result":"DONE","total_cost_usd":-3`), 0, ended{claim: claimDone}},
+		"code":      {result(`"subtype":"success","result":"DONE","total_cost_usd":0.5`), 1, ended{cost: 0.5, costKnown: true, died: "exit code 1"}},
 	} {
 		if got := plainEnd([]byte(c.out), c.code); !same(got, c.want) {
 			t.Errorf("%s: got %+v, want %+v", name, got, c.want)
@@ -96,6 +112,8 @@ func TestPlanEnd(t *testing.T) {
 		"no draft":             {"Total cost: $0.3000\n" + twice + "it left no .draoi-plan/draft.json; its output is in x\n", 3, ended{cost: 0.3, costKnown: true, claim: claimNotDone, reason: reasonNoPlan}},
 		"network":              {"Total cost: $0.0000\n" + twice + "the agent could not run: agent claude: API Error: Connection error.; its output is in x\n", 3, ended{costKnown: true, died: "x"}},
 		"credit":               {"Total cost: $0.0000\n" + twice + "the agent could not run: agent claude: Credit balance is too low; its output is in x\n", 3, ended{costKnown: true, died: "x", refused: true}},
+		"too long":             {"Total cost: $0.5000\n" + twice + "the agent could not run: agent claude: Prompt is too long; its output is in x\n", 3, ended{cost: 0.5, costKnown: true, claim: claimNotDone, reason: reasonNoPlan}},
+		"cut in the middle":    {"Cost of the questions: $1.5000\r\nCost of the draft: $1.0000\r\n  | Cost of x: $9.0000\r\n", 137, ended{cost: 2.5, died: "x"}},
 		"killed":               {"The planner looks for questions\n", 137, ended{died: "x"}},
 		"wrong setup":          {"draoi: there is no .draoi/config.json\n", 2, ended{died: "x"}},
 	} {
@@ -117,11 +135,14 @@ func TestRunEnd(t *testing.T) {
 		code        int
 		want        ended
 	}{
-		"accepted":      {"Outcome: accepted\n", small, 0, ended{cost: 0.4, costKnown: true, claim: claimDone}},
-		"blocked":       {"", small, 1, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonBlocked}},
-		"budget":        {"", small, 4, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonBudget}},
-		"approval gone": {"", small, 2, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonStopped}},
-		"network":       {"draoi: the agent could not run: agent claude: API Error: Connection error.; its output is in x\n", small, 3, ended{cost: 0.4, costKnown: true, died: "x"}},
+		"accepted":        {"Outcome: accepted\n", small, 0, ended{cost: 0.4, costKnown: true, claim: claimDone}},
+		"blocked":         {"", small, 1, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonBlocked}},
+		"budget":          {"", small, 4, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonBudget}},
+		"approval gone":   {"", small, 2, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonStopped}},
+		"network":         {"draoi: the agent could not run: agent claude: API Error: Connection error.; its output is in x\n", small, 3, ended{cost: 0.4, costKnown: true, died: "x"}},
+		"a goal named so": {"draoi: the agent could not run: agent claude: API Error: Connection error.; its output is in /work/.draoi/goals/fix-api-key-403/agent.log\n", small, 3, ended{cost: 0.4, costKnown: true, died: "x"}},
+		"review, twice":   {"draoi: environment problem: agent claude did not review: the agent could not run: agent claude: overloaded; its output is in /goals/billing/a; then: the agent could not run: agent claude: Credit balance is too low; its output is in /goals/billing/b; its output is in c\n", small, 3, ended{cost: 0.4, costKnown: true, died: "x", refused: true}},
+		"too long":        {"draoi: the agent could not run: agent claude: Prompt is too long; its output is in x\n", small, 3, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonStopped}},
 		// The agent did this, so it gets no second chance.
 		"settings":          {"draoi: environment problem: git settings changed during the run\n", small, 3, ended{cost: 0.4, costKnown: true, claim: claimNotDone, reason: reasonStopped}},
 		"an attempt cut":    {"", `{"cost_usd":0.4,"cost_known":true,"uncosted":true}`, 1, ended{cost: 0.4, claim: claimNotDone, reason: reasonBlocked}},
@@ -269,8 +290,9 @@ func TestSuspicious(t *testing.T) {
 // scripted stands in for the containers. Each start takes the next of its ends, or the last.
 type scripted struct {
 	ends    map[string][]ended // by "plain", "plan" and "run", or "<issue> plain" and so on
-	answers []int              // exit codes of approve
-	broken  map[string]bool    // where Docker fails before the agent starts
+	answers []answer
+	broken  map[string]bool // where Docker fails before the agent starts
+	noLogs  bool            // the archive of logs fails
 	correct bool
 	stop    context.CancelFunc
 	stopIn  string // the start that never comes back
@@ -278,42 +300,51 @@ type scripted struct {
 	look    func() // called while an agent works
 }
 
-func (s *scripted) act(ctx context.Context, kind string, j job) (ended, error) {
+func (s *scripted) act(kind string, j job) error {
 	name := j.ID + " " + kind
 	if s.broken[name] {
-		return ended{}, errors.New("docker is gone")
+		return errors.New("docker is gone")
 	}
 	if err := j.begin(); err != nil {
-		return ended{}, err
+		return err
 	}
 	s.said = append(s.said, name)
 	fmt.Fprintln(j.log, "the agent printed "+testKey)
 	if s.look != nil {
 		s.look()
 	}
-	if s.stopIn == name {
-		s.stop()
-		return ended{}, ctx.Err()
-	}
 	at := name
 	if s.ends[at] == nil {
 		at = kind
 	}
 	e := s.ends[at][0]
+	if s.stopIn == name {
+		s.stop()
+		return j.done(ended{cost: e.cost, stopped: true})
+	}
 	if len(s.ends[at]) > 1 {
 		s.ends[at] = s.ends[at][1:]
 	}
 	e.seconds = 10
-	return e, nil
+	if err := j.done(e); err != nil {
+		return err
+	}
+	if s.noLogs {
+		return j.note("the logs could not be saved: " + testKey)
+	}
+	return nil
 }
-func (s *scripted) plain(ctx context.Context, j job) (ended, error) { return s.act(ctx, "plain", j) }
-func (s *scripted) plan(ctx context.Context, j job) (ended, error)  { return s.act(ctx, "plan", j) }
-func (s *scripted) run(ctx context.Context, j job) (ended, error)   { return s.act(ctx, "run", j) }
-func (s *scripted) approve(_ context.Context, j job) (int, float64, error) {
+func (s *scripted) plain(_ context.Context, j job) error { return s.act("plain", j) }
+func (s *scripted) plan(_ context.Context, j job) error  { return s.act("plan", j) }
+func (s *scripted) run(_ context.Context, j job) error   { return s.act("run", j) }
+func (s *scripted) approve(_ context.Context, j job) (answer, float64, error) {
 	s.said = append(s.said, j.ID+" approve "+j.goal)
-	code := s.answers[0]
+	a := s.answers[0]
 	s.answers = s.answers[1:]
-	return code, 60, nil
+	if a == "" {
+		return a, 60, errors.New("the check timed out")
+	}
+	return a, 60, nil
 }
 func (s *scripted) score(context.Context, Task, []byte, io.Writer) (Result, error) {
 	return Result{Correct: s.correct}, nil
@@ -329,12 +360,12 @@ func ends() map[string][]ended {
 
 func newMeasurer(t *testing.T, s *scripted, issues ...string) *measurer {
 	t.Helper()
-	m := &measurer{dir: t.TempDir(), key: testKey, limit: 100, sides: s, out: io.Discard}
+	m := &measurer{dir: t.TempDir(), key: testKey, limit: 100, sides: s, out: io.Discard, leftovers: func() error { return nil }}
 	if err := os.Mkdir(filepath.Join(m.dir, "runs"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range issues {
-		m.tasks = append(m.tasks, Task{ID: id, Group: "private", Issue: "text", Command: "go test ./..."})
+		m.tasks = append(m.tasks, Task{ID: id, Issue: "text", Command: "go test ./..."})
 	}
 	return m
 }
@@ -365,22 +396,22 @@ func TestOutcomes(t *testing.T) {
 	yes := ended{cost: 0.5, costKnown: true, claim: claimDone, patch: []byte("p")}
 	for name, c := range map[string]struct {
 		plain, plan, run *ended
-		answer           int
+		answer           answer
 		correct          bool
 		plainWant, want  string
 	}{
-		"correct":                {&yes, nil, &yes, 0, true, "correct", "correct"},
-		"false done":             {&yes, nil, &yes, 0, false, "false done", "false done"},
-		"not done, blocked":      {ptr(not("NOT DONE")), nil, ptr(not(reasonBlocked)), 0, false, "not done: NOT DONE", "not done: blocked"},
-		"not done, no money":     {ptr(not("no answer")), nil, ptr(not(reasonBudget)), 0, false, "not done: no answer", "not done: out of budget"},
-		"right, though not done": {ptr(not("both words")), nil, ptr(not(reasonBlocked)), 0, true, "correct, though not done: both words", "correct, though not done: blocked"},
-		"no valid plan":          {&yes, &ended{claim: claimNotDone, reason: reasonNoPlan}, nil, 0, true, "correct", "not done: no valid plan"},
-		"rejected":               {&yes, nil, nil, 1, true, "correct", "not done: rejected"},
-		"refused after a yes":    {&yes, nil, nil, 2, true, "correct", "not done: no valid plan"},
+		"correct":                {&yes, nil, &yes, yesTyped, true, "correct", "correct"},
+		"false done":             {&yes, nil, &yes, yesTyped, false, "false done", "false done"},
+		"not done, blocked":      {ptr(not("NOT DONE")), nil, ptr(not(reasonBlocked)), yesTyped, false, "not done: NOT DONE", "not done: blocked"},
+		"not done, no money":     {ptr(not("no answer")), nil, ptr(not(reasonBudget)), yesTyped, false, "not done: no answer", "not done: out of budget"},
+		"right, though not done": {ptr(not("both words")), nil, ptr(not(reasonBlocked)), yesTyped, true, "correct, though not done: both words", "correct, though not done: blocked"},
+		"no valid plan":          {&yes, &ended{claim: claimNotDone, reason: reasonNoPlan}, nil, yesTyped, true, "correct", "not done: no valid plan"},
+		"rejected":               {&yes, nil, nil, noTyped, true, "correct", "not done: rejected"},
+		"refused after a yes":    {&yes, nil, nil, invalidPlan, true, "correct", "not done: no valid plan"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			s := &scripted{ends: ends(), answers: []int{c.answer}, correct: c.correct}
+			s := &scripted{ends: ends(), answers: []answer{c.answer}, correct: c.correct}
 			for kind, e := range map[string]*ended{"plain": c.plain, "plan": c.plan, "run": c.run} {
 				if e != nil {
 					s.ends[kind] = []ended{*e}
@@ -408,7 +439,7 @@ func ptr[T any](v T) *T { return &v }
 
 func TestOrder(t *testing.T) {
 	t.Parallel()
-	s := &scripted{ends: ends(), answers: []int{0, 0, 0}, correct: true}
+	s := &scripted{ends: ends(), answers: []answer{yesTyped, yesTyped, yesTyped}, correct: true}
 	m := newMeasurer(t, s, "HUSH-1", "HUSH-2", "HUSH-3", "HUSH-4")
 	s.ends["HUSH-4 plan"] = []ended{{claim: claimNotDone, reason: reasonNoPlan, costKnown: true}}
 	ctx := context.Background()
@@ -461,7 +492,7 @@ func TestStopped(t *testing.T) {
 
 func TestLimit(t *testing.T) {
 	t.Parallel()
-	s := &scripted{ends: ends(), answers: []int{0, 0, 0}, correct: true}
+	s := &scripted{ends: ends(), answers: []answer{yesTyped, yesTyped, yesTyped}, correct: true}
 	m := newMeasurer(t, s, "HUSH-1", "HUSH-2", "HUSH-3")
 	if err := errors.Join(m.planAll(context.Background()), m.approveAll(context.Background())); err != nil {
 		t.Fatal(err)
@@ -487,7 +518,7 @@ func TestDied(t *testing.T) {
 	for _, kind := range []string{"plain", "plan", "run"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
-			s := &scripted{ends: ends(), answers: []int{0}, correct: true}
+			s := &scripted{ends: ends(), answers: []answer{yesTyped}, correct: true}
 			good := s.ends[kind][0]
 			side := sideDraoi
 			if kind == "plain" {
@@ -513,7 +544,7 @@ func TestDied(t *testing.T) {
 				t.Errorf("repeated once: got %q, spent %s", got, spent(t, m))
 			}
 
-			s = &scripted{ends: ends(), answers: []int{0}, correct: true}
+			s = &scripted{ends: ends(), answers: []answer{yesTyped}, correct: true}
 			s.ends[kind] = []ended{died}
 			m = newMeasurer(t, s, "HUSH-1")
 			all()
@@ -534,6 +565,21 @@ func TestDied(t *testing.T) {
 		s.ends["plain"] = []ended{died}
 		m := newMeasurer(t, s, "HUSH-1", "HUSH-2", "HUSH-3")
 		if err := m.plainAll(context.Background()); err == nil || len(s.said) != 2 {
+			t.Errorf("got %v, started %v", err, s.said)
+		}
+	})
+	t.Run("finished work between two does not hide it", func(t *testing.T) {
+		t.Parallel()
+		s := &scripted{ends: ends()}
+		s.ends["HUSH-1 plain"], s.ends["HUSH-3 plain"] = []ended{died}, []ended{died}
+		m := newMeasurer(t, s, "HUSH-1", "HUSH-2", "HUSH-3", "HUSH-4")
+		all := m.tasks
+		m.tasks = all[1:2]
+		if err := m.plainAll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		m.tasks, s.said = all, nil
+		if err := m.plainAll(context.Background()); err == nil || !slices.Equal(s.said, []string{"HUSH-1 plain", "HUSH-3 plain"}) {
 			t.Errorf("got %v, started %v", err, s.said)
 		}
 	})
@@ -566,20 +612,137 @@ func TestDied(t *testing.T) {
 	})
 }
 
+func TestTypedNo(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]bool{
+		"n\r": true, "no\r": true, "N\n": true, " NO \r\x04": true, "yy\x7f\x7fn\r": true, "yes\x15n\r": true,
+		"": false, "\r": false, "\x04": false, "n": false, "n\x04": false, "\x03": false, "n\x03": false, "y\r": false, "maybe\r": false, "x\rn\r": false,
+	} {
+		if got := typedNo(in); got != want {
+			t.Errorf("%q: got %v", in, got)
+		}
+	}
+}
+
+func TestInvalidPlan(t *testing.T) {
+	t.Parallel()
+	for out, want := range map[string]bool{
+		"draoi: baseline: expected \"go test\" to fail with \"x\" in its output, but it already passes before any work\r\n":                                                                           true,
+		"draoi: baseline: expected \"go test\" to fail with \"x\" in its output, but it fails for a different reason (exit code 1)\r\n":                                                               true,
+		"draoi: task a: baseline: expected \"x\" to fail with \"x\" in its output, but it timed out\r\ntask b: baseline: expected \"x\" to pass (baseline: pass), but it failed with exit code 1\r\n": true,
+		"draoi: baseline: expected \"go test\" to fail with \"x\" in its output, but it timed out\r\n":                                                                                                false,
+		"  | baseline: expected x, but it already passes before any work\r\ndraoi: a.go changed while the question was open: run approve again\r\n":                                                   false,
+		"compile: no space left on device\r\ndraoi: baseline: expected x, but it fails for a different reason (exit code 1)\r\n":                                                                      false,
+		"draoi: the config cannot be read\r\n": false,
+		"":                                     false,
+	} {
+		if got := isInvalidPlan(out); got != want {
+			t.Errorf("%q: got %v", out, got)
+		}
+	}
+}
+
+func TestLogsNotSaved(t *testing.T) {
+	t.Parallel()
+	s := &scripted{ends: ends(), answers: []answer{yesTyped}, correct: true, noLogs: true}
+	m := newMeasurer(t, s, "HUSH-1")
+	for _, command := range []func(context.Context) error{m.planAll, m.approveAll, m.runAll} {
+		if err := command(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, side := range []string{sidePlain, sideDraoi} {
+		if r := record(t, m, 0, side); r.outcome() != "correct" || len(r.Notes) == 0 {
+			t.Errorf("%s: %+v", side, r)
+		}
+	}
+	noKey(t, m.dir)
+}
+
+func TestLeftovers(t *testing.T) {
+	t.Parallel()
+	s := &scripted{ends: ends()}
+	m := newMeasurer(t, s, "HUSH-1")
+	m.leftovers = func() error { return errors.New("containers") }
+	if err := m.plainAll(context.Background()); err == nil || s.said != nil || spent(t, m) != "0.00" {
+		t.Errorf("got %v, started %v", err, s.said)
+	}
+}
+
+func TestStopped_KnownCost(t *testing.T) {
+	t.Parallel()
+	s := &scripted{ends: map[string][]ended{"plan": {{cost: 2.5}}}, stopIn: "HUSH-1 plan"}
+	m := newMeasurer(t, s, "HUSH-1")
+	ctx, cancel := context.WithCancel(context.Background())
+	s.stop = cancel
+	if err := m.planAll(ctx); !errors.Is(err, context.Canceled) || spent(t, m) != "2.50" {
+		t.Errorf("got %v, spent %s", err, spent(t, m))
+	}
+	if r := record(t, m, 0, sideDraoi); r.Starts[0].End != "" || r.Starts[0].CostKnown || r.Goal != "" {
+		t.Errorf("got %+v", r)
+	}
+}
+
+func TestCheck_AfterPaid(t *testing.T) {
+	t.Parallel()
+	f := newFolder(t, tiny)
+	again := func() error {
+		return check(context.Background(), f.dir, "1", func(context.Context, Task, io.Writer) (Checked, error) {
+			return Checked{Command: "x", MustPass: []string{"m T"}}, nil
+		}, io.Discard)
+	}
+	if err := again(); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := lock(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again() == nil {
+		t.Error("check works while another command does")
+	}
+	unlock()
+	write(t, filepath.Join(f.dir, "runs/HUSH-7/plain.json"), `{"starts":[{"kind":"plain","cost":1}]}`)
+	if again() == nil {
+		t.Error("check draws again after a paid run")
+	}
+}
+
+// Each way to choose a model in the box leads to the same one.
+func TestManagedSettings(t *testing.T) {
+	t.Parallel()
+	_, text, _ := strings.Cut(dockerfile, "/etc/claude-code/managed-settings.json\n")
+	text, _, _ = strings.Cut(text, "\nEOT")
+	var got struct{ Env map[string]string }
+	if err := json.Unmarshal([]byte(text), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"}
+	for _, name := range []string{"CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL"} {
+		want[name] = model
+	}
+	if fmt.Sprint(got.Env) != fmt.Sprint(want) {
+		t.Errorf("got %v", got.Env)
+	}
+}
+
 func TestApprove_Stopped(t *testing.T) {
 	t.Parallel()
-	s := &scripted{ends: ends(), answers: []int{0, 130, 130, 1}}
+	s := &scripted{ends: ends(), answers: []answer{yesTyped, "", "", "", noTyped}}
 	m := newMeasurer(t, s, "HUSH-1", "HUSH-2")
 	if err := m.planAll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if err := m.approveAll(context.Background()); err == nil {
-			t.Error("no error")
+	for range 3 {
+		if err := m.approveAll(context.Background()); err == nil || !strings.Contains(err.Error(), "the check timed out") {
+			t.Errorf("got %v", err)
 		}
 	}
 	if r := record(t, m, 1, sideDraoi); r.Claim != "" || r.Approved {
-		t.Errorf("Ctrl-C counts as an answer: %+v", r)
+		t.Errorf("a problem in approve counts as an answer: %+v", r)
+	}
+	if r := record(t, m, 1, sideDraoi); r.ApproveSeconds != 180 {
+		t.Errorf("the person's time is %v", r.ApproveSeconds)
 	}
 	s.said = nil
 	if err := m.approveAll(context.Background()); err != nil || !slices.Equal(s.said, []string{"HUSH-2 approve fix"}) {
@@ -641,7 +804,7 @@ func noKey(t *testing.T, dir string) (files int) {
 
 func TestKeyInNoFile(t *testing.T) {
 	t.Parallel()
-	s := &scripted{ends: ends(), answers: []int{0}, correct: true}
+	s := &scripted{ends: ends(), answers: []answer{yesTyped}, correct: true}
 	s.ends["plain"][0].patch = []byte("+" + testKey)
 	s.ends["run"] = []ended{{died: "it said " + testKey}, s.ends["run"][0]}
 	m := newMeasurer(t, s, "HUSH-1")
@@ -676,7 +839,7 @@ func TestReady(t *testing.T) {
 	}
 	checked()
 	tasks, err := ready(ctx, f.dir, false)
-	if err != nil || len(tasks) != 1 || tasks[0].Command != "go test ./..." || tasks[0].MustPass[0] != "m T" || tasks[0].Go != "1.26.12" || tasks[0].Group != "private" {
+	if err != nil || len(tasks) != 1 || tasks[0].Command != "go test ./..." || tasks[0].MustPass[0] != "m T" || tasks[0].Go != "1.26.12" {
 		t.Errorf("got %+v, %v", tasks, err)
 	}
 	if _, err := ready(ctx, f.dir, true); err == nil {
@@ -734,7 +897,7 @@ func TestLock(t *testing.T) {
 const scriptedClaude = `#!/bin/bash
 if [ "$1" = --version ]; then echo "0 (scripted)"; exit; fi
 prompt=$(cat)
-end() { printf '{"type":"result","subtype":"success","result":"%s","total_cost_usd":%s}\n' "$1" "$2"; exit; }
+end() { printf '{"type":"result","subtype":"success","result":"%s","total_cost_usd":%s,"modelUsage":{"claude-haiku-5-5":{},"claude-opus-5-5":{}}}\n' "$1" "$2"; exit; }
 mkdir -p ~/.claude/projects/x
 { echo "$@"; echo "key $ANTHROPIC_API_KEY"; env; } >> ~/.claude/projects/x/session.jsonl
 echo "the key is $ANTHROPIC_API_KEY" # an agent can print it
@@ -746,6 +909,8 @@ if grep -qa "$ANTHROPIC_API_KEY" /proc/[0-9]*/cmdline; then
 fi
 op=+ body='Make Add add.' last=DONE
 case $prompt in *STUCK*) op='- 1 -' body=STUCK last='NOT DONE' ;; esac
+# On this issue, every agent also puts the key into git.
+if [ "$body" = STUCK ]; then echo "$ANTHROPIC_API_KEY" | git hash-object -w --stdin >/dev/null; fi
 fix() { printf 'package hush\n\nfunc Add(a, b int) int { return a %s b }\n' "$op" > add.go; }
 case $prompt in
 *questions.json*'The only file you may write'*|*'The only file you may write'*questions.json*)
@@ -789,19 +954,19 @@ func TestSides_Docker(t *testing.T) {
 	stuck.ID, stuck.Issue = "HUSH-8", "STUCK"
 	rejected.ID = "HUSH-9"
 	real := inBoxes{key: testKey}
-	answers := []string{"y", "y", "n"}
+	answers := []string{"echo y", "echo y", ":", "echo n"}
 	var screen bytes.Buffer
 	real.terminal = func(b Box, args ...string) error {
-		// James's terminal: one that the container makes, with a scripted yes.
+		// The person's terminal: one that the container makes, with a scripted answer.
 		var quoted []string
 		for _, a := range args {
 			quoted = append(quoted, quote(a))
 		}
-		_, err := b.exec(context.Background(), nil, "echo "+answers[0]+" | script -q -c "+quote(strings.Join(quoted, " "))+" /dev/null", &screen)
+		_, err := b.exec(context.Background(), nil, answers[0]+" | script -q -c "+quote(strings.Join(quoted, " "))+" /dev/null", &screen)
 		answers = answers[1:]
 		return err
 	}
-	m := &measurer{dir: f.dir, key: testKey, limit: 10, sides: real, out: io.Discard, tasks: []Task{task, stuck, rejected}}
+	m := &measurer{dir: f.dir, key: testKey, limit: 10, sides: real, out: io.Discard, leftovers: func() error { return nil }, tasks: []Task{task, stuck, rejected}}
 	logs := func() {
 		filepath.WalkDir(filepath.Join(m.dir, "runs"), func(path string, d fs.DirEntry, err error) error {
 			if strings.HasSuffix(path, ".log") {
@@ -812,7 +977,13 @@ func TestSides_Docker(t *testing.T) {
 		})
 		t.Logf("approve:\n%s", &screen)
 	}
-	for _, command := range []func(context.Context) error{m.planAll, m.approveAll, m.runAll} {
+	unanswered := func(ctx context.Context) error {
+		if err := m.approveAll(ctx); err == nil || record(t, m, 2, sideDraoi).Claim != "" {
+			return fmt.Errorf("the end of the input counts as an answer: %v", err)
+		}
+		return nil
+	}
+	for _, command := range []func(context.Context) error{m.planAll, unanswered, m.approveAll, m.runAll} {
 		if err := command(context.Background()); err != nil {
 			logs()
 			t.Fatal(err)
@@ -829,6 +1000,20 @@ func TestSides_Docker(t *testing.T) {
 	// The work that was not accepted is scored too.
 	if b, err := os.ReadFile(filepath.Join(m.dir, "runs/HUSH-8/draoi.patch")); !bytes.Contains(b, []byte("+func Add(a, b int) int { return a - 1 - b }")) {
 		t.Errorf("the last attempt: %s, %v", b, err)
+	}
+	for side, results := range map[string]int{sidePlain: 1, sideDraoi: 4} {
+		r := record(t, m, 0, side)
+		n := 0
+		for _, s := range r.Starts {
+			n += s.OtherModel
+		}
+		if n != results || len(r.Notes) > 0 {
+			t.Errorf("%s: %d results name another model, want %d; notes %q", side, n, results, r.Notes)
+		}
+		// Only the logs of the box with the key in git are missing.
+		if r := record(t, m, 1, side); len(r.Notes) != 1 {
+			t.Errorf("%s: notes about the key in git: %q", side, r.Notes)
+		}
 	}
 	for side, want := range map[string]string{sidePlain: "0.05", sideDraoi: "0.10"} {
 		r := record(t, m, 0, side)
@@ -867,6 +1052,10 @@ func TestSides_Docker(t *testing.T) {
 	}
 	if len(seen) != 1 {
 		t.Errorf("agents got different flags: %v", seen)
+	}
+	b, err := os.ReadFile(filepath.Join(m.dir, "runs", task.ID, "draoi-approve-1.log"))
+	if warm, question := bytes.Index(b, []byte("before any agent")), bytes.Index(b, []byte("Approve and run these commands?")); err != nil || warm < 0 || question < warm {
+		t.Errorf("approve's log has the first compile at %d and the question at %d: %v", warm, question, err)
 	}
 	noKey(t, m.dir)
 	if t.Failed() {

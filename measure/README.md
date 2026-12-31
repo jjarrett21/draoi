@@ -7,13 +7,13 @@ This program compares a plain Claude Code run with Draoi on the same finished is
 | | Choice | Why |
 |---|---|---|
 | Issues | Finished issues from a private Go codebase, each with exactly one merged fix, and with at least one test that fails before the fix and passes after it | Real daily work, and code that the model has very probably not seen |
-| Sample | The issues that pass a free check, then 30 of them by a fixed random seed. If fewer pass, all of them | Nobody picks favourites |
+| Sample | All that pass a free check. If more than 30 did, a fixed random seed would draw 30 | Nobody picks favourites |
 | Model | `claude-haiku-5-5` in every role, on both sides, default effort | The cheapest. The result holds for this model only |
 | Plain side | One Claude Code run: the issue text, the test command, "fix this, run the tests, end with DONE or NOT DONE" | What people do today |
 | Draoi side | `draoi plan`, a person's yes or no, `draoi run`. Default settings, review on | What Draoi tells people to do |
 | Same for both | Container, starting commit, test command, allowed tools, $2 limit per issue for building and reviewing, no web access | Otherwise it measures something else |
 
-**How the issues were narrowed:** of 210 finished issues with exactly one merged Go fix, 120 have test files that compile against the code before the fix, and 43 of those have a test that fails before the fix and passes after it. In 56 of the 120 no test ran, mostly because of the check's own setup, so more may be usable. The hidden tests are complete for 13 of the 43 and partial for 30.
+**How the issues were narrowed:** of 210 finished issues, 83 have a test that fails before the fix and passes after it. The text of 55 of those could be had. Readers left 15 of them, whose text does not give the fix away and which have a fair test. 12 passed the free check, and all 12 are measured. For many of the 83, only some of the fix's test files can be used.
 
 **What each side gets:** the issue's title and description. Never the comments, the linked pull request or anything later. An issue whose description gives the fix away is left out.
 
@@ -29,19 +29,19 @@ This program compares a plain Claude Code run with Draoi on the same finished is
 
 **Rules:**
 
-- A plain run that says neither DONE nor NOT DONE, or both, counts as not done, and is listed.
+- A plain run that says neither DONE nor NOT DONE, or both, counts as not done, and is listed. So does one with another form, such as NOT YET DONE.
 - Changes to test files by either side are removed before scoring. Test files are `_test.go` files and everything in `testdata` folders. The hidden tests bring the fix's `testdata`.
 - The test command that both sides get covers the packages that do not fail before the fix.
-- Only the word that closes the plain run's last message counts, in capitals. If the other one is anywhere in that message, it said both.
-- A run that dies from the network, a rate limit or Docker is repeated once, on both sides alike, and the lost cost counts. The second time it counts as failed. On both sides, that means that Claude Code itself reported an error or no result. If Draoi stops for another reason, such as a planner that leaves no valid file, that is its result.
-- Planning and running each have that one repeat. A run that a person stopped, or that the API account refused, is not a run that died. Its cost counts, and it is started again.
-- Work is scored even if the side said "not done". For Draoi that is the last attempt, or with several tasks what has joined.
+- Only the word that closes the plain run's last message counts, in capitals. Only punctuation and symbols can follow it. If the other one is anywhere in that message, it said both.
+- A run that dies from the network, a rate limit or Docker is repeated once, on both sides alike, and the lost cost counts. The second time it counts as failed. On both sides, that means that Claude Code itself reported an error or no result. If Draoi stops for another reason, such as a planner that leaves no valid file, that is its result. So is, on both sides, a prompt or an answer that got too long for the model.
+- Each step that costs money, so the plain run, planning and running, has that one repeat, and only for such a failure. So Draoi has one more chance than the plain side against an outage, and none against its own failures. A run that a person stopped, or that the API account refused, is not a run that died. Its cost counts, and it is started again.
+- Work is scored even if the side said "not done". For Draoi that is the last attempt, or with several tasks what has joined. Draoi does not commit an attempt that the money limit cuts off, so the work of that attempt is not scored, while that of a plain run is.
 - No issue is dropped after the first paid run on it.
 - Draoi does not change between the first and the last measured run.
 
-With 30 issues only a large difference is clear. Each number and the difference between the paired results come with a 95% interval. Nothing is claimed about a difference whose interval includes zero.
+With so few issues only a very large difference is clear. Each number and the difference between the paired results come with a 95% interval. Nothing is claimed about a difference whose interval includes zero.
 
-**Known weaknesses:** all issues come from one private codebase, so others can repeat the method but not the numbers. For 30 of the 43 issues only some of the fix's test files can be used, so "correct" can be too generous, for both sides alike. Descriptions may have been edited after the fix.
+**Known weaknesses:** all issues come from one private codebase, so others can repeat the method but not the numbers. For many issues only some of the fix's test files can be used, so "correct" can be too generous, for both sides alike. Descriptions may have been edited after the fix.
 
 ## The two sides
 
@@ -63,7 +63,7 @@ Draoi gets the title and description as the issue, and the test command as the c
 For both sides:
 
 - `Bash` is the only tool that is allowed by name, so the agent can run any command in its container. Draoi's flags allow edits. Web search and web fetch are off by a setting in the image that no repo can change.
-- Agents that an agent starts use the same model.
+- Agents that an agent starts use the same model: settings in the image force it, and lead each other model name there. The report counts the results that name another model all the same.
 - The test command has run once before the agent starts, so that the first test run need not compile everything. That time is not counted.
 - Agents get the same environment variables.
 
@@ -86,7 +86,7 @@ docker network ls -q --filter label=draoi-measure | xargs docker network rm
 
 | | |
 |---|---|
-| `list.json` | An array with one entry per issue: `issue` (its id), `repo`, `commit` (the full hash of the fix), `kept` (the fix's test files that can be used) and `tagged` (how many of those have a build tag). `group` is optional: the report has a part for each group, under this name, which gets published. Without it, the group is `private`. Other fields are allowed |
+| `list.json` | An array with one entry per issue: `issue` (its id), `repo`, `commit` (the full hash of the fix), `kept` (the fix's test files that can be used) and `tagged` (how many of those have a build tag). Other fields are allowed |
 | `issues/<id>.json` | `title` and `description` |
 | `repos/<repo>.git` | A bare mirror |
 | `sums.json` | From each id to a SHA-256, in hex, of its entry in `list.json` without spaces between the values, followed by the bytes of `issues/<id>.json` |
@@ -128,27 +128,27 @@ go run ./measure report -dir <folder>
 | | |
 |---|---|
 | `plan` | Has Draoi plan each issue |
-| `approve` | Shows one issue and its plan after the other. Only a person at a terminal can answer, with Draoi's own question. `y` approves. Any other answer, also Enter alone, rejects the plan for good. Ctrl-C stops without an answer |
+| `approve` | Shows one issue and its plan after the other. Only a person at a terminal can answer, with Draoi's own question. `y` approves, and `n` rejects the plan for good. After anything else, such as Enter alone, Ctrl-C or a lost terminal, the plan waits for the next time. So it does if Draoi cannot finish after a `y`, for example because the plan's check took too long. The command then ends and says why. Only a plan whose check does not do what the plan says is no valid plan. All the time that a plan was shown counts as the person's time |
 | `run` | Does what is left of both sides, and scores it. An issue whose plan has no answer yet waits |
 | `plain` | Does only the plain side. Not needed, and it does not change the order of the sides |
 | `report` | Prints the totals. It costs nothing |
 
-With `-pilot`, each command works on the issues of `pilot.json` and not on the sample. **Do not run `check` again after the first paid run:** it draws again.
+With `-pilot`, each command works on the issues of `pilot.json` and not on the sample. After the first paid run in the folder, also one of the pilot, `check` refuses to work, because it would draw again.
 
-**The limit** is for all that was ever started in the folder: both sides, planning, the pilot, and starts that died or were stopped. Once the total reaches it, nothing more starts. What runs then goes on, so the total can end above the limit, by up to about $2 or by what one plan costs. Each start is on record as $2 before it begins, and with its real cost afterwards. If the cost is not known, because a run was stopped, it stays at $2, or more if more is known.
+**The limit** is for all that was ever started in the folder: both sides, planning, the pilot, and starts that died or were stopped. Once the total reaches it, nothing more starts. What runs then goes on, so the total can end above the limit, by up to about $2 or by what one plan costs. Each start is on record as $2 before it begins, and with its real cost afterwards. If a run was stopped or its cost is not known in full, it stays at $2, or at what is known if that is more.
 
 If a command is stopped, run it again. What is finished is not started again. A command goes on after a run that died, but two in a row end it. Then look at the logs and run it again. That is also how a run that died gets its repeat. If the key or its spending limit is the problem, the command ends at once.
 
-If the program was killed, the agent in its container works on. Remove the containers as shown above.
+If the program was killed, the agent in its container works on. No paid start happens while such containers exist, and the program does not remove them. Do that as shown under "The containers".
 
 Everything is in `runs/` in the private folder. **Do not delete records there: the total would forget them.**
 
 | | |
 |---|---|
 | `runs/<id>/plain.json`, `draoi.json` | The record: each start with its cost and time, what the side said, the result, the versions |
-| `runs/<id>/*.log` | What each start and each scoring printed |
-| `runs/<id>/*.tar.gz` | What the agents did, step by step, and Draoi's own logs. `draoi-state.tar.gz` has the plan |
+| `runs/<id>/*.log` | What each start and each scoring printed, and what `approve` showed and got |
+| `runs/<id>/*.tar.gz` | What the agents did, step by step, and Draoi's own logs. They are saved after the result. If that fails, or if an agent put the key into git, the record has a note and there is no such file. `draoi-state.tar.gz` has the plan |
 | `runs/<id>/*.patch` | The change that was scored |
-| `runs/by-hand.json` | From `report`: results that a person should read, false "done" first. Also each change that touches `vendor`, touches a `replace` line, or could print test events |
+| `runs/by-hand.json` | From `report`: results that a person should read, false "done" first. Also each with a note or another model, and each change that touches `vendor`, touches a `replace` line, or could print test events |
 
 **The key** goes to the container on the standard input of the command, so `docker inspect` and `ps` do not show it. The agents and all that they start have it in their environment. In what is saved, `x` takes its place. That does not find a key that an agent wrote in another form, such as base64.

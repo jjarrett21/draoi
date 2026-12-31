@@ -30,7 +30,6 @@ type Task struct {
 	HiddenTests string   // a patch on Base with the fix's usable test files and its testdata
 	Tagged      int      // how many of those files have a build tag
 	Kept        []string // the paths of those files
-	Group       string   // the report has a part for each. It is published
 
 	// The rest is not from list.json, and Load leaves it empty.
 
@@ -47,10 +46,9 @@ type Task struct {
 }
 
 var (
-	issueID   = regexp.MustCompile(`^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$`)
-	repoName  = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*$`)
-	fullHash  = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	groupName = regexp.MustCompile(`^[A-Za-z0-9 -]{1,40}$`)
+	issueID  = regexp.MustCompile(`^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$`)
+	repoName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*$`)
+	fullHash = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
 
 // Load reads the private folder. An error names an issue by its id and nothing else private.
@@ -97,11 +95,10 @@ func load(ctx context.Context, dir, id string, raw json.RawMessage, sum string) 
 	}
 
 	var row struct {
-		Repo, Commit, Group string
-		Kept                []string
-		Tagged              int
+		Repo, Commit string
+		Kept         []string
+		Tagged       int
 	}
-	row.Group = "private"
 	if err := json.Unmarshal(raw, &row); err != nil {
 		return Task{}, errors.New("its row has a value of the wrong type")
 	}
@@ -112,8 +109,6 @@ func load(ctx context.Context, dir, id string, raw json.RawMessage, sum string) 
 		return Task{}, errors.New("its repo is not a plain name")
 	case !fullHash.MatchString(row.Commit):
 		return Task{}, errors.New("its commit is not a full hash")
-	case !groupName.MatchString(row.Group):
-		return Task{}, errors.New("its group is not a short name of letters, digits, spaces and dashes")
 	case len(row.Kept) == 0:
 		return Task{}, errors.New("it has no test files")
 	case slices.ContainsFunc(row.Kept, func(f string) bool { return !strings.HasSuffix(f, "_test.go") }):
@@ -125,7 +120,7 @@ func load(ctx context.Context, dir, id string, raw json.RawMessage, sum string) 
 		return Task{}, fmt.Errorf("the commit before its fix: %w", err)
 	}
 	t := Task{
-		ID: id, Repo: repo, Base: strings.TrimSpace(string(base)), Fix: row.Commit, Tagged: row.Tagged, Kept: row.Kept, Group: row.Group,
+		ID: id, Repo: repo, Base: strings.TrimSpace(string(base)), Fix: row.Commit, Tagged: row.Tagged, Kept: row.Kept,
 		Issue: strings.TrimSpace(text.Title + "\n\n" + text.Description),
 	}
 	diff := func(files []string) ([]byte, error) {

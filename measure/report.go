@@ -29,14 +29,9 @@ type byHand struct {
 // report prints totals, without anything private. The issues to read by hand go to a
 // file in the private folder.
 func (m *measurer) report() error {
-	var groups []string
-	issues, pairs := map[string]int{}, map[string][]pair{}
+	var pairs []pair
 	list := []byHand{}
 	for _, t := range m.tasks {
-		if !slices.Contains(groups, t.Group) {
-			groups = append(groups, t.Group)
-		}
-		issues[t.Group]++
 		var both []Record
 		for _, side := range []string{sidePlain, sideDraoi} {
 			r, err := m.load(t, side)
@@ -55,19 +50,12 @@ func (m *measurer) report() error {
 			}
 		}
 		if len(both) == 2 {
-			pairs[t.Group] = append(pairs[t.Group], pair{both[0], both[1]})
+			pairs = append(pairs, pair{both[0], both[1]})
 		}
 	}
-	slices.Sort(groups)
-	fmt.Fprintf(m.out, "# Results\n\nModel: %s\n", model)
-	for _, group := range groups {
-		if len(groups) > 1 {
-			fmt.Fprintf(m.out, "\n## %s\n", group)
-		}
-		fmt.Fprintf(m.out, "\n%d of %d issues have a result on both sides. The numbers are from these.\n", len(pairs[group]), issues[group])
-		if len(pairs[group]) > 0 {
-			m.table(pairs[group])
-		}
+	fmt.Fprintf(m.out, "# Results\n\nModel: %s\n\n%d of %d issues have a result on both sides. The numbers are from these.\n", model, len(pairs), len(m.tasks))
+	if len(pairs) > 0 {
+		m.table(pairs)
 	}
 	fmt.Fprint(m.out, "\n"+methods)
 
@@ -98,7 +86,7 @@ func (m *measurer) toRead(t Task, r Record) (why []string, err error) {
 		why = append(why, whyFalse)
 	}
 	switch r.Reason {
-	case reasonNoAnswer, reasonBoth, reasonTime, reasonStopped, reasonDied:
+	case reasonNoAnswer, reasonBoth, reasonUnclear, reasonTooLong, reasonTime, reasonStopped, reasonDied:
 		why = append(why, r.Reason)
 	}
 	if r.Unreadable {
@@ -110,6 +98,13 @@ func (m *measurer) toRead(t Task, r Record) (why []string, err error) {
 	if r.Claim != "" && r.Result == nil {
 		why = append(why, "not scored")
 	}
+	for _, s := range r.Starts {
+		if s.OtherModel > 0 {
+			why = append(why, "an agent used another model")
+			break
+		}
+	}
+	why = append(why, r.Notes...)
 	patch, err := os.ReadFile(filepath.Join(m.folder(t), r.Side+".patch"))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
@@ -202,7 +197,7 @@ func (m *measurer) table(pairs []pair) {
 	approve := 0.0
 	for i, side := range []string{"Plain", "Draoi"} {
 		reasons, cost, seconds := map[string]int{}, 0.0, 0.0
-		died, stopped, unknown := 0, 0, 0
+		died, stopped, unknown, other := 0, 0, 0, 0
 		for _, p := range pairs {
 			r := []Record{p.plain, p.draoi}[i]
 			cost, seconds, approve = cost+r.cost(), seconds+r.seconds(), approve+r.ApproveSeconds*float64(i)
@@ -213,6 +208,7 @@ func (m *measurer) table(pairs []pair) {
 				versions = append(versions, r.Versions)
 			}
 			for _, s := range r.Starts {
+				other += s.OtherModel
 				switch s.End {
 				case "died":
 					died++
@@ -233,7 +229,7 @@ func (m *measurer) table(pairs []pair) {
 			why = []string{"none"}
 		}
 		fmt.Fprintf(m.out, "- %s, total: $%.2f, %.1f hours of machine time. Not done: %s.\n", side, cost, seconds/3600, strings.Join(why, ", "))
-		fmt.Fprintf(m.out, "  Starts that died and were repeated or given up: %d. Stopped from outside and repeated: %d. With an unknown cost, counted as at least $%.0f: %d.\n", died, stopped, issueLimit, unknown)
+		fmt.Fprintf(m.out, "  Starts that died and were repeated or given up: %d. Stopped from outside and repeated: %d. With an unknown cost, counted as at least $%.0f: %d. Agents' results that name another model than %s: %d.\n", died, stopped, issueLimit, unknown, model, other)
 	}
 	fmt.Fprintf(m.out, "- The person's time for approving, not in the machine time: %.0f minutes, %.1f per issue.\n", approve/60, approve/60/float64(n))
 	fmt.Fprintf(m.out, "- Versions: %s.\n", strings.Join(strings.Split(strings.Join(versions, "\n"), "\n"), "; "))
@@ -258,17 +254,27 @@ func amount(form string, value float64, n int, f func([]int) float64) string {
 	}
 	shown := fmt.Sprintf(form, value)
 	low, high, ok := bootstrap(n, f)
-	switch {
-	case !ok:
+	if !ok {
 		return shown + ", " + noInterval(n)
-	case math.IsInf(high, 0):
-		return fmt.Sprintf("%s ("+form+" or more)", shown, low)
 	}
-	return fmt.Sprintf("%s ("+form+" to "+form+")", shown, low, high)
+	return shown + " (" + interval(form, low, high) + ")"
+}
+
+// interval has no number for a bound that some draws without a correct result move to
+// infinity.
+func interval(form string, low, high float64) string {
+	from, to := fmt.Sprintf(form, low), fmt.Sprintf(form, high)
+	if math.IsInf(low, 0) {
+		from = "no lower bound"
+	}
+	if math.IsInf(high, 0) {
+		to = "no upper bound"
+	}
+	return from + " to " + to
 }
 
 func difference(shown, form string, low, high float64) string {
-	s := fmt.Sprintf("%s ("+form+" to "+form+")", shown, low, high)
+	s := shown + " (" + interval(form, low, high) + ")"
 	if low <= 0 && high >= 0 {
 		s += ", no difference shown"
 	}

@@ -98,7 +98,7 @@ func measure(ctx context.Context, command, dir string, pilot bool, limit float64
 		return err
 	}
 	defer unlock()
-	m := &measurer{dir: dir, limit: limit, tasks: tasks, out: out}
+	m := &measurer{dir: dir, limit: limit, tasks: tasks, out: out, leftovers: leftovers}
 	switch command {
 	case "report":
 		return m.report()
@@ -124,6 +124,14 @@ func measure(ctx context.Context, command, dir string, pilot bool, limit float64
 	err = map[string]func(context.Context) error{"plain": m.plainAll, "plan": m.planAll, "approve": m.approveAll, "run": m.runAll}[command](ctx)
 	if total, terr := m.total(); terr == nil {
 		fmt.Fprintf(out, "On record in this folder: $%.2f\n", total)
+	}
+	return err
+}
+
+func leftovers() error {
+	ids, err := docker("ps", "-aq", "--filter", "label="+label)
+	if err == nil && ids != "" {
+		err = errors.New("there are containers of another run, whose agents may still work. If that run is over, remove them with the commands in README.md, under \"The containers\"")
 	}
 	return err
 }
