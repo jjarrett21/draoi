@@ -161,7 +161,7 @@ git merge draoi/add
 ## How a run works
 
 1. You, or [`plan`](#plan), write a goal and a task: what to do, a check command, the files the agent may change, and the proof files (usually tests) it may not change.
-2. `draoi approve <goal>` shows you those files, the agents and every command that will run, and asks. On a yes it commits those files, runs the check on that commit before any work, and only then points the branch `draoi/<goal>` at it. The check must fail, with the text you said to expect. If it passes, or fails for another reason, the approval is refused and the branch does not move. With `baseline: pass` the check must pass instead. When you approve again after a task was accepted, work that still passes stays accepted. In a goal with one task, finished work that only [lacked its review](#limits) when a limit was reached can be kept too.
+2. `draoi approve <goal>` shows you those files, the agents and every command that will run, and asks. On a yes it commits those files, runs the check on that commit before any work, and only then points the branch `draoi/<goal>` at it. The check must fail, with the text you said to expect. If it passes, or fails for another reason, the approval is refused and the branch does not move. With `baseline: pass` the check must pass instead. When you approve again after a task was accepted, work that still passes stays accepted. Work that had passed its check when a limit was reached can be kept too: see [one task](#limits) or [several](#when-it-does-not-get-done).
 3. `draoi run <goal>` gives the agent a new git worktree and the task. Worktrees are in your user cache folder: `~/Library/Caches/draoi` on macOS, `~/.cache/draoi` on Linux unless `XDG_CACHE_HOME` says otherwise. Draoi deletes each one after use.
 4. When the agent stops, Draoi commits what it left. A change to proof files, to `.draoi/`, or outside the files the task owns fails the attempt.
 5. Draoi runs the task's check in another new worktree of that commit, then the [scripts](#review) of earlier findings, then the goal's check.
@@ -272,9 +272,17 @@ After the last task, Draoi adds the `proof` of `GOAL.md`, runs all checks and th
 
 - **A task is stuck.** Tasks that do not need it still go on. Change its `TASK.md` or tests, approve and run again. If a finding is wrong, [waive it](#when-a-finding-is-wrong) and run again.
 - **The last checks or the last review fail.** Add a task that repairs it, with `draoi plan --goal <goal> "what is wrong"`, then approve and run. Or waive the finding. If your computer is the cause, repair that and run again.
-- **A limit is reached.** If the report says to run again first, do that. It lets finished work join, which an approval would drop. Then raise the limit, approve and run.
+- **A limit is reached.** If the report says to run again first, do that. It lets finished work join, which saves it another review. Then raise the limit, approve and run. Work that had passed its check is kept.
 
-When you approve again, a task that is done stays done if its `TASK.md` and tests are unchanged. Its check has to pass still, or the approval is refused: repair the cause, or change the task, which opens it again. **All other tasks start over**, without their earlier work, even if you only raised a limit. Time and money are counted from zero again.
+When you approve again, a task that is done stays done if its `TASK.md` and tests are unchanged. Its check has to pass still, or the approval is refused: repair the cause, or change the task, which opens it again. Time and money are counted from zero again.
+
+The work of an open task is kept if it had passed its check when a limit ended the run. `approve` says so before it asks. The next run puts that work through its check and a new review before it starts a builder for the task. **All other open tasks start over**, without their earlier work. So does a task with such work if:
+
+- its `TASK.md` (apart from `uses`), its tests or `DOGMA.md` changed, or more than limits, `parallel` and `review` in `GOAL.md`, or more than agents in `config.json`. You can add or change other tasks
+- a finding speaks against the work
+- a task in its `depends_on` is open again
+- the approval is not in force any more, or the saved evidence does not show that the work passed
+- the work conflicts with what the goal branch has now. `approve` can only tell after your yes, and warns
 
 `plan --goal` adds one task, or 2 to 8 with `--large`. It plans on top of the goal branch, and changes no task that is there. In `GOAL.md` it can only add to `requirements`. The goal's files in your checkout have to be as you last approved them.
 
@@ -439,7 +447,7 @@ Make add.sh print the sum of its two arguments.
 | `attempts` | 3 | For each task: failed attempts before the takeover, and again before the task is blocked. |
 | `attempt_minutes` | 30 | Time limit for one attempt or one try at a review. |
 | `check_minutes` | 10 | Time limit for setup, for each check and for each script of a finding. |
-| `goal_minutes` | 180 | Time spent running since approval, waiting for `uses` included. It cuts an agent short, or such a wait. A check runs on, and with several tasks, work that has passed its check and review can still join. But no review can start: a task that lacks only that starts over after you raise the limit and approve. |
+| `goal_minutes` | 180 | Time spent running since approval, waiting for `uses` included. It cuts an agent short, or such a wait. A check runs on, and with several tasks, work that has passed its check and review can still join. But no review can start: raise the limit and approve, which [keeps work](#when-it-does-not-get-done) that lacks only that. |
 | `budget_usd` | 0 (no limit) | Money limit in dollars, over all attempts and reviews of all tasks since approval, as reported by the agents. |
 
 | `config.json` key | Meaning |
@@ -536,7 +544,7 @@ The tests are in [`internal/engine`](internal/engine), but for `TestLoad_Overlap
 | | A file of the draft cannot be written | The files before it are taken back | `TestPlan_HalfWritten` |
 | | Your `HEAD` moves while `plan` works | Nothing is written, and the draft is kept elsewhere | `TestPlan_HeadMoved` |
 | | The tests of a risky draft miss a bug | The planner improves them once. `approve` shows what is still missed | `TestPlan_Risky` |
-| | A limit is reached when only the review is missing | Approving with a higher limit keeps the work | `TestApprove_AfterLimit` |
+| | A limit is reached when only the review is missing | Approving with a higher limit keeps the work | `TestApprove_AfterLimit`, `TestKeepLarge_LimitBeforeReview` |
 | | The check leaves a link to a file elsewhere as an artifact | It is not followed. The report says so | `TestRun_KeepsArtifacts` |
 | | One of several tasks gets stuck | Those that do not need it are finished | `TestLarge_StuckTaskLeavesOthers` |
 | | Draoi is killed while three agents work, or in the middle of a join | The next run stops what is left of them and goes on. Joined work stays | `TestLarge_KilledWithThreeRunning`, `TestLarge_KilledInJoin` |
