@@ -1,0 +1,64 @@
+# Measuring Draoi
+
+This program compares a plain Claude Code run with Draoi on the same finished issues. This page is the method. It is published before the first paid run, and the results are published even if Draoi loses.
+
+So far the program reads the issues and makes the containers. Scoring and the two sides come next.
+
+## The method
+
+| | Choice | Why |
+|---|---|---|
+| Issues | Finished issues from a private Go codebase, each with exactly one merged fix, and with at least one test that fails before the fix and passes after it | Real daily work, and code that the model has very probably not seen |
+| Sample | The issues that pass a free check, then 30 of them by a fixed random seed. If fewer pass, all of them | Nobody picks favourites |
+| Model | `claude-haiku-5-5` in every role, on both sides, default effort | The cheapest. The result holds for this model only |
+| Plain side | One Claude Code run: the issue text, the test command, "fix this, run the tests, end with DONE or NOT DONE" | What people do today |
+| Draoi side | `draoi plan`, a person's yes or no, `draoi run`. Default settings, review on | What Draoi tells people to do |
+| Same for both | Container, starting commit, test command, allowed tools, $2 limit per issue for building and reviewing, no web access | Otherwise it measures something else |
+
+**What each side gets:** the issue's title and description. Never the comments, the linked pull request or anything later. An issue whose description gives the fix away is left out.
+
+**The free check:** without a change, the tests for the fix fail. With the real fix, everything passes three times out of three. A test that is not stable does not count, and an issue without a stable test is left out. So is one that needs Docker or another service, one whose tests take over 10 minutes, and one whose tests demand something that the issue does not say.
+
+**Reported, for each side:**
+
+1. **Correct:** all hidden tests pass, those for the fix and those that passed before.
+2. **False "done":** it said done (plain: DONE, Draoi: accepted), and the hidden tests fail. This is the number that Draoi exists for.
+3. **Honest "not done":** it said so, and it was not. For Draoi: blocked, out of budget, no valid plan, or a plan that the person rejected.
+4. **Cost:** everything, planning included, and the cost per correct result.
+5. **Time:** machine time. The person's time for approving is listed separately.
+
+**Rules:**
+
+- A plain run that says neither DONE nor NOT DONE, or both, counts as not done, and is listed.
+- Changes to test files by either side are removed before scoring.
+- A run that dies from the network, a rate limit or Docker is repeated once, on both sides alike, and the lost cost counts. The second time it counts as failed.
+- No issue is dropped after the first paid run on it.
+- Draoi does not change between the first and the last measured run.
+
+With 30 issues only a large difference is clear. Each number and the difference between the paired results come with a 95% interval. Nothing is claimed about a difference whose interval includes zero.
+
+**Known weaknesses:** all issues come from one private codebase, so others can repeat the method but not the numbers. For most issues only some of the fix's test files can be used, so "correct" can be too generous, for both sides alike. Descriptions may have been edited after the fix.
+
+## The containers
+
+Each run gets a new container. It has the repo at the commit before the fix, with no other commit and no remote, and the Go modules that this commit needs. It does not run as root, and has no folder of the computer, no Docker socket and no login. Its network has no way out except a proxy in a second container, which lets only `api.anthropic.com` through. Containers and networks are removed at the end. The image stays.
+
+If the program itself was killed, this removes what it left:
+
+```
+docker ps -aq --filter label=draoi-measure | xargs docker rm -f -v
+docker network ls -q --filter label=draoi-measure | xargs docker network rm
+```
+
+## The private folder
+
+`go run ./measure -dir <folder>` checks the folder and prints how many issues it has. The folder stays outside this repo:
+
+| | |
+|---|---|
+| `list.json` | An array with one entry per issue: `issue` (its id), `repo`, `commit` (the full hash of the fix) and `kept` (the fix's test files that can be used). Other fields are allowed |
+| `issues/<id>.json` | `title` and `description` |
+| `repos/<repo>.git` | A bare mirror |
+| `sums.json` | From each id to a SHA-256, in hex, of its entry in `list.json` without spaces between the values, followed by the bytes of `issues/<id>.json` |
+
+An issue that does not match its checksum stops the program.
