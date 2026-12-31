@@ -80,7 +80,7 @@ A person who reads the issues can add two files to the same folder:
 | | |
 |---|---|
 | `left-out.json` | From the id of an issue to the reason for leaving it out |
-| `fair.json` | From the id of an issue to a list of its fair tests for the fix, each as `<full package path>.<TestName>`. Its other tests for the fix are ignored, but not those that passed before. `not_for_fix` in `tasks.json` has the names in the list that are no stable test for the fix. Without an entry, all tests count |
+| `fair.json` | From the id of an issue to a list of its fair tests for the fix, each as `<full package path>.<TestName>`. Its other tests for the fix are ignored: scoring does not run them, and `dropped` in `tasks.json` has them. Tests that passed before still count. If the list has a test and none of its subtests, all of its subtests belong to it. If it has some of them, the others are ignored too. `not_for_fix` in `tasks.json` has the names in the list that are no stable test for the fix. Without an entry, all tests count |
 
 The program prints ids and counts, never those reasons or names.
 

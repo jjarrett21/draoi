@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"maps"
 	"os"
@@ -89,12 +90,14 @@ func TestEvents_Recorded(t *testing.T) {
 		docker, counts bool // counts: the pass of TestListed
 		log            string
 	}{
-		"fails": {false, true, "known"},            // TestFails prints the texts of a failed Docker
-		"kill":  {true, false, "signal: killed"},   // the process is killed in TestX
-		"pan":   {false, false, "panic: late"},     // after TestFails, another goroutine panics in TestLater
-		"same":  {false, false, "panic: here"},     // TestPanics panics itself
-		"late":  {false, false, "panic: teardown"}, // after TestFails, TestMain panics
-		"exit":  {false, false, "FAIL\tm/exit\t"},  // all pass, TestMain exits with 3
+		"fails":    {false, true, "known"},                  // TestFails prints the text of a killed process
+		"kill":     {true, false, "signal: killed"},         // the process is killed in TestX
+		"parallel": {true, false, "FAIL\tm/parallel\t"},     // killed in TestKilled, but go says it for TestListed, before its pass
+		"full":     {true, true, "no space left on device"}, // TestWrite writes to a full disk
+		"pan":      {false, false, "panic: late"},           // after TestFails, another goroutine panics in TestLater
+		"same":     {false, false, "panic: here"},           // TestPanics panics itself
+		"late":     {false, false, "panic: teardown"},       // after TestFails, TestMain panics
+		"exit":     {false, false, "FAIL\tm/exit\t"},        // all pass, TestMain exits with 3
 	} {
 		t.Run(pkg, func(t *testing.T) {
 			t.Parallel()
@@ -124,6 +127,86 @@ func TestEvents_Recorded(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// What Docker's failure looks like must not get lost behind much output.
+func TestEvents_LongOutput(t *testing.T) {
+	t.Parallel()
+	long := `{"Action":"output","Package":"m","Test":"TestA","Output":"` + strings.Repeat("x", 200_000) + `\n"}`
+	for _, c := range []struct {
+		text, end string
+		want      bool
+	}{
+		{"signal: killed", "", true},
+		{"no newline before it: signal: killed", "", true},
+		{"write x: no space left on device", "fail", true},
+		{"write x: no space left on device", "pass", false},
+	} {
+		lines := []string{long, `{"Action":"output","Package":"m","Test":"TestA","Output":"` + c.text + `\n"}`}
+		if c.end != "" {
+			lines = append(lines, `{"Action":"`+c.end+`","Package":"m","Test":"TestA"}`, `{"Action":"output","Package":"m","Output":"FAIL\n"}`)
+		}
+		e, _ := parse(t, append(lines, `{"Action":"fail","Package":"m"}`)...)
+		if e.docker != c.want {
+			t.Errorf("%s, then %q: a failure of Docker: %v", c.text, c.end, e.docker)
+		}
+	}
+}
+
+func TestSkipPattern(t *testing.T) {
+	t.Parallel()
+	got := skipPattern([]string{"m TestX", "m TestY/it's_(a|b)/[x]"})
+	if want := `^TestX$|^TestY$/^it's_\(a\|b\)$/^\[x\]$`; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// A dropped test does not run, however bad it is, and nothing else is skipped with it.
+func TestScore_Dropped(t *testing.T) {
+	t.Parallel()
+	image := testImage(t)
+	f := newFolder(t, bug)
+	f.row["tagged"] = 0
+	needsFile := "if _, err := os.Stat(\"fix.txt\"); err != nil {\n\t\tpanic(err)\n\t}\n"
+	head := "import (\n\t\"os\"\n\t\"testing\"\n)\n\nvar _ = os.Stat\n\n"
+	refix(t, f, map[string]string{
+		"add.go": goodAdd, "fix.txt": "made by the fix only\n", "sub/new.go": "package sub\n\nconst New = 1\n",
+		"add_test.go": "package hush\n\n" + head + "func TestAdd(t *testing.T) {\n\tif Add(1, 2) != 3 {\n\t\tt.Fatal()\n\t}\n}\n\n" +
+			"func TestUnfair(t *testing.T) {\n\t" + needsFile + "}\n\n" +
+			"func TestParts(t *testing.T) {\n\tt.Run(\"good\", func(t *testing.T) { TestAdd(t) })\n\tt.Run(\"it's (a|b)/[x]\", func(t *testing.T) {\n\t" + needsFile + "})\n}\n",
+		// Of the same name as the one that is dropped.
+		"sub/u_test.go": "package sub\n\nimport \"testing\"\n\nfunc TestUnfair(t *testing.T) {\n\tif Sub(3, 1) != 2 {\n\t\tt.Fatal()\n\t}\n}\n",
+	})
+	fair, _ := json.Marshal(map[string][]string{"HUSH-7": {"example.com/hush.TestAdd", "example.com/hush.TestParts", "example.com/hush.TestParts/good"}})
+	write(t, filepath.Join(f.dir, "fair.json"), string(fair))
+	var out bytes.Buffer
+	if code := run(context.Background(), []string{"check", "-dir", f.dir, "-go", "1.26.12"}, &out, &out); code != 0 {
+		t.Fatalf("exit code %d: %s", code, &out)
+	}
+	c := saved(t, f).Issues[0]
+	task := loaded(t, f, image)
+	task.MustPass, task.MustStillPass, task.Dropped = c.MustPass, c.MustStillPass, c.Dropped
+	if want := []string{"example.com/hush TestParts/it's_(a|b)/[x]", "example.com/hush TestUnfair"}; c.LeftOut != "" || !slices.Equal(c.Dropped, want) ||
+		!slices.Contains(c.MustStillPass, "example.com/hush/sub TestUnfair") {
+		t.Fatalf("saved %+v", c)
+	}
+	var log bytes.Buffer
+	if got, err := Score(context.Background(), task, patch(t, task, map[string]string{"add.go": goodAdd}), &log); err != nil || !got.Correct {
+		t.Errorf("got %+v, %v\n%s", got, err, &log)
+	}
+	if got, err := Score(context.Background(), task, nil, io.Discard); err != nil || got.Correct {
+		t.Errorf("no change: got %+v, %v", got, err)
+	}
+}
+
+func TestScore_DroppedAndListed(t *testing.T) {
+	t.Parallel()
+	for _, dropped := range []string{"m TestA", "m TestA/x", "m TestB"} {
+		task := Task{MustPass: []string{"m TestA/x"}, MustStillPass: []string{"m TestB"}, Dropped: []string{dropped}}
+		if _, err := Score(context.Background(), task, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "dropped") {
+			t.Errorf("%s: got %v", dropped, err)
+		}
 	}
 }
 
@@ -316,7 +399,7 @@ func TestRunTests_Stops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := runTests(ctx, b, task, mods, nil, 30*time.Second, io.Discard)
+	r, err := runTests(ctx, b, task, mods, nil, nil, 30*time.Second, io.Discard)
 	if err != nil || !r.stopped {
 		t.Fatalf("got %+v, %v", r, err)
 	}
@@ -325,13 +408,13 @@ func TestRunTests_Stops(t *testing.T) {
 	}
 	short, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	if _, err := runTests(short, b, task, mods, nil, time.Hour, io.Discard); err == nil {
+	if _, err := runTests(short, b, task, mods, nil, nil, time.Hour, io.Discard); err == nil {
 		t.Error("the caller's own stop is a result")
 	}
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runTests(ctx, b, task, mods, nil, time.Minute, io.Discard); err == nil {
+	if _, err := runTests(ctx, b, task, mods, nil, nil, time.Minute, io.Discard); err == nil {
 		t.Error("a container that is gone is a result")
 	}
 }

@@ -39,6 +39,7 @@ type Checked struct {
 	MustPass        []string `json:"must_pass,omitempty"`
 	MustStillPass   []string `json:"must_still_pass,omitempty"`
 	Unstable        []string `json:"unstable,omitempty"`
+	Dropped         []string `json:"dropped,omitempty"`     // tests for the fix that Score does not run, because they are not in Fair
 	NotForFix       []string `json:"not_for_fix,omitempty"` // those of Fair that are no stable test for the fix
 }
 
@@ -127,7 +128,7 @@ func check(ctx context.Context, dir, goVersion string, one func(context.Context,
 	var usable []Task
 	leftOut := map[string]int{}
 	for i, c := range now.Issues {
-		if n := len(c.NotForFix); n > 0 {
+		if n := len(c.NotForFix); n > 0 && c.LeftOutByReader == "" {
 			fmt.Fprintf(out, "%s: %d in fair.json not a stable test for the fix, see not_for_fix in tasks.json\n", c.Issue, n)
 		}
 		switch {
@@ -185,7 +186,7 @@ func checkTask(ctx context.Context, t Task, log io.Writer) (Checked, error) {
 		return c, err
 	}
 	fmt.Fprintln(log, "=== the real fix in a new container")
-	t.MustPass, t.MustStillPass = c.MustPass, c.MustStillPass
+	t.MustPass, t.MustStillPass, t.Dropped = c.MustPass, c.MustStillPass, c.Dropped
 	r, err := Score(ctx, t, fix, log)
 	if err == nil && !r.Correct {
 		c.LeftOut = reasonNewBox
@@ -209,7 +210,7 @@ func findTests(ctx context.Context, t Task, fix []byte, log io.Writer) (_ Checke
 		return Checked{}, err
 	}
 	fmt.Fprintln(log, "=== before the fix, all packages")
-	start, err := runTests(ctx, b, t, mods, nil, coldLimit, log)
+	start, err := runTests(ctx, b, t, mods, nil, nil, coldLimit, log)
 	if err != nil {
 		return Checked{}, err
 	}
@@ -237,7 +238,7 @@ func findTests(ctx context.Context, t Task, fix []byte, log io.Writer) (_ Checke
 	}
 	for range 3 {
 		fmt.Fprintln(log, "=== with the fix and the hidden tests")
-		if last, err = runTests(ctx, b, t, mods, pkgs, testLimit, log); err != nil {
+		if last, err = runTests(ctx, b, t, mods, pkgs, nil, testLimit, log); err != nil {
 			return Checked{}, err
 		}
 		if last.stopped {
@@ -251,7 +252,7 @@ func findTests(ctx context.Context, t Task, fix []byte, log io.Writer) (_ Checke
 	for range 3 {
 		fmt.Fprintln(log, "=== without the fix, with the hidden tests")
 		// It may reach the limit: a test can hang because of the very bug.
-		r, err := runTests(ctx, b, t, mods, pkgs, testLimit, log)
+		r, err := runTests(ctx, b, t, mods, pkgs, nil, testLimit, log)
 		if err != nil {
 			return Checked{}, err
 		}
@@ -259,9 +260,9 @@ func findTests(ctx context.Context, t Task, fix []byte, log io.Writer) (_ Checke
 	}
 
 	c := Checked{Command: command}
-	c.MustPass, c.MustStillPass, c.Unstable = sortTests(start.states, before, fixed)
+	c.MustPass, c.MustStillPass, c.Unstable = sortTests(start.states, before, fixed, t.Fair)
 	if len(c.MustPass) > 0 {
-		if c.MustPass, c.NotForFix = onlyFair(c.MustPass, t.Fair); len(c.MustPass) == 0 {
+		if c.MustPass, c.Dropped, c.NotForFix = onlyFair(c.MustPass, c.MustStillPass, t.Fair); len(c.MustPass) == 0 {
 			c.LeftOut = reasonUnfair
 		}
 		return c, nil
@@ -339,31 +340,51 @@ func testCommand(t Task, mods []module, states map[string]string) string {
 	return strings.Join(commands, " && ")
 }
 
+// fairName is how fair.json names a test.
+func fairName(id string) string { return strings.Replace(id, " ", ".", 1) }
+
 // onlyFair keeps those of must that are in fair, or all if there is no such list.
-// unknown gets what is only in fair.
-func onlyFair(must, fair []string) (kept, unknown []string) {
+// unknown gets what is only in fair. dropped gets the rest of must, but not a test
+// with a subtest in kept or still, which could not run without it, and not the
+// subtests of a fair test if fair names none of them: they belong to it.
+func onlyFair(must, still, fair []string) (kept, dropped, unknown []string) {
 	if fair == nil {
-		return must, nil
+		return must, nil, nil
 	}
-	name := func(id string) string { return strings.Replace(id, " ", ".", 1) }
 	for _, id := range must {
-		if slices.Contains(fair, name(id)) {
+		if slices.Contains(fair, fairName(id)) {
 			kept = append(kept, id)
 		}
 	}
 	for _, f := range fair {
-		if !slices.ContainsFunc(must, func(id string) bool { return name(id) == f }) {
+		if !slices.ContainsFunc(must, func(id string) bool { return fairName(id) == f }) {
 			unknown = append(unknown, f)
 		}
 	}
-	return kept, unknown
+	belongs := func(id string) bool {
+		parent := ""
+		for _, f := range fair {
+			if covers(f, fairName(id)) && len(f) > len(parent) {
+				parent = f
+			}
+		}
+		return parent != "" && !slices.ContainsFunc(fair, func(f string) bool { return f != parent && covers(parent, f) })
+	}
+	listed := slices.Concat(kept, still)
+	for _, id := range must {
+		if !belongs(id) && !slices.ContainsFunc(listed, func(l string) bool { return covers(id, l) }) {
+			dropped = append(dropped, id)
+		}
+	}
+	return kept, dropped, unknown
 }
 
 // sortTests compares the runs without the fix and those with it. must gets the
 // tests that always fail before and always pass after, still those that always
 // pass, and unstable those that change from run to run. A test that passed on
-// Base, and only did not run beside the hidden tests, is an old one.
-func sortTests(base map[string]string, before, after []map[string]string) (must, still, unstable []string) {
+// Base, and only did not run beside the hidden tests, is an old one, unless fair
+// has it and it never passed beside them.
+func sortTests(base map[string]string, before, after []map[string]string, fair []string) (must, still, unstable []string) {
 	ids := map[string]bool{}
 	for _, run := range slices.Concat(before, after) {
 		for id := range run {
@@ -374,6 +395,8 @@ func sortTests(base map[string]string, before, after []map[string]string) (must,
 		b, a := always(before, id), always(after, id)
 		switch {
 		case !isTest:
+		case a == "pass" && slices.Contains(fair, fairName(id)) && !slices.ContainsFunc(before, func(run map[string]string) bool { return run[id] == "pass" }):
+			must = append(must, id)
 		case a == "pass" && base[id] == "pass" && !slices.ContainsFunc(before, func(run map[string]string) bool { return run[id] == "fail" }):
 			still = append(still, id)
 		case b == "" || a == "":

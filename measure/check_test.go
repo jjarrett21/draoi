@@ -51,7 +51,7 @@ func TestSortTests(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			before, after := one(c.runs...)
-			must, still, unstable := sortTests(states{}, before, after)
+			must, still, unstable := sortTests(states{}, before, after, nil)
 			got := map[string][]string{"must": must, "still": still, "unstable": unstable}
 			for list, tests := range got {
 				if want := list == c.want; want != slices.Equal(tests, []string{"m T"}) || !want && len(tests) > 0 {
@@ -74,7 +74,7 @@ func TestSortTests(t *testing.T) {
 		t.Run("passed on Base: "+name, func(t *testing.T) {
 			t.Parallel()
 			before, after := one(append(c.before, "pass", "pass", "pass")...)
-			must, still, unstable := sortTests(states{"m T": "pass"}, before, after)
+			must, still, unstable := sortTests(states{"m T": "pass"}, before, after, nil)
 			for list, tests := range map[string][]string{"must": must, "still": still, "unstable": unstable} {
 				if (list == c.want) != slices.Equal(tests, []string{"m T"}) {
 					t.Errorf("got %v, %v, %v, want it in %q", must, still, unstable, c.want)
@@ -83,10 +83,29 @@ func TestSortTests(t *testing.T) {
 		})
 	}
 
+	for name, c := range map[string]struct {
+		runs []string
+		want bool
+	}{
+		"hangs or does not run":   {[]string{"", "", "", "pass", "pass", "pass"}, true},
+		"fails or does not run":   {[]string{"fail", "", "skip", "pass", "pass", "pass"}, true},
+		"passed once without it":  {[]string{"", "pass", "", "pass", "pass", "pass"}, false},
+		"not always with the fix": {[]string{"", "", "", "pass", "fail", "pass"}, false},
+	} {
+		t.Run("in fair.json: "+name, func(t *testing.T) {
+			t.Parallel()
+			before, after := one(c.runs...)
+			must, _, _ := sortTests(states{"m T": "pass"}, before, after, []string{"m.T"})
+			if slices.Equal(must, []string{"m T"}) != c.want {
+				t.Errorf("got %v", must)
+			}
+		})
+	}
+
 	t.Run("a subtest that only the fix's code brings", func(t *testing.T) {
 		before := []states{{"m T": "pass", "m F": "fail"}}
 		after := []states{{"m T": "pass", "m T/new.go": "pass", "m F": "pass", "m F/a": "pass"}}
-		must, still, unstable := sortTests(states{"m T": "pass"}, before, after)
+		must, still, unstable := sortTests(states{"m T": "pass"}, before, after, nil)
 		if !slices.Equal(must, []string{"m F", "m F/a"}) || !slices.Equal(still, []string{"m T"}) || unstable != nil {
 			t.Errorf("got %v, %v, %v", must, still, unstable)
 		}
@@ -95,16 +114,27 @@ func TestSortTests(t *testing.T) {
 
 func TestOnlyFair(t *testing.T) {
 	t.Parallel()
-	must := []string{"m/a.b TestA", "m/a.b TestA/x", "m/c TestA"}
-	fair, unknown := onlyFair(must, []string{"m/a.b.TestA", "m/c.TestB"})
-	if !slices.Equal(fair, []string{"m/a.b TestA"}) || !slices.Equal(unknown, []string{"m/c.TestB"}) {
-		t.Errorf("got %v and %v", fair, unknown)
-	}
-	if fair, unknown := onlyFair(must, nil); !slices.Equal(fair, must) || unknown != nil {
-		t.Errorf("without a list: got %v and %v", fair, unknown)
-	}
-	if fair, _ := onlyFair(must, []string{}); fair != nil {
-		t.Errorf("no test is fair: got %v", fair)
+	must := []string{"m/a.b TestA", "m/a.b TestA/x", "m/a.b TestA/y", "m/c TestA", "m/c TestD", "m/c TestD/x"}
+	still := []string{"m/c TestD/old"}
+	for name, c := range map[string]struct {
+		fair                   []string
+		kept, dropped, unknown []string
+	}{
+		"no list": {nil, must, nil, nil},
+		// All of TestA belongs to it. TestD cannot be skipped without TestD/old.
+		"a whole test": {[]string{"m/a.b.TestA", "m/c.TestB"}, must[:1], []string{"m/c TestA", "m/c TestD/x"}, []string{"m/c.TestB"}},
+		"a test and one of its subtests": {[]string{"m/a.b.TestA", "m/a.b.TestA/x"}, must[:2],
+			[]string{"m/a.b TestA/y", "m/c TestA", "m/c TestD/x"}, nil},
+		"only a subtest": {[]string{"m/a.b.TestA/x"}, must[1:2], []string{"m/a.b TestA/y", "m/c TestA", "m/c TestD/x"}, nil},
+		"nothing":        {[]string{}, nil, []string{"m/a.b TestA", "m/a.b TestA/x", "m/a.b TestA/y", "m/c TestA", "m/c TestD/x"}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kept, dropped, unknown := onlyFair(must, still, c.fair)
+			if !slices.Equal(kept, c.kept) || !slices.Equal(dropped, c.dropped) || !slices.Equal(unknown, c.unknown) {
+				t.Errorf("got %q, %q, %q", kept, dropped, unknown)
+			}
+		})
 	}
 }
 
@@ -358,6 +388,10 @@ func TestCheck_Fair(t *testing.T) {
 		t.Errorf("printed %q", &out)
 	}
 	noPrivate(t, f, strings.ReplaceAll(out.String(), "HUSH-", ""))
+	write(t, filepath.Join(f.dir, "left-out.json"), `{"HUSH-1": "a reason"}`)
+	if err := again(`{"HUSH-1": ["hush.TestB"]}`); err != nil || strings.Contains(out.String(), "fair.json") {
+		t.Errorf("left out by a reader, but it prints %q, %v", &out, err)
+	}
 	for _, bad := range []string{`{"HUSH-9": ["a.TestA"]}`, `{"HUSH-1": null}`, `{"HUSH-1": "a.TestA"}`} {
 		if err := again(bad); err == nil || asked != nil {
 			t.Errorf("%s: checked %v, %v", bad, asked, err)

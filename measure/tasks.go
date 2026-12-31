@@ -39,6 +39,8 @@ type Task struct {
 	Fair []string
 	// "package test", as the free check found them. A subtest is "package TestA/sub".
 	MustPass, MustStillPass []string
+	// Tests for the fix that are not fair. Score does not run them.
+	Dropped []string
 }
 
 var (

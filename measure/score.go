@@ -36,6 +36,12 @@ func Score(ctx context.Context, t Task, patch []byte, log io.Writer) (_ Result, 
 	if len(t.MustPass) == 0 {
 		return Result{}, errors.New("the free check has found no tests for this issue")
 	}
+	listed := slices.Concat(t.MustPass, t.MustStillPass)
+	for _, id := range t.Dropped {
+		if slices.ContainsFunc(listed, func(l string) bool { return covers(id, l) }) {
+			return Result{}, errors.New("a dropped test is listed too, or has a listed subtest")
+		}
+	}
 	mods, err := modules(ctx, t)
 	if err != nil {
 		return Result{}, err
@@ -48,7 +54,7 @@ func Score(ctx context.Context, t Task, patch []byte, log io.Writer) (_ Result, 
 	if err := prepare(ctx, b, t, patch, true, log); err != nil {
 		return Result{}, err
 	}
-	r, err := runTests(ctx, b, t, mods, packages(slices.Concat(t.MustPass, t.MustStillPass)), coldLimit, log)
+	r, err := runTests(ctx, b, t, mods, packages(listed), t.Dropped, coldLimit, log)
 	if err != nil {
 		return Result{}, err
 	}
@@ -67,6 +73,9 @@ func judge(t Task, r testRun) Result {
 	missing, broken := notPassed(t.MustPass), notPassed(t.MustStillPass)
 	return Result{!r.stopped && missing == nil && broken == nil, missing, broken}
 }
+
+// covers says whether test is parent or one of its subtests.
+func covers(parent, test string) bool { return strings.HasPrefix(test+"/", parent+"/") }
 
 // packages gives the packages of tests, each once.
 func packages(tests []string) (pkgs []string) {
@@ -162,6 +171,20 @@ func goTest(t Task, args ...string) string {
 	return "go test " + strings.Join(args, " ")
 }
 
+// skipPattern is for -skip, which matches each part between slashes on its own.
+func skipPattern(tests []string) string {
+	var patterns []string
+	for _, id := range tests {
+		_, name, _ := strings.Cut(id, " ")
+		parts := strings.Split(name, "/")
+		for i, part := range parts {
+			parts[i] = "^" + regexp.QuoteMeta(part) + "$"
+		}
+		patterns = append(patterns, strings.Join(parts, "/"))
+	}
+	return strings.Join(patterns, "|")
+}
+
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 type testRun struct {
@@ -170,23 +193,45 @@ type testRun struct {
 	stopped bool              // at the limit
 }
 
-// runTests runs the tests of pkgs, or of all packages if it is nil.
-func runTests(ctx context.Context, b Box, t Task, mods []module, pkgs []string, limit time.Duration, log io.Writer) (testRun, error) {
+// runTests runs the tests of pkgs without those in skip, or of all packages if pkgs is nil.
+func runTests(ctx context.Context, b Box, t Task, mods []module, pkgs, skip []string, limit time.Duration, log io.Writer) (testRun, error) {
 	limited, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	out := newEvents(log)
-	stopped := false
+	var scripts []string
 	for _, m := range mods {
-		own := []string{"./..."}
-		if pkgs != nil {
-			if own = m.in(pkgs, mods); len(own) == 0 {
-				continue
+		add := func(args ...string) {
+			// -p: with one link per processor, Docker can run out of memory.
+			args = append([]string{"-json", "-count=1", "-p", "4", "-timeout", packageLimit.String()}, args...)
+			scripts = append(scripts, "cd "+quote(m.dir)+" && "+goTest(t, args...))
+		}
+		if pkgs == nil {
+			add("./...")
+			continue
+		}
+		var whole []string
+		for _, pkg := range m.in(pkgs, mods) {
+			var skipped []string
+			for _, id := range skip {
+				if strings.HasPrefix(id, pkg+" ") {
+					skipped = append(skipped, id)
+				}
+			}
+			if skipped == nil {
+				whole = append(whole, pkg)
+			} else {
+				// Alone, because -skip would take tests of the same name from other packages.
+				add("-skip", quote(skipPattern(skipped)), pkg)
 			}
 		}
-		// -p: with one link per processor, Docker can run out of memory.
-		args := append([]string{"-json", "-count=1", "-p", "4", "-timeout", packageLimit.String()}, own...)
+		if whole != nil {
+			add(whole...)
+		}
+	}
+	stopped := false
+	for _, script := range scripts {
 		// stderr waits in a file, because it could come in the middle of an event.
-		code, err := b.Run(limited, "cd "+quote(m.dir)+" && "+goTest(t, args...)+" 2>/tmp/stderr; code=$?; tail -c 100000 /tmp/stderr; exit $code", out)
+		code, err := b.Run(limited, script+" 2>/tmp/stderr; code=$?; tail -c 100000 /tmp/stderr; exit $code", out)
 		// If Docker failed as well, err is more than the limit's own error.
 		if err == context.DeadlineExceeded && ctx.Err() == nil {
 			stopped = true
@@ -209,10 +254,14 @@ func runTests(ctx context.Context, b Box, t Task, mods []module, pkgs []string, 
 	return testRun{states, out.service, stopped}, nil
 }
 
+// What go says when the kernel ended the process of a package's tests.
+const killed = "signal: killed\n"
+
 var (
-	// What go says when the kernel ended a process, or the disk is full.
-	killed       = regexp.MustCompile(`(?m)^signal: killed$`)
-	dockerFailed = regexp.MustCompile(`(?m)^signal: killed$|/(compile|link|asm|vet): signal: killed|no space left on device`)
+	// What tests say when the disk is full, and what go says then or when the kernel
+	// ended a process of a build.
+	diskFull     = regexp.MustCompile(`no space left on device`)
+	dockerFailed = regexp.MustCompile(`/(compile|link|asm|vet): signal: killed|no space left on device`)
 	needsService = regexp.MustCompile(`(?i)docker|testcontainers|connection refused|no such host|dial (tcp|udp|unix)|[A-Z]_(URL|URI|DSN|HOST|ADDR)\b.*\b(not set|unset|empty|missing|required)`)
 )
 
@@ -222,13 +271,16 @@ type events struct {
 	rest     []byte            // the start of a line
 	states   map[string]string // pass, fail or skip for each "package" and "package test"
 	finished map[string]bool   // packages whose tests all ran, with no panic since
+	killed   map[string]bool   // packages whose process was killed, if they do not finish after all
+	full     map[string]bool   // each "package" and "package test" that Docker's failure shows in
 	said     map[string]string
 	service  map[string]bool
 	docker   bool // Docker failed, not a test
 }
 
 func newEvents(log io.Writer) *events {
-	return &events{log: log, states: map[string]string{}, finished: map[string]bool{}, said: map[string]string{}, service: map[string]bool{}}
+	return &events{log: log, states: map[string]string{}, finished: map[string]bool{}, killed: map[string]bool{},
+		full: map[string]bool{}, said: map[string]string{}, service: map[string]bool{}}
 }
 
 func (e *events) Write(b []byte) (int, error) {
@@ -252,7 +304,7 @@ func (e *events) line(line []byte) error {
 		if ev.Action == "" {
 			said = string(line) + "\n"
 		}
-		e.docker = e.docker || dockerFailed.MatchString(said)
+		e.docker = e.docker || said == killed || dockerFailed.MatchString(said)
 		_, err := io.WriteString(e.log, said)
 		return err
 	}
@@ -262,6 +314,15 @@ func (e *events) line(line []byte) error {
 	}
 	switch ev.Action {
 	case "output":
+		// Not from what is kept, which has a limit.
+		if strings.HasSuffix(ev.Output, killed) {
+			// It can follow a test's words on the same line, and have the name of any
+			// test, even one that passed.
+			e.killed[ev.Package] = true
+		}
+		if diskFull.MatchString(ev.Output) || ev.Test == "" && dockerFailed.MatchString(ev.Output) {
+			e.full[id] = true
+		}
 		if len(e.said[id]) < 100_000 {
 			e.said[id] += ev.Output
 		}
@@ -271,6 +332,7 @@ func (e *events) line(line []byte) error {
 		// The testing package ends with one of these lines, unless the tests did not all run.
 		if ev.Output == "PASS\n" || ev.Output == "FAIL\n" {
 			e.finished[id] = true
+			e.killed[id] = false // a test only said so
 		} else if strings.HasPrefix(ev.Output, "panic: ") || strings.HasPrefix(ev.Output, "fatal error: ") {
 			e.finished[id] = false
 		}
@@ -283,12 +345,14 @@ func (e *events) line(line []byte) error {
 			return e.tell(id)
 		}
 		delete(e.said, id)
+		delete(e.full, id)
 	}
 	return nil
 }
 
-// tell logs what a test or a package said.
+// tell logs what a test or a package said that did not pass.
 func (e *events) tell(id string) error {
+	e.docker = e.docker || e.full[id]
 	said := e.said[id]
 	delete(e.said, id)
 	if needsService.MatchString(said) {
@@ -299,9 +363,9 @@ func (e *events) tell(id string) error {
 	return err
 }
 
-// end looks at what is left of a package: its own words, and those of tests that
-// did not end. If the process was killed, go says so in the name of such a test.
+// end looks at what is left of a package: its own words, and those of tests that did not end.
 func (e *events) end(pkg string) error {
+	e.docker = e.docker || e.killed[pkg]
 	if e.states[pkg] == "pass" {
 		delete(e.said, pkg)
 	}
@@ -313,7 +377,6 @@ func (e *events) end(pkg string) error {
 	}
 	slices.Sort(ids)
 	for _, id := range ids {
-		e.docker = e.docker || killed.MatchString(e.said[id]) || id == pkg && dockerFailed.MatchString(e.said[id])
 		if err := e.tell(id); err != nil {
 			return err
 		}
