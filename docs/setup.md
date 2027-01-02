@@ -23,3 +23,18 @@ Each line starts with `ok`, `problem` or `unknown`. A problem comes with what to
 ### What you agree to
 
 `doctor` and `plan` run commands before there is a goal to approve. So the first of them shows you the setup, the default check, the agents and the names of the extra environment variables, and asks. It also says if Claude Code will load the repo's own `.claude` settings, hooks and `CLAUDE.md`, and if there is a `.draoi/DOGMA.md`, whose text goes into every prompt. A change to those does not make it ask again. `init` shows the same, and your answers there count as a yes. Draoi saves the yes for the repo, with all its worktrees, and asks again only when one of those things changes. It does not stand in for `approve`, which asks for every goal.
+
+## Use it from a chat
+
+With the [`draoi` skill](../skills/draoi/SKILL.md), you can ask for a fix in your usual Claude Code or Codex chat, as in "use Draoi to fix ENG-123". The agent writes the goal and a failing test, gives you the `draoi approve` command, starts the run once you have approved, and explains the result. In a new chat, "where is ENG-123?" goes on from what is saved. You still approve in a terminal yourself.
+
+Install `draoi` and run `draoi init` in your repo first. Then, for Claude Code:
+
+```
+mkdir -p ~/.claude/skills/draoi
+curl -fsSL https://raw.githubusercontent.com/jjarrett21/draoi/main/skills/draoi/SKILL.md -o ~/.claude/skills/draoi/SKILL.md
+```
+
+For Codex, use `~/.agents/skills/draoi` instead, in both lines.
+
+The skill is only instructions, which an agent can ignore. What gets accepted is still decided by Draoi.
