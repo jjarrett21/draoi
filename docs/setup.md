@@ -26,15 +26,15 @@ Each line starts with `ok`, `problem` or `unknown`. A problem comes with what to
 
 ## Use it from a chat
 
-With the [`draoi` skill](../skills/draoi/SKILL.md), you can ask for a fix in your usual Claude Code or Codex chat, as in "use Draoi to fix ENG-123". The agent writes the goal and a failing test, gives you the `draoi approve` command, starts the run once you have approved, and explains the result. In a new chat, "where is ENG-123?" goes on from what is saved. You still approve in a terminal yourself.
+With the [`draoi` skill](../skills/draoi/SKILL.md), you can ask for a fix in your usual Claude Code or Codex chat, as in "use Draoi to fix ENG-123". The agent writes the goal and a failing test, gives you the `draoi approve` command, starts the run once you have approved, and explains the result. In a new chat, "where is ENG-123?" tells you where it stands. You still approve in a terminal yourself.
 
-Install `draoi` and run `draoi init` in your repo first. Then, for Claude Code:
+First [set up your repo](../README.md#start), up to `draoi doctor`. Then, for Claude Code:
 
 ```
 mkdir -p ~/.claude/skills/draoi
 curl -fsSL https://raw.githubusercontent.com/jjarrett21/draoi/main/skills/draoi/SKILL.md -o ~/.claude/skills/draoi/SKILL.md
 ```
 
-For Codex, use `~/.agents/skills/draoi` instead, in both lines.
+For Codex, use `~/.agents/skills/draoi` instead, in both lines. Codex's sandbox does not let `draoi run` start, so Codex has to ask you to run that command outside it.
 
 The skill is only instructions, which an agent can ignore. What gets accepted is still decided by Draoi.

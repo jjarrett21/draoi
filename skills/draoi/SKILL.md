@@ -1,9 +1,11 @@
 ---
 name: draoi
-description: Use when the user asks to fix or build something with Draoi, asks where a Draoi goal or a ticket handed to Draoi stands, says they approved a goal, or when a repo has a .draoi folder and the user mentions a goal, a blocked task or a finding.
+description: Use when a user in a chat asks to fix or build something with Draoi, asks where a Draoi goal or a ticket handed to Draoi stands, says they approved a goal, or mentions a blocked task or a finding of Draoi. Not for an agent that Draoi itself started.
 ---
 
 # Draoi
+
+**If Draoi started you, stop reading and do the job in your prompt.** That is so if your prompt has the heading "The check", or asks you to plan or review work for Draoi, or if your folder is in Draoi's cache (`Caches/draoi/` or `.cache/draoi/`).
 
 Draoi is a program that has agents build what the user approved, runs the checks on a fresh checkout, and has a fresh agent review the work. You are the user's contact: you write the plan, hand over the approval, start the run and explain the result. **Draoi's builder writes the fix. You do not.**
 
@@ -15,21 +17,23 @@ Draoi is a program that has agents build what the user approved, runs the checks
 | | `draoi plan <text>`, for work that is large or risky |
 | | the merge, unless they ask you to do it |
 
-The user's commands need a real terminal because they record a person's decision. An "approved" in the chat is not one that Draoi can record. Give the command and wait. Do not run it through `script`, `expect` or another terminal that you open.
+The user's commands need a real terminal because they record a person's decision. An "approved" in the chat is not one that Draoi can record. Give the command and wait. Do not run it or type an answer to it yourself, in a terminal that is open, in one that you open, or through `script` or `expect`. `review: off` in `GOAL.md` is the user's decision too: do not write or suggest it.
 
 ## 1. See where it stands
 
 Name the goal after the ticket, in lower case: `ENG-123` is `eng-123`. Without a ticket, use two or three words, such as `total-units`.
 
-If `.draoi/goals/<goal>/` exists, run `draoi status <goal>` and go on from what it says. Do not write the goal again.
+If `.draoi/goals/<goal>/` exists, run `draoi status <goal>`. Its `Status` and `Next` are right when your memory or an older report is not. Do not write the goal again.
 
-If `draoi` is not installed, or there is no `.draoi/config.json`, say so, link https://github.com/jjarrett21/draoi#start, and stop.
+If the user only asks where the work stands, tell them that and what comes next. If there is no such goal, look at the other names in `.draoi/goals/`, say what you found, and stop. Start a run only if they ask for it, or say that they have approved.
+
+If `draoi` is not installed, or there is no `.draoi/config.json`, or the repo has no commit yet, say so, link https://github.com/jjarrett21/draoi#start, and stop.
 
 ## 2. Write the plan
 
 Read the ticket and the code. Ask only what would change the result, and write down what you assume instead of asking the rest.
 
-If the work needs several tasks, or touches a path under `risky` in `.draoi/config.json`, give the user `draoi plan "<text>"` to run instead: it has a second agent look for bugs that the tests would miss. Otherwise write a failing test and these two files.
+If the work needs several tasks, or touches a path under `risky` in `.draoi/config.json`, save the ticket's text in a file outside the repo and give the user `draoi plan <file>` to run instead, with `--large` before the file if it needs several tasks. A second agent then looks for bugs that the tests would miss. `plan` picks the goal's name and prints it: use that name from then on, and tell the user which ticket it is for. Otherwise write a failing test and these two files.
 
 `.draoi/goals/total-units/GOAL.md`:
 
@@ -58,9 +62,9 @@ Total multiplies the price by the number of units. Prices stay in cents.
 ```
 
 - `check` must pass at the end. `GOAL.md` needs a `check` too if the config has none.
-- `expect_failure` is text that the check prints now.
-- `proof` lists the tests, which the builder may not change. A new test file is best.
-- `owns` lists all that the builder may change. A folder ends in `/`.
+- `expect_failure` is text that the check prints now because of this problem, such as the wrong value. An error that any broken test prints proves nothing.
+- `proof` lists the tests, which the builder may not change, and every other new file that they need. A new test file is best. Draoi checks a fresh checkout, which has only what is committed, these files, and what `setup` in the config makes.
+- `owns` lists all that the builder may change. A folder ends in `/`. A path under `protected` in the config has to be named itself.
 
 Run the check. It has to fail, with that text. Leave the code under `owns` as it is, and commit nothing.
 
@@ -70,22 +74,32 @@ Your message has these parts, in this order, in plain words:
 
 1. **The problem**, and what will be different, with an example from the test.
 2. **What stays the same**, and what you assumed.
-3. **The command**, with the full path of the repo: `cd <repo> && draoi approve <goal>`
+3. **The command**, with the full path of the repo: `cd '<repo>' && draoi approve <goal>`
 4. **What to do next**: "Tell me when you have approved it, and I will start the run."
 
 If the user cannot get to a terminal, the goal waits. Say that it is ready and what it waits for. Write no fix of your own, on any branch, and do not suggest one. If the user asks by themselves to go without Draoi, that is their decision: do it.
 
 ## 4. Run it
 
-When the user says it is approved, run `draoi run <goal>` in the background, as it can take hours. If it exits with 2 and says that the goal is not approved, go back to step 3.
+When the user says it is approved, check that `draoi status <goal>` no longer says `not approved`. Then run `draoi run <goal>` as a background command of your own tools, one that keeps the output and the exit code. Do not use `&`, and do not pipe it into `head`. It can take hours.
 
-If a run was cut off, `draoi run <goal>` again goes on from what is saved. After a `kill -9`, the user has to approve again first.
+**In a sandbox, such as Codex's, `draoi run` cannot start**: it needs to start agents and write outside the repo. Ask for permission to run this one command outside the sandbox, or give it to the user to run. That permission is not the approval of the goal.
+
+If it stops, go by its message and by `Next` in `draoi status <goal>`:
+
+- **It needs approving again** (exit code 2): say what changed, repair the files if they are wrong, and go to step 3.
+- **Another Draoi is running** (exit code 3): leave it alone and look again later.
+- **You or the user stopped it with Ctrl-C:** the same command goes on from what is saved.
+- **It was killed, or you cannot tell how it ended:** the user has to look over the files and approve again before the next run, because an agent that was left running could have changed what Draoi saved. Tasks that are not done can start over.
 
 ## 5. Explain the result
 
-Read `.draoi/goals/<goal>/REPORT.md` and look at the change: `git diff HEAD...draoi/<goal>`. Claim only what the report says.
+Run `draoi status <goal>` first. Then read `.draoi/goals/<goal>/REPORT.md` for the details: it tells of the last run, so where the two differ, `status` is right. Claim only what they say.
 
-- **Accepted:** what is different now, which checks passed, what the reviewer found, and how many attempts it took. The work is on the branch `draoi/<goal>`, not merged. Give the merge commands from the report.
-- **Blocked:** the reason in one sentence, and the one decision that the user has. If a finding looks wrong, say why, and give the `draoi waive` command. If the plan was wrong, change the files and go to step 3.
-- **Out of budget:** which limit, and what was done. Raising a limit needs a new approval.
+- **Accepted**, in `status` too: look at `git diff HEAD...draoi/<goal>`. Say what is different now, which checks passed, what the reviewer found, and how many attempts it took. Unless `git branch --merged` lists `draoi/<goal>`, it is not merged: give the merge commands from `status`. If `status` does not say accepted, do not offer a merge.
+- **Blocked:** the reason in one sentence, and the one decision that the user has.
+  - A finding looks wrong: say why, and give `draoi waive <goal> <finding>` with the finding's full name from `status`. A waiver accepts nothing by itself. Look at `status` again after it, and run if `Next` says so.
+  - The plan was wrong: change the files and go to step 3.
+  - All tasks are done and the last check or review failed: approving the same tasks again repairs nothing. Give the user `draoi plan --goal <goal> <file>`, with what is wrong in the file.
+- **Out of budget:** which limit, and what was done. Do what `Next` says first: a plain run can still join finished work. To raise a limit is the user's decision, and needs a new approval. `budget_usd` does not count what Codex costs.
 - **Anything else:** what the message says, and how to repair it.
