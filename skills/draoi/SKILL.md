@@ -17,7 +17,7 @@ Draoi is a program that has agents build what the user approved, runs the checks
 | | `draoi plan <text>`, for work that is large or risky |
 | | the merge, unless they ask you to do it |
 
-The user's commands need a real terminal because they record a person's decision. An "approved" in the chat is not one that Draoi can record. Give the command and wait. Do not run it or type an answer to it yourself, in a terminal that is open, in one that you open, or through `script` or `expect`. `review: off` in `GOAL.md` is the user's decision too: do not write or suggest it.
+The user's commands need a real terminal because they record a person's decision. An "approved" in the chat is not one that Draoi can record. Give the command and wait. Do not run it or type an answer to it yourself, in a terminal that is open, in one that you open, or through `script` or `expect`. `review: off` in `GOAL.md` is the user's decision too: do not write or suggest it. Of what is under `.draoi/`, change only `GOAL.md` and `TASK.md`: Draoi saves approvals, reviews and waivers there too.
 
 ## 1. See where it stands
 
@@ -25,7 +25,7 @@ Name the goal after the ticket, in lower case: `ENG-123` is `eng-123`. Without a
 
 If `.draoi/goals/<goal>/` exists, run `draoi status <goal>`. Its `Status` and `Next` are right when your memory or an older report is not. Do not write the goal again.
 
-If the user only asks where the work stands, tell them that and what comes next. If there is no such goal, look at the other names in `.draoi/goals/`, say what you found, and stop. Start a run only if they ask for it, or say that they have approved.
+If the user only asks where the work stands, tell them that and what comes next. If there is no such goal, search `.draoi/goals/` for the ticket, here and in the other folders of `git worktree list`, and go on in the folder that has it. If there is none, say what you found, and stop. Start a run only if they ask for it, or say that they have approved.
 
 If `draoi` is not installed, or there is no `.draoi/config.json`, or the repo has no commit yet, say so, link https://github.com/jjarrett21/draoi#start, and stop.
 
@@ -33,7 +33,7 @@ If `draoi` is not installed, or there is no `.draoi/config.json`, or the repo ha
 
 Read the ticket and the code. Ask only what would change the result, and write down what you assume instead of asking the rest.
 
-If the work needs several tasks, or touches a path under `risky` in `.draoi/config.json`, save the ticket's text in a file outside the repo and give the user `draoi plan <file>` to run instead, with `--large` before the file if it needs several tasks. A second agent then looks for bugs that the tests would miss. `plan` picks the goal's name and prints it: use that name from then on, and tell the user which ticket it is for. Otherwise write a failing test and these two files.
+If the work needs several tasks, or touches a path under `risky` in `.draoi/config.json`, save the ticket's text in a file outside the repo and give the user `draoi plan <file>` to run instead, with `--large` before the file if it needs several tasks. Put the ticket's name in the text. A second agent then looks for bugs that the tests would miss, if the draft has several tasks or its `owns` covers the risky path: check that it does. `plan` picks the goal's name and prints it: use that name from then on, and tell the user which ticket it is for. Otherwise write a failing test and these two files.
 
 `.draoi/goals/total-units/GOAL.md`:
 
@@ -62,8 +62,9 @@ Total multiplies the price by the number of units. Prices stay in cents.
 ```
 
 - `check` must pass at the end. `GOAL.md` needs a `check` too if the config has none.
+- This is not YAML: write values without quotes, which would count as part of the text.
 - `expect_failure` is text that the check prints now because of this problem, such as the wrong value. An error that any broken test prints proves nothing.
-- `proof` lists the tests, which the builder may not change, and every other new file that they need. A new test file is best. Draoi checks a fresh checkout, which has only what is committed, these files, and what `setup` in the config makes.
+- `proof` lists the tests, which the builder may not change, and every other new or changed file that they need. A new test file is best. Draoi checks a fresh checkout, which has only what is committed, these files, and what `setup` in the config makes.
 - `owns` lists all that the builder may change. A folder ends in `/`. A path under `protected` in the config has to be named itself.
 
 Run the check. It has to fail, with that text. Leave the code under `owns` as it is, and commit nothing.
@@ -88,9 +89,9 @@ When the user says it is approved, check that `draoi status <goal>` no longer sa
 If it stops, go by its message and by `Next` in `draoi status <goal>`:
 
 - **It needs approving again** (exit code 2): say what changed, repair the files if they are wrong, and go to step 3.
-- **Another Draoi is running** (exit code 3): leave it alone and look again later.
+- **Its message says that another draoi is already running:** leave that one alone and look again later. Exit code 3 alone does not mean this.
 - **You or the user stopped it with Ctrl-C:** the same command goes on from what is saved.
-- **It was killed, or you cannot tell how it ended:** the user has to look over the files and approve again before the next run, because an agent that was left running could have changed what Draoi saved. Tasks that are not done can start over.
+- **It was killed, or you cannot tell how it ended:** the user has to approve again before the next run, and look over the files and agents that `draoi approve` shows, because an agent that was left running could have changed what Draoi saved. Tasks that are not done can start over.
 
 ## 5. Explain the result
 
